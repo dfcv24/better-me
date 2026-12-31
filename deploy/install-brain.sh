@@ -66,6 +66,20 @@ if ! command -v docker >/dev/null 2>&1; then
   exit 1
 fi
 
+export PUID="${PUID:-$(id -u)}"
+export PGID="${PGID:-$(id -g)}"
+
+DOCKER_CMD=(docker)
+if ! docker info >/dev/null 2>&1; then
+  if command -v sudo >/dev/null 2>&1; then
+    echo "[info] 当前用户尚未加入 docker 组，自动切换 sudo 运行（如需免 sudo，后续可执行：sudo usermod -aG docker \"\$USER\" && newgrp docker）"
+    DOCKER_CMD=(sudo -E docker)
+  else
+    echo "当前用户无权访问 /var/run/docker.sock。请执行：sudo usermod -aG docker \"\$USER\" && newgrp docker 后重试。" >&2
+    exit 1
+  fi
+fi
+
 COMPOSE_ARGS=(-f deploy/docker-compose.yml)
 if [[ -n "$PROFILE" ]]; then
   case "$PROFILE" in
@@ -97,11 +111,11 @@ if [[ -n "$PROFILE" ]]; then
 fi
 
 echo "[1/2] 正在构建/拉取并启动 Better Me Brain 容器..."
-docker compose "${COMPOSE_ARGS[@]}" up -d --build
+"${DOCKER_CMD[@]}" compose "${COMPOSE_ARGS[@]}" up -d --build
 
 echo "[2/2] 等待服务就绪并输出一次性 setup_token..."
 sleep 3
-docker logs better-me-brain 2>&1 | grep -E "Setup UI|SETUP TOKEN" || docker logs --tail 20 better-me-brain
+"${DOCKER_CMD[@]}" logs better-me-brain 2>&1 | grep -E "Setup UI|SETUP TOKEN" || "${DOCKER_CMD[@]}" logs --tail 20 better-me-brain
 
 echo ""
 echo "✅ Better Me Brain 已运行！"
