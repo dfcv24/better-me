@@ -85,9 +85,32 @@ jobs:
           name: BetterMe-Edge-windows
           path: dist/BetterMe-Edge-windows-x64.zip
 
+  edge-android:
+    name: Build BetterMe-Edge-android.apk
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+      - name: Build BetterMe-Edge-android.apk
+        working-directory: android
+        run: |
+          gradle :app:assembleRelease --no-daemon
+          cp app/build/outputs/apk/release/app-release.apk BetterMe-Edge-android.apk
+          ls -lh BetterMe-Edge-android.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BetterMe-Edge-android
+          path: android/BetterMe-Edge-android.apk
+
   publish-release:
     if: startsWith(github.ref, 'refs/tags/')
-    needs: [brain-docker, edge-macos, edge-windows]
+    needs: [brain-docker, edge-macos, edge-windows, edge-android]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

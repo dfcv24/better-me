@@ -53,7 +53,8 @@ better-me-edge doctor
 ```
 
 > **Windows 10/11**：执行 `powershell -ExecutionPolicy Bypass -File windows\install-edge.ps1` 自动安装并注册开机自启。  
-> **macOS 自包含安装包**：执行 `python3 macos/build_edge_app.py --dmg`（或从 GitHub Releases 直接下载）。
+> **macOS 自包含安装包**：执行 `python3 macos/build_edge_app.py --dmg`（或从 GitHub Releases 直接下载）。  
+> **Android 手机端 APK**：直接安装 GitHub Releases 产出的 `BetterMe-Edge-android.apk`（原生 Kotlin：前台服务直连 Brain SSE 推送、通知栏一键批准/忽略、随时快聊、离线速记队列与系统「分享到 Better Me」，零 Google FCM / 厂商云依赖）。
 
 **3. 把 Brain 记忆通过只读 MCP 反哺给 Antigravity / Codex / Claude Code / Cursor**：
 

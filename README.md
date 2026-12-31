@@ -82,7 +82,8 @@ better-me-edge doctor
 ```
 
 > **Windows 10/11**: Run `powershell -ExecutionPolicy Bypass -File windows\install-edge.ps1` to install and register auto-start on login.  
-> **macOS standalone app**: Run `python3 macos/build_edge_app.py --dmg` (or grab prebuilt `.dmg` / `.zip` from GitHub Releases).
+> **macOS standalone app**: Run `python3 macos/build_edge_app.py --dmg` (or grab prebuilt `.dmg` / `.zip` from GitHub Releases).  
+> **Android Edge APK**: Install `BetterMe-Edge-android.apk` from GitHub Releases (native Kotlin app with Foreground Service SSE push notifications, notification-bar Approve/Dismiss buttons, quick chat, offline note queue, and Android Share Intent — zero Google FCM required).
 
 ### 3. Feed Your Memory Back into Coding Agents via Read-Only MCP
 
