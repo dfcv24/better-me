@@ -1,3 +1,3 @@
 """Better Me — minimalist, local-first cognitive extension ("another, better me")."""
 
-__version__ = "0.4.1"
+__version__ = "0.4.2"
