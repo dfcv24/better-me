@@ -31,14 +31,15 @@ git clone https://github.com/dfcv24/better-me.git && cd better-me
 
 按你的宿主机环境选对应一行即可：
 
-- **云服务器（自动免费 HTTPS）**
+- **云服务器（80/443 端口空闲的新服务器 · 内置 Caddy 自动申请 HTTPS）**
   ```bash
-  # 有自己的域名：
+  # 有已解析到本机的域名（把 brain.example.com 换成你的域名）：
   BRAIN_DOMAIN=brain.example.com bash deploy/install-brain.sh --profile caddy
 
-  # 没有域名（免费 sslip.io 自动 HTTPS，需放行 80/443 端口）：
+  # 没有域名（用免费 sslip.io 自动申请 HTTPS）：
   bash deploy/install-brain.sh --auto-https
   ```
+  > *服务器里已经装了 Nginx / 别的网站占着 80/443 端口？* 不要加 `--profile caddy`，直接跑 `bash deploy/install-brain.sh`（仅监听 `127.0.0.1:8790`），再从你已有的 Nginx 反代过来即可（配置模板见 [进阶部署指南](docs/advanced-deploy.md#1-existing-nginx--reverse-proxy-bring-your-own-https)）。
 - **家庭主机 / NAS / 本机（无需公网 IP 与域名）**
   ```bash
   # EasyTier 加密内网穿透（推荐，穿透家庭宽带与 NAT）：

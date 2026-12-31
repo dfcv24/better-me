@@ -160,6 +160,39 @@ if [[ -n "$PROFILE" ]]; then
       ;;
     caddy)
       : "${BRAIN_DOMAIN:?Set BRAIN_DOMAIN (e.g. brain.example.com) or use --auto-https}"
+      # Fail fast if 80/443 is already occupied by another web server (e.g. existing Nginx)
+      CADDY_RUNNING="$("${DOCKER_CMD[@]}" ps --filter 'name=^better-me-caddy$' --filter 'status=running' -q 2>/dev/null || true)"
+      if [[ -z "$CADDY_RUNNING" ]]; then
+        BUSY_PORTS="$(python3 - <<'PY' 2>/dev/null || true
+import socket
+busy = []
+for p in (80, 443):
+    in_use = False
+    for fam, host in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
+        try:
+            s = socket.socket(fam, socket.SOCK_STREAM)
+            s.settimeout(0.3)
+            try:
+                if s.connect_ex((host, p)) == 0:
+                    in_use = True
+                    break
+            finally:
+                s.close()
+        except OSError:
+            pass
+    if in_use:
+        busy.append(str(p))
+print(",".join(busy))
+PY
+)"
+        if [[ -n "$BUSY_PORTS" ]]; then
+          echo "ERROR: Port(s) ${BUSY_PORTS} already in use on this host (likely existing Nginx / Apache / web server)." >&2
+          echo "       Do NOT use --profile caddy / --auto-https when 80/443 are already occupied." >&2
+          echo "       Instead, run: bash deploy/install-brain.sh" >&2
+          echo "       and proxy your existing HTTPS server to http://127.0.0.1:${B_PORT} (see docs/advanced-deploy.md)." >&2
+          exit 1
+        fi
+      fi
       ;;
     cloudflare)
       : "${CF_TUNNEL_TOKEN:?Set CF_TUNNEL_TOKEN before using --profile cloudflare}"

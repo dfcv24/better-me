@@ -60,14 +60,15 @@ git clone https://github.com/dfcv24/better-me.git && cd better-me
 
 Choose the one command that matches where your Brain runs:
 
-- **Cloud VM (Auto HTTPS)**
+- **Cloud VM (Dedicated VM with free ports 80/443 · Auto HTTPS via Caddy)**
   ```bash
-  # With your own domain:
+  # With your own domain pointing to this VM:
   BRAIN_DOMAIN=brain.example.com bash deploy/install-brain.sh --profile caddy
 
-  # Or without a domain (free sslip.io HTTPS; open ports 80/443):
+  # Or without a domain (free sslip.io auto HTTPS):
   bash deploy/install-brain.sh --auto-https
   ```
+  > *Already running Nginx / another web server on ports 80/443?* Skip `--profile caddy` — just run `bash deploy/install-brain.sh` (binds `127.0.0.1:8790`) and proxy your existing HTTPS domain to it ([Nginx SSE snippet](docs/advanced-deploy.md#1-existing-nginx--reverse-proxy-bring-your-own-https)).
 - **Home Host / NAS / Local Machine (No Public IP Required)**
   ```bash
   # Private P2P mesh (EasyTier — works behind NAT, no domain needed):
