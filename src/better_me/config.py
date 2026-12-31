@@ -73,6 +73,12 @@ class Config:
     brain_api_port: int = 8790
     notify_policy: str = "edge_then_fallback"
     edge_fallback_minutes: int = 5
+    telegram_bot_token: str = ""
+    telegram_chat_id: str = ""
+    telegram_api_base: str = "https://api.telegram.org"
+    bark_url: str = ""
+    ntfy_url: str = ""
+    ntfy_token: str = ""
 
     @classmethod
     def load(
@@ -144,6 +150,12 @@ class Config:
         if notify_policy not in ("edge_only", "edge_then_fallback", "always_external"):
             notify_policy = "edge_then_fallback"
         edge_fallback_minutes = max(0, int(get("BETTER_ME_EDGE_FALLBACK_MIN", "5") or "5"))
+        telegram_bot_token = get("BETTER_ME_TELEGRAM_BOT_TOKEN", "").strip()
+        telegram_chat_id = get("BETTER_ME_TELEGRAM_CHAT_ID", "").strip()
+        telegram_api_base = (get("BETTER_ME_TELEGRAM_API_BASE", "https://api.telegram.org") or "https://api.telegram.org").strip().rstrip("/")
+        bark_url = get("BETTER_ME_BARK_URL", "").strip()
+        ntfy_url = get("BETTER_ME_NTFY_URL", "").strip()
+        ntfy_token = get("BETTER_ME_NTFY_TOKEN", "").strip()
 
         return cls(
             provider=provider,
@@ -178,4 +190,10 @@ class Config:
             brain_api_port=brain_api_port,
             notify_policy=notify_policy,
             edge_fallback_minutes=edge_fallback_minutes,
+            telegram_bot_token=telegram_bot_token,
+            telegram_chat_id=telegram_chat_id,
+            telegram_api_base=telegram_api_base,
+            bark_url=bark_url,
+            ntfy_url=ntfy_url,
+            ntfy_token=ntfy_token,
         )

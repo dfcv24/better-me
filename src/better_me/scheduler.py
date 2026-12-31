@@ -17,6 +17,7 @@ from typing import Any, Callable
 import urllib.error
 import urllib.request
 
+from better_me.channels import TelegramChannel, send_bark_notification, send_ntfy_notification
 from better_me.config import Config
 from better_me.connectors.base import SourceConnector
 from better_me.connectors.feishu import markdown_to_plain_text
@@ -196,6 +197,13 @@ def deliver_due_outbox(
         if allow_external:
             if config.notify_webhook and _send_webhook(config.notify_webhook, item):
                 channels.append("webhook")
+            if config.bark_url and send_bark_notification(config.bark_url, item):
+                channels.append("bark")
+            if config.ntfy_url and send_ntfy_notification(config.ntfy_url, item, token=config.ntfy_token):
+                channels.append("ntfy")
+            tg = TelegramChannel(workspace, config)
+            if tg.is_ready() and tg.deliver_outbox_item(item):
+                channels.append("telegram_dm")
             for conn in active_connectors:
                 if conn.is_ready():
                     try:
@@ -876,16 +884,27 @@ def run_daemon(
         brain_server = BrainAPIServer(brain_service, host=bind_host, port=bind_port)
         actual_host, actual_port = brain_server.start()
         print(
-            f"[better-me brain] Protocol v1 API listening on http://{actual_host}:{actual_port} "
+            f"[better-me brain] Protocol v1 API & Setup UI listening on http://{actual_host}:{actual_port}/setup "
             f"(notify_policy={config.notify_policy})",
             flush=True,
         )
+        setup_tok = brain_service.setup.auth.ensure_setup_token()
+        if setup_tok:
+            print(
+                f"[better-me brain] FIRST-TIME SETUP TOKEN (one-time): {setup_tok}",
+                flush=True,
+            )
 
     chat_threads = [
         _spawn_connector_chat_thread(conn, workspace, config, stop_event, poll_seconds)
         for conn in realtime_connectors
         if getattr(conn, "supports_interactive_chat", True)
     ]
+    tg_channel = TelegramChannel(workspace, config)
+    if tg_channel.is_configured():
+        chat_threads.append(
+            _spawn_connector_chat_thread(tg_channel, workspace, config, stop_event, poll_seconds)
+        )
     outbox_thread = _spawn_outbox_delivery_thread(
         workspace,
         config,

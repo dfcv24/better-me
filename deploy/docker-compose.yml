@@ -1,0 +1,118 @@
+# Better Me Brain — Zero-friction single-tenant deployment with pluggable network sidecars.
+#
+# Quick start:
+#   1. Local / LAN / NAS:              docker compose up -d
+#   2. Home Ubuntu + EasyTier (CN):    docker compose --profile easytier up -d
+#   3. Home Ubuntu + Tailscale:        docker compose --profile tailscale up -d
+#   4. Cloud Ubuntu + Auto HTTPS:      BRAIN_DOMAIN=brain.example.com docker compose --profile caddy up -d
+#   5. Cloudflare Tunnel (no ports):   CF_TUNNEL_TOKEN=... docker compose --profile cloudflare up -d
+#   6. Domestic VPS frpc:              docker compose --profile frpc up -d
+
+services:
+  brain:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: ${BETTER_ME_IMAGE:-better-me-brain:local}
+    container_name: better-me-brain
+    restart: unless-stopped
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - TZ=${TZ:-Asia/Shanghai}
+      - BETTER_ME_WORKSPACE=/workspace
+      - BETTER_ME_BRAIN_HOST=0.0.0.0
+      - BETTER_ME_BRAIN_PORT=8790
+      - BETTER_ME_ADMIN_PASSWORD=${BETTER_ME_ADMIN_PASSWORD:-}
+    env_file:
+      - path: ../.env
+        required: false
+    ports:
+      # Safe default: bind to 127.0.0.1 (or set BRAIN_BIND_IP=0.0.0.0 for trusted LAN)
+      - "${BRAIN_BIND_IP:-127.0.0.1}:${BRAIN_PORT:-8790}:8790"
+    volumes:
+      # NOTE: Mount a local filesystem supporting POSIX flock (avoid NFSv3/SMB)
+      - ../workspace:/workspace
+      - ../.env:/app/.env
+
+  # ── Optional Network Sidecar 1: EasyTier (Recommended for home hosts in China) ──
+  easytier:
+    image: easytier/easytier:latest
+    container_name: better-me-easytier
+    profiles: ["easytier"]
+    restart: unless-stopped
+    network_mode: "service:brain"
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    command:
+      - "-i"
+      - "${EASYTIER_IP:-10.144.144.10}"
+      - "--network-name"
+      - "${EASYTIER_NETWORK_NAME:?Set EASYTIER_NETWORK_NAME}"
+      - "--network-secret"
+      - "${EASYTIER_NETWORK_SECRET:?Set EASYTIER_NETWORK_SECRET}"
+      - "-p"
+      - "${EASYTIER_PEER:-tcp://public.easytier.top:11010}"
+
+  # ── Optional Network Sidecar 2: Tailscale (Private virtual LAN) ──
+  tailscale:
+    image: tailscale/tailscale:latest
+    container_name: better-me-tailscale
+    profiles: ["tailscale"]
+    restart: unless-stopped
+    network_mode: "service:brain"
+    cap_add:
+      - NET_ADMIN
+      - SYS_MODULE
+    environment:
+      - TS_AUTHKEY=${TS_AUTHKEY:?Set TS_AUTHKEY}
+      - TS_STATE_DIR=/var/lib/tailscale
+      - TS_HOSTNAME=${TS_HOSTNAME:-better-me-brain}
+    volumes:
+      - tailscale_state:/var/lib/tailscale
+
+  # ── Optional Network Sidecar 3: Caddy Auto-HTTPS (Recommended for Cloud Ubuntu) ──
+  caddy:
+    image: caddy:2-alpine
+    container_name: better-me-caddy
+    profiles: ["caddy"]
+    restart: unless-stopped
+    environment:
+      - BRAIN_DOMAIN=${BRAIN_DOMAIN:?Set BRAIN_DOMAIN e.g. brain.example.com}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - brain
+
+  # ── Optional Network Sidecar 4: Cloudflare Tunnel (Zero open ports, auto HTTPS) ──
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: better-me-cloudflared
+    profiles: ["cloudflare"]
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run --token ${CF_TUNNEL_TOKEN:?Set CF_TUNNEL_TOKEN}
+    depends_on:
+      - brain
+
+  # ── Optional Network Sidecar 5: frpc (Self-hosted VPS tunnel) ──
+  frpc:
+    image: snowdreamtech/frpc:latest
+    container_name: better-me-frpc
+    profiles: ["frpc"]
+    restart: unless-stopped
+    volumes:
+      - ./frpc.toml:/etc/frp/frpc.toml:ro
+    depends_on:
+      - brain
+
+volumes:
+  tailscale_state:
+  caddy_data:
+  caddy_config:

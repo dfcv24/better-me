@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# Better Me Brain — One-command installer (Docker default for Ubuntu/Cloud/NAS; --native for Mac mini / Ubuntu systemd)
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT_DIR"
+
+MODE="docker"
+PROFILE=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --native) MODE="native"; shift ;;
+    --docker) MODE="docker"; shift ;;
+    --profile) PROFILE="${2:-}"; shift 2 ;;
+    -h|--help)
+      echo "Usage: bash deploy/install-brain.sh [--docker | --native] [--profile easytier|tailscale|caddy|cloudflare|frpc]"
+      exit 0
+      ;;
+    *) echo "Unknown argument: $1" >&2; exit 2 ;;
+  esac
+done
+
+echo "============================================"
+echo "  Better Me Brain · 一键部署引导 (${MODE})"
+echo "============================================"
+
+if [[ ! -f .env ]]; then
+  cp .env.example .env
+  chmod 600 .env || true
+  echo "[info] 已从 .env.example 生成初始 .env（稍后可在浏览器 Setup 页可视化配置，无需手改）"
+fi
+mkdir -p workspace
+
+if [[ "$MODE" == "native" ]]; then
+  if ! command -v uv >/dev/null 2>&1; then
+    echo "[1/3] 正在安装 uv..."
+    curl -LsSf https://astral.sh/uv/install.sh | sh
+    export PATH="$HOME/.local/bin:$PATH"
+  fi
+  echo "[2/3] 正在准备 Python 3.12 环境..."
+  if [[ "$(uname -s)" == "Linux" ]]; then
+    uv sync --extra brain
+  else
+    uv sync --extra feishu
+  fi
+  echo "[3/3] 正在注册系统后台服务 (brain)..."
+  PYTHONPATH=src .venv/bin/python -m better_me.cli service install brain
+  echo ""
+  echo "✅ Better Me Brain 原生服务已启动！"
+  echo "   查看一次性 setup_token："
+  echo "   PYTHONPATH=src .venv/bin/python -m better_me.cli service logs brain --lines 30"
+  echo "   然后在浏览器打开：http://127.0.0.1:8790/setup"
+  exit 0
+fi
+
+if ! command -v docker >/dev/null 2>&1; then
+  echo "未检测到 Docker，请先安装 Docker（Ubuntu 可运行 curl -fsSL https://get.docker.com | sh）或改用 --native 原生模式。" >&2
+  exit 1
+fi
+
+COMPOSE_ARGS=(-f deploy/docker-compose.yml)
+if [[ -n "$PROFILE" ]]; then
+  COMPOSE_ARGS+=(--profile "$PROFILE")
+fi
+
+echo "[1/2] 正在构建/拉取并启动 Better Me Brain 容器..."
+docker compose "${COMPOSE_ARGS[@]}" up -d --build
+
+echo "[2/2] 等待服务就绪并输出一次性 setup_token..."
+sleep 3
+docker logs better-me-brain 2>&1 | grep -E "Setup UI|SETUP TOKEN" || docker logs --tail 20 better-me-brain
+
+echo ""
+echo "✅ Better Me Brain 已运行！"
+echo "   - 在浏览器打开 http://127.0.0.1:${BRAIN_PORT:-8790}/setup 完成 3 步初始化与 Edge 设备配对。"
+echo "   - 若使用云端/局域网访问，请在 .env 或环境变量设置 BRAIN_BIND_IP=0.0.0.0 或启用 --profile caddy / easytier / tailscale。"

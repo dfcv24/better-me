@@ -31,6 +31,7 @@ from better_me.config import Config
 from better_me.engine import BetterMeEngine
 from better_me.ingest import ingest_text, record_user_feedback
 from better_me.people import PeopleGraph
+from better_me.setup_ui import SETUP_HTML, SetupController
 from better_me.workspace import OutboxItem, Workspace, atomic_write_text, utc_now_iso
 from better_me_protocol.schema import (
     DEVICE_TOKEN_PREFIX,
@@ -725,6 +726,7 @@ class BrainAPIService:
         on_wakeup: Callable[[], None] | None = None,
         engine_factory: Callable[[], BetterMeEngine] | None = None,
         router: NotificationRouter | None = None,
+        env_file: Path | None = None,
     ) -> None:
         self.workspace = workspace
         self.config = config
@@ -737,6 +739,13 @@ class BrainAPIService:
             self.broker,
             policy=config.notify_policy,
             fallback_minutes=config.edge_fallback_minutes,
+        )
+        self.setup = SetupController(
+            workspace,
+            config,
+            self.registry,
+            env_file=env_file,
+            listen_port=config.brain_api_port,
         )
         self.on_wakeup = on_wakeup
         self._engine_factory = engine_factory
@@ -1283,14 +1292,41 @@ class BrainAPIServer:
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
                 return
 
-            def _send_json(self, status: int, body: dict[str, Any]) -> None:
+            def _send_json(
+                self,
+                status: int,
+                body: dict[str, Any],
+                *,
+                extra_headers: dict[str, str] | None = None,
+            ) -> None:
                 raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
                 self.send_response(int(status))
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(raw)))
                 self.send_header("X-BetterMe-Protocol", str(PROTOCOL_VERSION))
+                if extra_headers:
+                    for hk, hv in extra_headers.items():
+                        self.send_header(hk, hv)
                 self.end_headers()
                 self.wfile.write(raw)
+
+            def _send_html(self, html_text: str) -> None:
+                raw = html_text.encode("utf-8")
+                self.send_response(int(HTTPStatus.OK))
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("X-Frame-Options", "DENY")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def _setup_session(self, *, require_csrf: bool = False) -> dict[str, Any] | None:
+                cookie_hdr = self.headers.get("Cookie") or ""
+                csrf_hdr = self.headers.get("X-CSRF-Token") or ""
+                return svc.setup.auth.verify_session(cookie_hdr, csrf_header=csrf_hdr, require_csrf=require_csrf)
+
+            def _is_secure_request(self) -> bool:
+                return (self.headers.get("X-Forwarded-Proto") or "").strip().lower() == "https"
 
             def _extract_bearer(self) -> str:
                 auth = (self.headers.get("Authorization") or "").strip()
@@ -1307,6 +1343,19 @@ class BrainAPIServer:
 
             def do_GET(self) -> None:  # noqa: N802
                 path = urlparse(self.path).path.rstrip("/") or "/"
+                if path in ("/", "/setup"):
+                    self._send_html(SETUP_HTML)
+                    return
+
+                if path == "/setup/api/state":
+                    sess = self._setup_session(require_csrf=False)
+                    status, body = svc.setup.handle_state(
+                        session=sess,
+                        request_host=self.headers.get("Host") or "",
+                    )
+                    self._send_json(status, body)
+                    return
+
                 if path == "/v1/health":
                     dev = svc.registry.authenticate(self._extract_bearer())
                     status, body = svc.handle_health(dev)
@@ -1362,6 +1411,94 @@ class BrainAPIServer:
 
             def do_POST(self) -> None:  # noqa: N802
                 path = urlparse(self.path).path.rstrip("/") or "/"
+
+                # Setup & Pairing Web UI API
+                if path.startswith("/setup/api/"):
+                    client_ip = self.client_address[0] if self.client_address else "127.0.0.1"
+                    if path == "/setup/api/init":
+                        err_status, payload = _read_bounded_json_body(self)
+                        if err_status is not None:
+                            self._send_json(err_status, payload)
+                            return
+                        status, body, sid = svc.setup.auth.initialize_admin(
+                            setup_token=str((payload or {}).get("setup_token") or ""),
+                            password=str((payload or {}).get("password") or ""),
+                            client_ip=client_ip,
+                        )
+                        extra = (
+                            {"Set-Cookie": svc.setup.auth.build_set_cookie(sid, secure=self._is_secure_request())}
+                            if sid
+                            else None
+                        )
+                        self._send_json(status, body, extra_headers=extra)
+                        return
+
+                    if path == "/setup/api/login":
+                        err_status, payload = _read_bounded_json_body(self)
+                        if err_status is not None:
+                            self._send_json(err_status, payload)
+                            return
+                        status, body, sid = svc.setup.auth.login(
+                            password=str((payload or {}).get("password") or ""),
+                            client_ip=client_ip,
+                        )
+                        extra = (
+                            {"Set-Cookie": svc.setup.auth.build_set_cookie(sid, secure=self._is_secure_request())}
+                            if sid
+                            else None
+                        )
+                        self._send_json(status, body, extra_headers=extra)
+                        return
+
+                    sess = self._setup_session(require_csrf=True)
+                    if sess is None:
+                        self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Admin authentication or CSRF token required"})
+                        return
+
+                    if path == "/setup/api/import-bundle":
+                        try:
+                            length = int(self.headers.get("Content-Length", "0"))
+                        except ValueError:
+                            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid Content-Length"})
+                            return
+                        if length <= 0 or length > 50 * 1024 * 1024:
+                            self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "Bundle size invalid or >50MB"})
+                            return
+                        raw_bytes = self.rfile.read(length)
+                        status, body = svc.setup.handle_import_bundle(raw_bytes)
+                        self._send_json(status, body)
+                        return
+
+                    err_status, payload = _read_bounded_json_body(self)
+                    if err_status is not None:
+                        self._send_json(err_status, payload)
+                        return
+                    if path == "/setup/api/config":
+                        status, body = svc.setup.handle_save_config(payload)
+                        self._send_json(status, body)
+                        return
+                    if path == "/setup/api/test-llm":
+                        status, body = svc.setup.handle_test_llm(payload)
+                        self._send_json(status, body)
+                        return
+                    if path == "/setup/api/pair-code":
+                        status, body = svc.setup.handle_create_pair(payload)
+                        self._send_json(status, body)
+                        return
+                    if path == "/setup/api/revoke":
+                        status, body = svc.setup.handle_revoke_device(payload)
+                        self._send_json(status, body)
+                        return
+                    if path == "/setup/api/feishu/auth-url":
+                        status, body = svc.setup.handle_feishu_auth_url()
+                        self._send_json(status, body)
+                        return
+                    if path == "/setup/api/feishu/exchange":
+                        status, body = svc.setup.handle_feishu_exchange(payload)
+                        self._send_json(status, body)
+                        return
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown setup endpoint: {path}"})
+                    return
 
                 if path == "/v1/pair":
                     err_status, payload = _read_bounded_json_body(self)
@@ -1425,6 +1562,7 @@ class BrainAPIServer:
         t.start()
         self._thread = t
         addr = httpd.server_address
+        self.service.setup.listen_port = int(addr[1])
         return str(addr[0]), int(addr[1])
 
     def stop(self) -> None:

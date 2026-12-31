@@ -1,0 +1,11 @@
+{$BRAIN_DOMAIN} {
+    request_body {
+        max_size 52MB
+    }
+
+    reverse_proxy brain:8790 {
+        # Disable buffering so SSE (/v1/stream) notifications arrive instantly
+        flush_interval -1
+        header_up X-Forwarded-Proto {scheme}
+    }
+}

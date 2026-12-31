@@ -1,0 +1,18 @@
+# Copy to deploy/frpc.toml and fill in your public VPS frps settings.
+# IMPORTANT: Always terminate TLS (HTTPS) on the VPS with Caddy/Nginx before exposing publicly.
+
+serverAddr = "your-vps.example.com"
+serverPort = 7000
+auth.method = "token"
+auth.token = "replace-with-strong-frp-token"
+
+transport.tls.enable = true
+transport.heartbeatInterval = 30
+transport.heartbeatTimeout = 90
+
+[[proxies]]
+name = "better-me-brain"
+type = "tcp"
+localIP = "brain"
+localPort = 8790
+remotePort = 18790

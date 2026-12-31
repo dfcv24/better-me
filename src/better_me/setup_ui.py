@@ -1,0 +1,700 @@
+"""Minimalist, zero-build Setup & Device Pairing Web UI for Better Me Brain (`/setup`).
+
+Security invariants:
+- First-time initialization ALWAYS requires a one-time high-entropy `setup_token` printed to Brain startup logs
+  (prevents public cloud scanners from hijacking an uninitialized Brain).
+- Once initialized, `setup_token` is burned immediately and access requires scrypt-verified admin password +
+  HttpOnly/SameSite=Strict session cookie + CSRF header + per-IP brute-force rate limiting.
+- Existing API keys / secrets are NEVER echoed back to the browser.
+"""
+
+from __future__ import annotations
+
+from collections import deque
+import hashlib
+import hmac
+from http import HTTPStatus
+from http.cookies import SimpleCookie
+import json
+import os
+from pathlib import Path
+import secrets
+import socket
+import threading
+import time
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+from better_me.bundle import BundleSecurityError, import_workspace_bundle
+from better_me.config import Config
+from better_me.connectors.feishu import FeishuConnector
+from better_me.llm import create_llm_client
+from better_me.ocr import detect_ocr_backend
+from better_me.workspace import Workspace, atomic_write_text, utc_now_iso
+
+
+_SESSION_TTL_SEC = 86_400
+_LOGIN_WINDOW_SEC = 60
+_LOGIN_MAX_FAILURES = 10
+_COOKIE_NAME = "bm_brain_session"
+
+_ALLOWED_ENV_KEYS = {
+    "BETTER_ME_PROVIDER",
+    "BETTER_ME_MODEL",
+    "BETTER_ME_API_KEY",
+    "BETTER_ME_BASE_URL",
+    "BETTER_ME_IS_LOCAL_MODEL",
+    "BETTER_ME_THINKING",
+    "BETTER_ME_REASONING_EFFORT",
+    "BETTER_ME_NOTIFY_POLICY",
+    "BETTER_ME_EDGE_FALLBACK_MIN",
+    "BETTER_ME_NOTIFY_WEBHOOK",
+    "BETTER_ME_TELEGRAM_BOT_TOKEN",
+    "BETTER_ME_TELEGRAM_CHAT_ID",
+    "BETTER_ME_BARK_URL",
+    "BETTER_ME_NTFY_URL",
+    "BETTER_ME_NTFY_TOKEN",
+    "FEISHU_APP_ID",
+    "FEISHU_APP_SECRET",
+    "FEISHU_RELAY_URL",
+    "FEISHU_RELAY_SECRET",
+}
+
+_SECRET_ENV_KEYS = {
+    "BETTER_ME_API_KEY",
+    "BETTER_ME_TELEGRAM_BOT_TOKEN",
+    "BETTER_ME_BARK_URL",
+    "BETTER_ME_NTFY_TOKEN",
+    "FEISHU_APP_SECRET",
+    "FEISHU_RELAY_SECRET",
+}
+
+
+def _hash_password(password: str, salt_hex: str) -> str:
+    dk = hashlib.scrypt(
+        password.encode("utf-8"),
+        salt=bytes.fromhex(salt_hex),
+        n=16384,
+        r=8,
+        p=1,
+        dklen=32,
+    )
+    return dk.hex()
+
+
+def _detect_candidate_brain_urls(port: int, request_host: str = "") -> list[str]:
+    urls: list[str] = []
+    if request_host:
+        clean_h = request_host.strip()
+        if clean_h and not clean_h.startswith("http"):
+            scheme = "https" if (":443" in clean_h or (":" not in clean_h and not clean_h.startswith("127."))) else "http"
+            urls.append(f"{scheme}://{clean_h}")
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 80))
+            lan_ip = str(s.getsockname()[0])
+            cand = f"http://{lan_ip}:{port}"
+            if cand not in urls:
+                urls.append(cand)
+    except OSError:
+        pass
+    local_cand = f"http://127.0.0.1:{port}"
+    if local_cand not in urls:
+        urls.append(local_cand)
+    return urls
+
+
+def update_dotenv_file(env_path: Path, updates: dict[str, str]) -> list[str]:
+    """Atomically upsert allowed keys into `.env` without clobbering comments or untouched entries."""
+    filtered: dict[str, str] = {}
+    for k, v in updates.items():
+        if k not in _ALLOWED_ENV_KEYS:
+            continue
+        val = str(v).replace("\r", "").replace("\n", "").strip()
+        # Blank value on secret keys means "keep existing secret untouched"
+        if k in _SECRET_ENV_KEYS and not val:
+            continue
+        filtered[k] = val
+    if not filtered:
+        return []
+
+    lines = env_path.read_text(encoding="utf-8").splitlines() if env_path.is_file() else []
+    remaining = dict(filtered)
+    new_lines: list[str] = []
+    for raw in lines:
+        stripped = raw.strip()
+        if stripped and not stripped.startswith("#") and "=" in stripped:
+            key = stripped.split("=", 1)[0].strip()
+            if key in remaining:
+                new_lines.append(f"{key}={remaining.pop(key)}")
+                continue
+        new_lines.append(raw)
+    for k, v in remaining.items():
+        new_lines.append(f"{k}={v}")
+
+    env_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = env_path.with_suffix(".env.tmp")
+    tmp.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+    try:
+        tmp.chmod(0o600)
+    except OSError:
+        pass
+    os.replace(tmp, env_path)
+    return sorted(filtered.keys())
+
+
+class AdminAuthManager:
+    """One-time setup_token bootstrap + scrypt admin password + HttpOnly cookie/CSRF session manager."""
+
+    def __init__(self, workspace: Workspace) -> None:
+        self.workspace = workspace
+        self._lock = threading.Lock()
+        self._sessions: dict[str, dict[str, Any]] = {}
+        self._ip_failures: dict[str, deque[float]] = {}
+        self._bootstrap_env_password()
+
+    @property
+    def auth_path(self) -> Path:
+        return self.workspace.root / ".state" / "admin_auth.json"
+
+    @property
+    def setup_token_path(self) -> Path:
+        return self.workspace.root / ".state" / "setup_token.json"
+
+    def _bootstrap_env_password(self) -> None:
+        env_pw = os.environ.get("BETTER_ME_ADMIN_PASSWORD", "").strip()
+        if env_pw and len(env_pw) >= 8 and not self.is_initialized():
+            salt_hex = secrets.token_hex(16)
+            rec = {
+                "salt": salt_hex,
+                "password_hash": _hash_password(env_pw, salt_hex),
+                "initialized_at": utc_now_iso(),
+                "source": "env",
+            }
+            self.auth_path.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_text(self.auth_path, json.dumps(rec, ensure_ascii=False, indent=2))
+            self.setup_token_path.unlink(missing_ok=True)
+
+    def is_initialized(self) -> bool:
+        if not self.auth_path.is_file():
+            return False
+        try:
+            data = json.loads(self.auth_path.read_text(encoding="utf-8"))
+            return bool(isinstance(data, dict) and data.get("password_hash") and data.get("salt"))
+        except (OSError, json.JSONDecodeError):
+            return False
+
+    def ensure_setup_token(self) -> str:
+        """Return existing or newly generated one-time setup_token when Brain is not yet initialized."""
+        if self.is_initialized():
+            return ""
+        with self.workspace.file_lock("admin_auth"):
+            if self.is_initialized():
+                return ""
+            if self.setup_token_path.is_file():
+                try:
+                    data = json.loads(self.setup_token_path.read_text(encoding="utf-8"))
+                    tok = str(data.get("setup_token") or "").strip()
+                    if tok:
+                        return tok
+                except (OSError, json.JSONDecodeError):
+                    pass
+            tok = f"bms_{secrets.token_urlsafe(24)}"
+            self.setup_token_path.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_text(
+                self.setup_token_path,
+                json.dumps({"setup_token": tok, "created_at": utc_now_iso()}, ensure_ascii=False),
+            )
+            try:
+                self.setup_token_path.chmod(0o600)
+            except OSError:
+                pass
+            return tok
+
+    def _is_rate_limited(self, client_ip: str) -> bool:
+        now = time.time()
+        with self._lock:
+            dq = self._ip_failures.get(client_ip)
+            if not dq:
+                return False
+            while dq and (now - dq[0]) > _LOGIN_WINDOW_SEC:
+                dq.popleft()
+            return len(dq) >= _LOGIN_MAX_FAILURES
+
+    def _record_failure(self, client_ip: str) -> None:
+        now = time.time()
+        with self._lock:
+            dq = self._ip_failures.setdefault(client_ip, deque())
+            dq.append(now)
+            while dq and (now - dq[0]) > _LOGIN_WINDOW_SEC:
+                dq.popleft()
+
+    def _issue_session(self) -> tuple[str, str]:
+        sid = secrets.token_urlsafe(32)
+        csrf = secrets.token_urlsafe(24)
+        with self._lock:
+            self._sessions[sid] = {"csrf": csrf, "expires_at": time.time() + _SESSION_TTL_SEC}
+        return sid, csrf
+
+    def build_set_cookie(self, sid: str, *, secure: bool = False) -> str:
+        attrs = [
+            f"{_COOKIE_NAME}={sid}",
+            "Path=/setup",
+            "HttpOnly",
+            "SameSite=Strict",
+            f"Max-Age={_SESSION_TTL_SEC}",
+        ]
+        if secure:
+            attrs.append("Secure")
+        return "; ".join(attrs)
+
+    def initialize_admin(
+        self,
+        *,
+        setup_token: str,
+        password: str,
+        client_ip: str = "127.0.0.1",
+    ) -> tuple[int, dict[str, Any], str]:
+        if self._is_rate_limited(client_ip):
+            return HTTPStatus.TOO_MANY_REQUESTS, {"error": "Too many failed attempts; retry in 1 minute."}, ""
+        if self.is_initialized():
+            return HTTPStatus.CONFLICT, {"error": "Admin password is already initialized. Please sign in."}, ""
+        if len(password or "") < 8:
+            return HTTPStatus.BAD_REQUEST, {"error": "Admin password must be at least 8 characters."}, ""
+
+        expected = self.ensure_setup_token()
+        if not expected or not hmac.compare_digest(expected, (setup_token or "").strip()):
+            self._record_failure(client_ip)
+            return HTTPStatus.UNAUTHORIZED, {"error": "Invalid setup_token."}, ""
+
+        salt_hex = secrets.token_hex(16)
+        rec = {
+            "salt": salt_hex,
+            "password_hash": _hash_password(password, salt_hex),
+            "initialized_at": utc_now_iso(),
+            "source": "setup_ui",
+        }
+        with self.workspace.file_lock("admin_auth"):
+            atomic_write_text(self.auth_path, json.dumps(rec, ensure_ascii=False, indent=2))
+            try:
+                self.auth_path.chmod(0o600)
+            except OSError:
+                pass
+            self.setup_token_path.unlink(missing_ok=True)
+
+        sid, csrf = self._issue_session()
+        return HTTPStatus.OK, {"ok": True, "csrf_token": csrf}, sid
+
+    def login(self, *, password: str, client_ip: str = "127.0.0.1") -> tuple[int, dict[str, Any], str]:
+        if self._is_rate_limited(client_ip):
+            return HTTPStatus.TOO_MANY_REQUESTS, {"error": "Too many failed login attempts; retry later."}, ""
+        if not self.is_initialized():
+            return HTTPStatus.PRECONDITION_REQUIRED, {"error": "Brain not initialized yet; use setup_token first."}, ""
+        try:
+            data = json.loads(self.auth_path.read_text(encoding="utf-8"))
+            salt_hex = str(data.get("salt") or "")
+            expected_hash = str(data.get("password_hash") or "")
+        except (OSError, json.JSONDecodeError):
+            return HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Failed to read admin auth state."}, ""
+
+        actual_hash = _hash_password(password or "", salt_hex)
+        if not hmac.compare_digest(expected_hash, actual_hash):
+            self._record_failure(client_ip)
+            return HTTPStatus.UNAUTHORIZED, {"error": "Invalid admin password."}, ""
+
+        sid, csrf = self._issue_session()
+        return HTTPStatus.OK, {"ok": True, "csrf_token": csrf}, sid
+
+    def verify_session(
+        self,
+        cookie_header: str,
+        *,
+        csrf_header: str = "",
+        require_csrf: bool = False,
+    ) -> dict[str, Any] | None:
+        if not cookie_header:
+            return None
+        cookie: SimpleCookie[str] = SimpleCookie()
+        try:
+            cookie.load(cookie_header)
+        except Exception:  # noqa: BLE001
+            return None
+        morsel = cookie.get(_COOKIE_NAME)
+        if morsel is None:
+            return None
+        sid = morsel.value.strip()
+        if not sid:
+            return None
+        now = time.time()
+        with self._lock:
+            sess = self._sessions.get(sid)
+            if not sess or float(sess.get("expires_at") or 0) <= now:
+                self._sessions.pop(sid, None)
+                return None
+            if require_csrf:
+                if not csrf_header or not hmac.compare_digest(str(sess["csrf"]), csrf_header.strip()):
+                    return None
+            return {"sid": sid, "csrf_token": str(sess["csrf"])}
+
+
+class SetupController:
+    """Backend controller backing `/setup` and `/setup/api/*` endpoints."""
+
+    def __init__(
+        self,
+        workspace: Workspace,
+        config: Config,
+        registry: Any,
+        *,
+        env_file: Path | None = None,
+        listen_port: int = 8790,
+    ) -> None:
+        self.workspace = workspace
+        self.config = config
+        self.registry = registry
+        self.env_file = (env_file or Path(".env")).expanduser().resolve()
+        self.listen_port = listen_port
+        self.auth = AdminAuthManager(workspace)
+
+    def current_config(self) -> Config:
+        if self.env_file.is_file():
+            return Config.load(env_file=self.env_file, workspace_override=self.workspace.root)
+        return self.config
+
+    def handle_state(self, *, session: dict[str, Any] | None, request_host: str = "") -> tuple[int, dict[str, Any]]:
+        initialized = self.auth.is_initialized()
+        if session is None:
+            return HTTPStatus.OK, {
+                "initialized": initialized,
+                "authenticated": False,
+            }
+        cfg = self.current_config()
+        feishu = FeishuConnector(self.workspace, cfg)
+        return HTTPStatus.OK, {
+            "initialized": True,
+            "authenticated": True,
+            "csrf_token": session["csrf_token"],
+            "candidate_urls": _detect_candidate_brain_urls(self.listen_port, request_host),
+            "devices": self.registry.list_devices(),
+            "status": {
+                "ocr_backend": detect_ocr_backend(),
+                "inbox_pending": len(self.workspace.list_inbox()),
+                "outbox_pending": len(self.workspace.list_outbox(status="pending")),
+                "feishu_ready": feishu.is_ready(),
+                "telegram_ready": bool(cfg.telegram_bot_token and cfg.telegram_chat_id),
+                "bark_configured": bool(cfg.bark_url),
+                "ntfy_configured": bool(cfg.ntfy_url),
+            },
+            "settings": {
+                "BETTER_ME_PROVIDER": cfg.provider,
+                "BETTER_ME_MODEL": cfg.model,
+                "BETTER_ME_BASE_URL": cfg.base_url,
+                "BETTER_ME_IS_LOCAL_MODEL": "true" if cfg.is_local_model else "false",
+                "BETTER_ME_THINKING": cfg.thinking,
+                "BETTER_ME_NOTIFY_POLICY": cfg.notify_policy,
+                "BETTER_ME_EDGE_FALLBACK_MIN": str(cfg.edge_fallback_minutes),
+                "BETTER_ME_NOTIFY_WEBHOOK": cfg.notify_webhook,
+                "BETTER_ME_TELEGRAM_CHAT_ID": cfg.telegram_chat_id,
+                "BETTER_ME_NTFY_URL": cfg.ntfy_url,
+                "FEISHU_APP_ID": cfg.feishu_app_id,
+                "FEISHU_RELAY_URL": cfg.feishu_relay_url,
+                # Masked boolean indicators only (NEVER echo secrets)
+                "has_api_key": bool(cfg.api_key),
+                "has_feishu_secret": bool(cfg.feishu_app_secret),
+                "has_telegram_token": bool(cfg.telegram_bot_token),
+                "has_bark_url": bool(cfg.bark_url),
+                "has_ntfy_token": bool(cfg.ntfy_token),
+            },
+        }
+
+    def handle_save_config(self, payload: Any) -> tuple[int, dict[str, Any]]:
+        if not isinstance(payload, dict):
+            return HTTPStatus.BAD_REQUEST, {"error": "Expected JSON object"}
+        updates = {str(k): str(v) for k, v in payload.items() if isinstance(k, str)}
+        written = update_dotenv_file(self.env_file, updates)
+        return HTTPStatus.OK, {"ok": True, "updated_keys": written, "note": "Saved to .env; restart Brain if LLM model changed."}
+
+    def handle_test_llm(self, payload: Any) -> tuple[int, dict[str, Any]]:
+        cfg = self.current_config()
+        overrides = payload if isinstance(payload, dict) else {}
+        test_cfg = Config(
+            provider=str(overrides.get("BETTER_ME_PROVIDER") or cfg.provider),
+            model=str(overrides.get("BETTER_ME_MODEL") or cfg.model),
+            api_key=str(overrides.get("BETTER_ME_API_KEY") or cfg.api_key),
+            base_url=str(overrides.get("BETTER_ME_BASE_URL") or cfg.base_url),
+            is_local_model=str(overrides.get("BETTER_ME_IS_LOCAL_MODEL") or str(cfg.is_local_model)).lower() == "true",
+            workspace_dir=self.workspace.root,
+        )
+        try:
+            client = create_llm_client(test_cfg)
+            resp = client.chat([{"role": "user", "content": "Reply with OK."}], tools=None)
+            return HTTPStatus.OK, {"ok": True, "reply": (resp.content or "OK")[:120]}
+        except Exception as exc:  # noqa: BLE001
+            return HTTPStatus.BAD_GATEWAY, {"ok": False, "error": str(exc)[:240]}
+
+    def handle_create_pair(self, payload: Any) -> tuple[int, dict[str, Any]]:
+        body = payload if isinstance(payload, dict) else {}
+        brain_url = str(body.get("brain_url") or "").strip()
+        ttl = int(body.get("ttl_seconds") or 300)
+        info = self.registry.create_pair_code(ttl_seconds=ttl, brain_url=brain_url)
+        return HTTPStatus.OK, info
+
+    def handle_revoke_device(self, payload: Any) -> tuple[int, dict[str, Any]]:
+        if not isinstance(payload, dict) or not payload.get("device_id"):
+            return HTTPStatus.BAD_REQUEST, {"error": "Missing device_id"}
+        did = str(payload["device_id"]).strip()
+        ok = self.registry.revoke_device(did)
+        return (HTTPStatus.OK if ok else HTTPStatus.NOT_FOUND), {"device_id": did, "revoked": ok}
+
+    def handle_feishu_auth_url(self) -> tuple[int, dict[str, Any]]:
+        cfg = self.current_config()
+        feishu = FeishuConnector(self.workspace, cfg)
+        if not feishu.is_configured():
+            return HTTPStatus.BAD_REQUEST, {"error": "Configure FEISHU_APP_ID/SECRET or FEISHU_RELAY_URL first."}
+        try:
+            url = feishu.build_authorize_url()
+            return HTTPStatus.OK, {"ok": True, "authorize_url": url}
+        except Exception as exc:  # noqa: BLE001
+            return HTTPStatus.BAD_REQUEST, {"error": str(exc)}
+
+    def handle_feishu_exchange(self, payload: Any) -> tuple[int, dict[str, Any]]:
+        """Headless no-SSH Feishu OAuth completion: accepts either raw code or pasted callback URL."""
+        if not isinstance(payload, dict):
+            return HTTPStatus.BAD_REQUEST, {"error": "Expected JSON object"}
+        raw_input = str(payload.get("callback_url") or payload.get("code") or "").strip()
+        if not raw_input:
+            return HTTPStatus.BAD_REQUEST, {"error": "Provide callback_url or code"}
+        code = raw_input
+        if "://" in raw_input or "?" in raw_input:
+            qs = parse_qs(urlparse(raw_input).query)
+            code = (qs.get("code") or [""])[0].strip()
+        if not code:
+            return HTTPStatus.BAD_REQUEST, {"error": "Could not extract `code` query parameter from pasted URL"}
+        cfg = self.current_config()
+        feishu = FeishuConnector(self.workspace, cfg)
+        try:
+            res = feishu.exchange_code(code)
+            return HTTPStatus.OK, {"ok": True, "user_name": res.get("user_name") or "", "open_id": res.get("open_id") or ""}
+        except Exception as exc:  # noqa: BLE001
+            return HTTPStatus.BAD_GATEWAY, {"ok": False, "error": str(exc)[:240]}
+
+    def handle_import_bundle(self, raw_bytes: bytes) -> tuple[int, dict[str, Any]]:
+        try:
+            res = import_workspace_bundle(self.workspace, raw_bytes)
+            return HTTPStatus.OK, res
+        except BundleSecurityError as exc:
+            return HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)}
+
+
+SETUP_HTML = """<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Better Me Brain · Setup &amp; Pairing</title>
+<style>
+  :root { --bg:#0d1117; --card:#161b22; --border:#30363d; --text:#e6edf3; --muted:#8b949e; --accent:#58a6ff; --ok:#3fb950; --danger:#f85149; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--text); line-height:1.5; }
+  .wrap { max-width:860px; margin:32px auto; padding:0 16px 48px; }
+  h1 { font-size:22px; margin:0 0 6px; }
+  .sub { color:var(--muted); font-size:13px; margin-bottom:24px; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:18px 20px; margin-bottom:16px; }
+  .card h2 { font-size:15px; margin:0 0 12px; display:flex; align-items:center; justify-content:space-between; }
+  label { display:block; font-size:12px; color:var(--muted); margin:10px 0 4px; }
+  input, select { width:100%; padding:8px 10px; border-radius:6px; border:1px solid var(--border); background:#0d1117; color:var(--text); font-size:13px; }
+  .row { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+  button { background:var(--accent); color:#0d1117; border:none; border-radius:6px; padding:8px 14px; font-weight:600; font-size:13px; cursor:pointer; margin-top:12px; }
+  button.sec { background:#21262d; color:var(--text); border:1px solid var(--border); }
+  button.danger { background:transparent; color:var(--danger); border:1px solid var(--danger); padding:4px 10px; margin-top:0; font-size:12px; }
+  .pill { font-size:11px; padding:2px 8px; border-radius:12px; background:#21262d; color:var(--muted); }
+  .pill.ok { color:var(--ok); border:1px solid rgba(63,185,80,.4); }
+  .mono { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; background:#0d1117; padding:10px; border-radius:6px; border:1px solid var(--border); word-break:break-all; font-size:12px; margin-top:10px; }
+  .msg { font-size:12px; margin-top:8px; color:var(--ok); }
+  .msg.err { color:var(--danger); }
+  table { width:100%; border-collapse:collapse; font-size:12px; margin-top:10px; }
+  th, td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--border); }
+  .hide { display:none; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Better Me Brain</h1>
+  <div class="sub">单租户个人常驻主脑 · 初始化、多设备配对与可选外部通道配置</div>
+
+  <div id="initCard" class="card hide">
+    <h2>首次初始化安全认证</h2>
+    <div class="sub">请从 Brain 启动日志（或 <code>docker logs</code>）中复制一次性 <code>setup_token</code>，并设置管理员口令（至少 8 位）。</div>
+    <label>一次性 Setup Token</label>
+    <input id="setupToken" placeholder="bms_..." autocomplete="off" />
+    <label>设置管理员口令</label>
+    <input id="initPassword" type="password" placeholder="至少 8 位字符" />
+    <button onclick="doInit()">初始化并登录</button>
+    <div id="initMsg" class="msg"></div>
+  </div>
+
+  <div id="loginCard" class="card hide">
+    <h2>管理员登录</h2>
+    <label>管理员口令</label>
+    <input id="loginPassword" type="password" placeholder="输入管理员口令" />
+    <button onclick="doLogin()">登录</button>
+    <div id="loginMsg" class="msg"></div>
+  </div>
+
+  <div id="mainPanel" class="hide">
+    <div class="card">
+      <h2>1. 配对 Better Me Edge 随身设备 <span id="statusPills"></span></h2>
+      <div class="row">
+        <div>
+          <label>Edge 访问本 Brain 的地址（局域网 / Tailscale / EasyTier / HTTPS 域名）</label>
+          <input id="brainUrlInput" placeholder="http://100.64.0.10:8790" />
+        </div>
+        <div style="display:flex;align-items:flex-end;">
+          <button onclick="createPairCode()">生成 5 分钟一次性配对码</button>
+        </div>
+      </div>
+      <div id="pairResult" class="mono hide"></div>
+      <table id="deviceTable"><thead><tr><th>设备名</th><th>平台</th><th>Device ID</th><th>最近活跃</th><th>操作</th></tr></thead><tbody></tbody></table>
+    </div>
+
+    <div class="card">
+      <h2>2. 大模型与推送路由策略</h2>
+      <div class="row">
+        <div><label>Provider</label><select id="cfg_BETTER_ME_PROVIDER"><option value="openai_compat">openai_compat (OpenAI/DeepSeek/Qwen/Ollama)</option><option value="gemini">gemini</option><option value="anthropic">anthropic</option></select></div>
+        <div><label>Model</label><input id="cfg_BETTER_ME_MODEL" /></div>
+        <div><label>Base URL</label><input id="cfg_BETTER_ME_BASE_URL" /></div>
+        <div><label>API Key（留空保持已保存密钥不变）</label><input id="cfg_BETTER_ME_API_KEY" type="password" placeholder="留空不覆盖" /></div>
+        <div><label>推送路由策略</label><select id="cfg_BETTER_ME_NOTIFY_POLICY"><option value="edge_then_fallback">edge_then_fallback（默认：活跃走 Edge，离机转外部 App）</option><option value="edge_only">edge_only（纯官方 Edge，不走外部 App）</option><option value="always_external">always_external（始终同步推往外部 App）</option></select></div>
+        <div><label>离机降级等待（分钟）</label><input id="cfg_BETTER_ME_EDGE_FALLBACK_MIN" type="number" min="0" /></div>
+      </div>
+      <button onclick="saveSettings()">保存配置</button>
+      <button class="sec" onclick="testLLM()">测试模型连通性</button>
+      <div id="cfgMsg" class="msg"></div>
+    </div>
+
+    <div class="card">
+      <h2>3. 可选外部推送 / 对话 App（全部按需启用）</h2>
+      <div class="row">
+        <div><label>Telegram Bot Token（留空不变）</label><input id="cfg_BETTER_ME_TELEGRAM_BOT_TOKEN" type="password" /></div>
+        <div><label>Telegram 本人 Chat ID</label><input id="cfg_BETTER_ME_TELEGRAM_CHAT_ID" /></div>
+        <div><label>Bark URL（iOS 强提醒，留空不变）</label><input id="cfg_BETTER_ME_BARK_URL" type="password" placeholder="https://api.day.app/your_key" /></div>
+        <div><label>ntfy Topic URL</label><input id="cfg_BETTER_ME_NTFY_URL" placeholder="https://ntfy.sh/your-secret-topic" /></div>
+        <div><label>飞书 App ID</label><input id="cfg_FEISHU_APP_ID" /></div>
+        <div><label>飞书 App Secret（留空不变）</label><input id="cfg_FEISHU_APP_SECRET" type="password" /></div>
+        <div><label>团队飞书 Relay URL（可选）</label><input id="cfg_FEISHU_RELAY_URL" /></div>
+        <div><label>通用 Webhook URL（可选）</label><input id="cfg_BETTER_ME_NOTIFY_WEBHOOK" /></div>
+      </div>
+      <button onclick="saveSettings()">保存外部通道</button>
+      <button class="sec" onclick="getFeishuUrl()">获取飞书授权链接（免 SSH）</button>
+      <div id="feishuAuthBox" class="hide" style="margin-top:10px;">
+        <div id="feishuAuthLink" class="mono"></div>
+        <label>授权完成后，把浏览器跳转后的完整网址（含 <code>?code=...</code>）粘贴到这里：</label>
+        <input id="feishuCallbackUrl" placeholder="http://127.0.0.1:8765/oauth/feishu/callback?code=..." />
+        <button class="sec" onclick="completeFeishuOAuth()">完成飞书绑定</button>
+      </div>
+      <div id="extMsg" class="msg"></div>
+    </div>
+
+    <div class="card">
+      <h2>4. 导入旧单机迁移包（.bm-bundle）</h2>
+      <input id="bundleFile" type="file" accept=".bm-bundle,.zip" />
+      <button class="sec" onclick="uploadBundle()">上传并安全导入</button>
+      <div id="bundleMsg" class="msg"></div>
+    </div>
+  </div>
+</div>
+<script>
+let CSRF = "";
+async function api(path, method="GET", body=null) {
+  const hdrs = {};
+  if (CSRF) hdrs["X-CSRF-Token"] = CSRF;
+  if (body !== null && !(body instanceof ArrayBuffer)) hdrs["Content-Type"] = "application/json";
+  const res = await fetch(path, { method, headers: hdrs, body: body instanceof ArrayBuffer ? body : (body ? JSON.stringify(body) : null) });
+  const data = await res.json().catch(() => ({}));
+  return { ok: res.ok, status: res.status, data };
+}
+async function loadState() {
+  const r = await api("/setup/api/state");
+  document.getElementById("initCard").classList.toggle("hide", r.data.initialized);
+  document.getElementById("loginCard").classList.toggle("hide", !r.data.initialized || r.data.authenticated);
+  document.getElementById("mainPanel").classList.toggle("hide", !r.data.authenticated);
+  if (!r.data.authenticated) return;
+  CSRF = r.data.csrf_token || "";
+  if (r.data.candidate_urls && r.data.candidate_urls.length) document.getElementById("brainUrlInput").value = r.data.candidate_urls[0];
+  const st = r.data.status || {};
+  document.getElementById("statusPills").innerHTML = `<span class="pill ok">OCR: ${st.ocr_backend}</span> <span class="pill">inbox: ${st.inbox_pending}</span>`;
+  const s = r.data.settings || {};
+  for (const k of Object.keys(s)) {
+    const el = document.getElementById("cfg_" + k);
+    if (el && typeof s[k] === "string") el.value = s[k];
+  }
+  const tbody = document.querySelector("#deviceTable tbody");
+  tbody.innerHTML = (r.data.devices || []).map(d => `<tr><td>${d.device_name}${d.revoked?" (已吊销)":""}</td><td>${d.platform}</td><td><code>${d.device_id}</code></td><td>${(d.last_seen_at||"").slice(0,16)}</td><td>${d.revoked?"":`<button class="danger" onclick="revokeDev('${d.device_id}')">吊销</button>`}</td></tr>`).join("") || "<tr><td colspan=5 style='color:#8b949e'>暂无已配对 Edge 设备</td></tr>";
+}
+async function doInit() {
+  const r = await api("/setup/api/init", "POST", { setup_token: document.getElementById("setupToken").value, password: document.getElementById("initPassword").value });
+  const el = document.getElementById("initMsg");
+  el.className = r.ok ? "msg" : "msg err";
+  el.textContent = r.ok ? "初始化成功" : (r.data.error || "失败");
+  if (r.ok) loadState();
+}
+async function doLogin() {
+  const r = await api("/setup/api/login", "POST", { password: document.getElementById("loginPassword").value });
+  const el = document.getElementById("loginMsg");
+  el.className = r.ok ? "msg" : "msg err";
+  el.textContent = r.ok ? "登录成功" : (r.data.error || "登录失败");
+  if (r.ok) loadState();
+}
+async function createPairCode() {
+  const r = await api("/setup/api/pair-code", "POST", { brain_url: document.getElementById("brainUrlInput").value });
+  const box = document.getElementById("pairResult");
+  box.classList.remove("hide");
+  box.textContent = r.ok ? `配对码: ${r.data.pair_code}\n配对串: ${r.data.pairing_uri || "(未填 URL)"}\n有效期至: ${r.data.expires_at}\n命令行示例: better-me-edge pair "${r.data.pairing_uri || ""}"` : (r.data.error || "失败");
+}
+async function revokeDev(id) {
+  await api("/setup/api/revoke", "POST", { device_id: id });
+  loadState();
+}
+async function saveSettings() {
+  const keys = ["BETTER_ME_PROVIDER","BETTER_ME_MODEL","BETTER_ME_BASE_URL","BETTER_ME_API_KEY","BETTER_ME_NOTIFY_POLICY","BETTER_ME_EDGE_FALLBACK_MIN","BETTER_ME_TELEGRAM_BOT_TOKEN","BETTER_ME_TELEGRAM_CHAT_ID","BETTER_ME_BARK_URL","BETTER_ME_NTFY_URL","FEISHU_APP_ID","FEISHU_APP_SECRET","FEISHU_RELAY_URL","BETTER_ME_NOTIFY_WEBHOOK"];
+  const payload = {};
+  for (const k of keys) { const el = document.getElementById("cfg_" + k); if (el) payload[k] = el.value; }
+  const r = await api("/setup/api/config", "POST", payload);
+  const el = document.getElementById("cfgMsg");
+  el.className = r.ok ? "msg" : "msg err";
+  el.textContent = r.ok ? ("已保存: " + (r.data.updated_keys || []).join(", ")) : (r.data.error || "失败");
+}
+async function testLLM() {
+  const r = await api("/setup/api/test-llm", "POST", { BETTER_ME_PROVIDER: document.getElementById("cfg_BETTER_ME_PROVIDER").value, BETTER_ME_MODEL: document.getElementById("cfg_BETTER_ME_MODEL").value, BETTER_ME_BASE_URL: document.getElementById("cfg_BETTER_ME_BASE_URL").value, BETTER_ME_API_KEY: document.getElementById("cfg_BETTER_ME_API_KEY").value });
+  const el = document.getElementById("cfgMsg");
+  el.className = r.ok ? "msg" : "msg err";
+  el.textContent = r.ok ? ("连通成功: " + r.data.reply) : ("连通失败: " + (r.data.error || ""));
+}
+async function getFeishuUrl() {
+  const r = await api("/setup/api/feishu/auth-url", "POST", {});
+  if (r.ok) {
+    document.getElementById("feishuAuthBox").classList.remove("hide");
+    document.getElementById("feishuAuthLink").innerHTML = `<a href="${r.data.authorize_url}" target="_blank" style="color:#58a6ff">点此打开飞书授权页面</a>`;
+  } else { document.getElementById("extMsg").textContent = r.data.error || "请先保存飞书配置"; }
+}
+async function completeFeishuOAuth() {
+  const r = await api("/setup/api/feishu/exchange", "POST", { callback_url: document.getElementById("feishuCallbackUrl").value });
+  const el = document.getElementById("extMsg");
+  el.className = r.ok ? "msg" : "msg err";
+  el.textContent = r.ok ? ("飞书绑定成功: " + (r.data.user_name || r.data.open_id)) : (r.data.error || "失败");
+  if (r.ok) loadState();
+}
+async function uploadBundle() {
+  const f = document.getElementById("bundleFile").files[0];
+  if (!f) return;
+  const buf = await f.arrayBuffer();
+  const r = await api("/setup/api/import-bundle", "POST", buf);
+  const el = document.getElementById("bundleMsg");
+  el.className = r.ok ? "msg" : "msg err";
+  el.textContent = r.ok ? `导入成功：${r.data.imported_count} 个文件 (commit ${r.data.commit})` : (r.data.error || "导入失败");
+}
+loadState();
+</script>
+</body>
+</html>
+"""

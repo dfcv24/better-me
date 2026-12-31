@@ -91,6 +91,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p_rep = sub.add_parser("replay", help="Run chronological local replay evaluation on a JSONL dataset.")
     p_rep.add_argument("dataset", help="Path to chronological JSONL file.")
 
+    p_exp = sub.add_parser("export-bundle", help="Export workspace memories & safe state to a portable .bm-bundle ZIP.")
+    p_exp.add_argument("dest", help="Output .bm-bundle file path.")
+    p_exp.add_argument("--no-state", action="store_true", help="Exclude OAuth/identity .state files.")
+
+    p_imp = sub.add_parser("import-bundle", help="Safely import a .bm-bundle migration ZIP into workspace.")
+    p_imp.add_argument("bundle", help="Path to .bm-bundle ZIP file.")
+
     p_dae = sub.add_parser("daemon", help="Start foreground heartbeat, real-time Feishu DM chat & outbox daemon.")
     p_dae.add_argument("--wake-every-min", type=int, default=60)
     p_dae.add_argument("--poll-sec", type=int, default=3)
@@ -448,6 +455,20 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "replay":
         report = run_chronological_replay(Path(args.dataset), workspace, config)
         print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.command == "export-bundle":
+        from better_me.bundle import export_workspace_bundle
+
+        res = export_workspace_bundle(workspace, Path(args.dest), include_state=not args.no_state)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.command == "import-bundle":
+        from better_me.bundle import import_workspace_bundle
+
+        res = import_workspace_bundle(workspace, Path(args.bundle))
+        print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
 
     if args.command == "daemon":
