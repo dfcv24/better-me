@@ -374,3 +374,48 @@ def validate_feedback_request(raw: Any) -> dict[str, Any]:
         "note": _opt_str(raw, "note", "", max_len=4000),
         "deliver_after": _opt_str(raw, "deliver_after", "", max_len=64),
     }
+
+
+def validate_query_search_request(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ProtocolValidationError("Query search payload must be a JSON object")
+    query = _req_str(raw, "query", max_len=500)
+    scope = _opt_str(raw, "scope", ".", max_len=64)
+    if scope not in (".", "archive", "memory", "outputs"):
+        scope = "."
+    source = _opt_str(raw, "source", "", max_len=80)
+    actor = _opt_str(raw, "actor", "", max_len=24).lower()
+    if actor and actor not in ("user", "other", "pa", "system"):
+        actor = ""
+    days = max(0, min(3650, int(raw.get("days") or 0)))
+    limit = max(1, min(30, int(raw.get("limit") or 10)))
+    return {
+        "query": query,
+        "scope": scope,
+        "source": source,
+        "actor": actor,
+        "days": days,
+        "limit": limit,
+    }
+
+
+def validate_query_context_request(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ProtocolValidationError("Query context payload must be a JSON object")
+    sections_raw = raw.get("sections")
+    allowed = {"threads", "principles", "self", "recent", "interests", "topics"}
+    sections: list[str] = []
+    if isinstance(sections_raw, list):
+        for s in sections_raw[:10]:
+            val = str(s or "").strip().lower()
+            if val in allowed and val not in sections:
+                sections.append(val)
+    topic_name = _opt_str(raw, "topic_name", "", max_len=120)
+    person_query = _opt_str(raw, "person_query", "", max_len=120)
+    person_depth = 2 if int(raw.get("person_depth") or 1) >= 2 else 1
+    return {
+        "sections": sections,
+        "topic_name": topic_name,
+        "person_query": person_query,
+        "person_depth": person_depth,
+    }

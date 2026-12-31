@@ -1,0 +1,272 @@
+"""Lightweight localhost-only (127.0.0.1:8791) Edge Companion Web UI for Mac, Windows, and Linux.
+
+Gives non-technical users zero-terminal pairing, traffic-light diagnostics, per-project privacy rules,
+quick chat with Brain, and one-click redacted issue report copying.
+"""
+
+from __future__ import annotations
+
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+import threading
+from typing import Any
+from urllib.parse import urlparse
+
+from better_me_edge.client import BrainClientError
+from better_me_edge.config import EdgeConfig
+from better_me_edge.runner import EdgeRunner
+
+
+EDGE_UI_HTML = """<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Better Me Edge · Companion</title>
+<style>
+  :root { --bg:#0d1117; --card:#161b22; --border:#30363d; --text:#e6edf3; --muted:#8b949e; --accent:#58a6ff; --ok:#3fb950; --warn:#d29922; --danger:#f85149; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--text); line-height:1.5; }
+  .wrap { max-width:780px; margin:28px auto; padding:0 16px 40px; }
+  h1 { font-size:20px; margin:0 0 4px; }
+  .sub { color:var(--muted); font-size:12px; margin-bottom:20px; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:16px 18px; margin-bottom:14px; }
+  .card h2 { font-size:14px; margin:0 0 10px; display:flex; align-items:center; justify-content:space-between; }
+  label { display:block; font-size:12px; color:var(--muted); margin:8px 0 4px; }
+  input, select, textarea { width:100%; padding:8px 10px; border-radius:6px; border:1px solid var(--border); background:#0d1117; color:var(--text); font-size:13px; }
+  .row { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+  button { background:var(--accent); color:#0d1117; border:none; border-radius:6px; padding:7px 14px; font-weight:600; font-size:13px; cursor:pointer; margin-top:10px; }
+  button.sec { background:#21262d; color:var(--text); border:1px solid var(--border); }
+  .dot { display:inline-block; width:9px; height:9px; border-radius:50%; margin-right:6px; }
+  .green { background:var(--ok); } .yellow { background:var(--warn); } .red { background:var(--danger); }
+  .msg { font-size:12px; margin-top:8px; color:var(--ok); white-space:pre-wrap; }
+  .msg.err { color:var(--danger); }
+  table { width:100%; border-collapse:collapse; font-size:12px; margin-top:8px; }
+  th, td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--border); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Better Me Edge</h1>
+  <div class="sub">随身边缘伴侣（仅本机 127.0.0.1 可访问）· 感官采集、断网缓传、原生通知与只读 MCP</div>
+
+  <div class="card">
+    <h2>1. 红绿灯状态体检 <button class="sec" style="margin:0;padding:4px 10px;font-size:12px;" onclick="refresh()">刷新</button></h2>
+    <div id="doctorBox" style="font-size:13px;">加载中...</div>
+    <button class="sec" onclick="syncNow()">立即同步一次</button>
+    <button class="sec" onclick="copyDiag()">复制脱敏诊断报告</button>
+    <div id="syncMsg" class="msg"></div>
+  </div>
+
+  <div class="card">
+    <h2>2. 配对 Better Me Brain</h2>
+    <label>粘贴 Brain Setup 页生成的配对串（<code>bm://pair?...</code>）</label>
+    <input id="pairUri" placeholder="bm://pair?url=http%3A%2F%2F100.64.0.10%3A8790&code=..." />
+    <label>本设备名称（可选）</label>
+    <input id="devName" placeholder="My MacBook / Office Windows" />
+    <button onclick="doPair()">一键配对</button>
+    <div id="pairMsg" class="msg"></div>
+  </div>
+
+  <div class="card">
+    <h2>3. 项目隐私白名单与 Git 监控</h2>
+    <div class="row">
+      <div><label>本地项目目录绝对路径</label><input id="projPath" placeholder="/Users/alex/code/my-app" /></div>
+      <div><label>隐私档位</label><select id="projPolicy"><option value="normal">normal（脱敏采集）</option><option value="local_only">local_only（仅本地模型可见）</option><option value="ignore">ignore（完全忽略，永不采集）</option></select></div>
+    </div>
+    <label><input id="projGit" type="checkbox" style="width:auto;margin-right:6px;" /> 同时采集该仓库的 Git Commit 摘要与 docs/*.md 变更（绝不上传源码）</label>
+    <button class="sec" onclick="addProject()">保存项目规则</button>
+    <table id="projTable"><thead><tr><th>目录</th><th>策略</th><th>Git 摘要</th></tr></thead><tbody></tbody></table>
+  </div>
+
+  <div class="card">
+    <h2>4. 向 Brain 快捷对话</h2>
+    <textarea id="chatInput" rows="2" placeholder="直接问你的 Better Me Brain..."></textarea>
+    <button onclick="sendChat()">发送</button>
+    <div id="chatReply" class="msg" style="color:var(--text);"></div>
+  </div>
+</div>
+<script>
+let LAST_DOC = null;
+async function api(path, method="GET", body=null) {
+  const res = await fetch(path, { method, headers: body ? {"Content-Type":"application/json"} : {}, body: body ? JSON.stringify(body) : null });
+  return { ok: res.ok, data: await res.json().catch(() => ({})) };
+}
+async function refresh() {
+  const r = await api("/api/status");
+  if (!r.ok) return;
+  LAST_DOC = r.data.doctor;
+  const c = r.data.doctor.checks;
+  document.getElementById("devName").value = r.data.config.device_name || "";
+  document.getElementById("doctorBox").innerHTML = `
+    <div><span class="dot ${c.brain.status}"></span><strong>Brain 连接：</strong> ${c.brain.paired ? (c.brain.status==="green" ? `在线 (${c.brain.latency_ms}ms · ${r.data.config.brain_url})` : `离线 (${c.brain.error})`) : "尚未配对"}</div>
+    <div><span class="dot ${c.queue.status}"></span><strong>本地队列：</strong> 待传 ${c.queue.pending} · 死信 ${c.queue.dead_letter} · 活跃会话草稿 ${c.queue.active_drafts}</div>
+    <div><span class="dot green"></span><strong>桌面 Agent：</strong> Antigravity(${c.agent_logs.detected_sessions.antigravity}) / Codex(${c.agent_logs.detected_sessions.codex}) / Claude(${c.agent_logs.detected_sessions.claude_code})</div>
+    <div><span class="dot ${c.wechat.ready?'green':'yellow'}"></span><strong>微信只读：</strong> ${c.wechat.ready ? "就绪 ("+c.wechat.active_wxid+")" : (c.wechat.reason || "未开启")}</div>`;
+  const tbody = document.querySelector("#projTable tbody");
+  tbody.innerHTML = (r.data.config.project_rules || []).map(p => `<tr><td><code>${p.path}</code></td><td>${p.policy}</td><td>${p.git_watch?"开启":"关闭"}</td></tr>`).join("") || "<tr><td colspan=3 style='color:#8b949e'>暂未配置项目规则</td></tr>";
+}
+async function doPair() {
+  const r = await api("/api/pair", "POST", { uri: document.getElementById("pairUri").value, device_name: document.getElementById("devName").value });
+  const el = document.getElementById("pairMsg");
+  el.className = r.ok ? "msg" : "msg err";
+  el.textContent = r.ok ? `配对成功！device_id=${r.data.device_id}` : (r.data.error || "配对失败");
+  if (r.ok) refresh();
+}
+async function addProject() {
+  await api("/api/project", "POST", { path: document.getElementById("projPath").value, policy: document.getElementById("projPolicy").value, git_watch: document.getElementById("projGit").checked });
+  document.getElementById("projPath").value = "";
+  refresh();
+}
+async function syncNow() {
+  const r = await api("/api/sync-once", "POST", { flush_agents: true });
+  const el = document.getElementById("syncMsg");
+  el.className = r.ok ? "msg" : "msg err";
+  el.textContent = r.ok ? `同步完成：上传 ${r.data.flushed.sent} 条，剩余待传 ${r.data.flushed.queue.pending} 条` : (r.data.error || "失败");
+  refresh();
+}
+async function sendChat() {
+  const el = document.getElementById("chatReply");
+  el.textContent = "思考中...";
+  const r = await api("/api/chat", "POST", { text: document.getElementById("chatInput").value });
+  el.className = r.ok ? "msg" : "msg err";
+  el.textContent = r.ok ? (r.data.reply || "(空回复)") : (r.data.error || "失败");
+}
+function copyDiag() {
+  if (!LAST_DOC) return;
+  navigator.clipboard.writeText(JSON.stringify(LAST_DOC, null, 2));
+  document.getElementById("syncMsg").textContent = "已复制脱敏诊断报告到剪贴板";
+}
+refresh();
+</script>
+</body>
+</html>
+"""
+
+
+class EdgeLocalUIServer:
+    """Strictly loopback-only (127.0.0.1) local web control plane for Better Me Edge."""
+
+    def __init__(self, runner: EdgeRunner, *, port: int = 8791) -> None:
+        self.runner = runner
+        self.port = int(port)
+        self._httpd: ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+
+    def _build_handler(self) -> type[BaseHTTPRequestHandler]:
+        runner = self.runner
+
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+            def _send_json(self, status: int, body: dict[str, Any]) -> None:
+                raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+                self.send_response(int(status))
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def _read_json(self) -> dict[str, Any]:
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                if length <= 0 or length > 1024 * 1024:
+                    return {}
+                raw = self.rfile.read(length)
+                try:
+                    data = json.loads(raw.decode("utf-8"))
+                    return data if isinstance(data, dict) else {}
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    return {}
+
+            def do_GET(self) -> None:  # noqa: N802
+                path = urlparse(self.path).path.rstrip("/") or "/"
+                if path == "/":
+                    raw = EDGE_UI_HTML.encode("utf-8")
+                    self.send_response(int(HTTPStatus.OK))
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.send_header("X-Frame-Options", "DENY")
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                if path == "/api/status":
+                    safe_cfg = runner.config.to_dict()
+                    safe_cfg.pop("device_token", None)
+                    self._send_json(HTTPStatus.OK, {"doctor": runner.doctor(), "config": safe_cfg})
+                    return
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+
+            def do_POST(self) -> None:  # noqa: N802
+                path = urlparse(self.path).path.rstrip("/") or "/"
+                body = self._read_json()
+                if path == "/api/pair":
+                    uri = str(body.get("uri") or "").strip()
+                    dev_name = str(body.get("device_name") or "").strip()
+                    if dev_name:
+                        runner.config.device_name = dev_name
+                    try:
+                        res = runner.client.pair_from_uri(uri, self_identities=runner.detect_self_identities())
+                        safe = {k: v for k, v in res.items() if k != "device_token"}
+                        self._send_json(HTTPStatus.OK, safe)
+                    except (BrainClientError, ValueError) as exc:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+                if path == "/api/project":
+                    p = str(body.get("path") or "").strip()
+                    if not p:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Missing path"})
+                        return
+                    try:
+                        rule = runner.config.upsert_project_rule(
+                            Path(p),
+                            policy=str(body.get("policy") or "normal"),
+                            git_watch=bool(body.get("git_watch", False)),
+                        )
+                        runner.config.save()
+                        self._send_json(HTTPStatus.OK, rule.to_dict())
+                    except ValueError as exc:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+                if path == "/api/sync-once":
+                    res = runner.sync_once(flush_agents=bool(body.get("flush_agents", False)))
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+                if path == "/api/chat":
+                    txt = str(body.get("text") or "").strip()
+                    if not txt:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Empty message"})
+                        return
+                    try:
+                        res = runner.client.chat(txt, session_hint="edge_local_ui")
+                        self._send_json(HTTPStatus.OK, res)
+                    except BrainClientError as exc:
+                        self._send_json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
+                    return
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+
+        return _Handler
+
+    def start(self) -> tuple[str, int]:
+        httpd = ThreadingHTTPServer(("127.0.0.1", self.port), self._build_handler())
+        httpd.daemon_threads = True
+        self._httpd = httpd
+        t = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.25}, daemon=True, name="edge-local-ui")
+        t.start()
+        self._thread = t
+        addr = httpd.server_address
+        return str(addr[0]), int(addr[1])
+
+    def stop(self) -> None:
+        if self._httpd is not None:
+            try:
+                self._httpd.shutdown()
+                self._httpd.server_close()
+            except OSError:
+                pass
+            self._httpd = None
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+            self._thread = None

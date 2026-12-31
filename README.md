@@ -15,9 +15,50 @@
 3. **后台真推进 + 三层克制发声 + 实时秒回**：后台先穷尽只读自查并把能做完的分析/备料落盘 `outputs/`（重活派给隔离上下文的 `spawn_worker`）；按**静默 / `on_next_chat` 兜里备料 / `push` 破静默推送**三层节奏克制发声（支持合并、改写、撤回与 24h 无回应静默反馈）；飞书私聊与 CLI 支持秒级实时对话。
 4. **三路现实对账自校准**：事前静默记录影子预判（`prediction_check`）、双边发声与漏报复盘（`ignore/dismiss` + `missed_alert`），以及对外代笔前自动从历史归档抽取本人真实原话与气泡节奏（`sample_my_messages`）并在发出后做口吻对账（`voice_check`）。
 
-## 快速开始（macOS 一键安装，零手改 `.env`）
+## 快速开始
 
 核心运行时零第三方重依赖，支持任意 **OpenAI 兼容接口**（OpenAI / DeepSeek / Qwen / OpenRouter / Ollama / vLLM，支持思考开关与思考程度）、**Anthropic** 与 **Gemini**。
+
+### 方式一：Brain（7×24 常驻主脑）+ Edge（多端随身伴侣，开源推荐形态）
+
+**1. 部署你的个人单租户 Brain**（家庭 Ubuntu / 家庭 Mac mini / 云端 Ubuntu）：
+
+```bash
+# Docker 一键启动（支持 --profile easytier | tailscale | caddy | cloudflare | frpc）
+bash deploy/install-brain.sh
+
+# 或家庭 Mac mini / Ubuntu 原生 systemd / launchd 模式：
+bash deploy/install-brain.sh --native
+```
+
+启动后在浏览器打开 `http://<你的Brain地址>:8790/setup`，输入日志打印的一次性 `setup_token` 设置管理员口令，即可可视化配置模型、可选外部推送 App（Telegram / Bark / ntfy / 飞书免 SSH 绑定），并生成 5 分钟一次性 `bm://pair?...` 配对串。
+
+**2. 在随身 Mac / Windows 电脑安装轻量 Edge 伴侣**：
+
+```bash
+# 启动本地伴侣控制页（http://127.0.0.1:8791），粘贴配对串即完成绑定，无需手改配置：
+PYTHONPATH=src .venv/bin/python -m better_me_edge.cli ui
+
+# 或命令行配对与体检：
+better-me-edge pair "bm://pair?url=...&code=..."
+better-me-edge project add ~/code/my-app --policy normal --git-watch
+better-me-edge doctor
+```
+
+**3. 把 Brain 记忆通过只读 MCP 反哺给 Antigravity / Codex / Claude Code / Cursor**：
+
+```json
+{
+  "mcpServers": {
+    "better-me": {
+      "command": "better-me-edge",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+### 方式二：macOS 单机一键安装（保留兼容，零手改 `.env`）
 
 ```bash
 # 1. 下载源代码并运行一键安装脚本（自动建环境、编译安装 Better Me.app 并注册开机自启）

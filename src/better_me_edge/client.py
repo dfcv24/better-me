@@ -290,6 +290,60 @@ class BrainClient:
             raise BrainClientError(f"Feedback failed (HTTP {status}): {body.get('error') or body}")
         return body
 
+    def query_search(
+        self,
+        query: str,
+        *,
+        scope: str = ".",
+        source: str = "",
+        actor: str = "",
+        days: int = 0,
+        limit: int = 10,
+    ) -> dict[str, Any]:
+        url = f"{self._base_url()}/v1/query/search"
+        status, body = self._request_json(
+            "POST",
+            url,
+            payload={
+                "query": query,
+                "scope": scope,
+                "source": source,
+                "actor": actor,
+                "days": days,
+                "limit": limit,
+            },
+            authenticated=True,
+            compress=False,
+        )
+        if status != 200:
+            raise BrainClientError(f"Query search failed (HTTP {status}): {body.get('error') or body}")
+        return body
+
+    def query_context(
+        self,
+        *,
+        sections: list[str] | None = None,
+        topic_name: str = "",
+        person_query: str = "",
+        person_depth: int = 1,
+    ) -> dict[str, Any]:
+        url = f"{self._base_url()}/v1/query/context"
+        status, body = self._request_json(
+            "POST",
+            url,
+            payload={
+                "sections": list(sections or []),
+                "topic_name": topic_name,
+                "person_query": person_query,
+                "person_depth": person_depth,
+            },
+            authenticated=True,
+            compress=False,
+        )
+        if status != 200:
+            raise BrainClientError(f"Query context failed (HTTP {status}): {body.get('error') or body}")
+        return body
+
     def stream_events(
         self,
         on_event: Callable[[str, str, dict[str, Any]], None],

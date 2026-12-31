@@ -29,10 +29,13 @@ from better_me import __version__ as BETTER_ME_VERSION
 from better_me.chat_policy import ChatPolicyStore, route_group_messages
 from better_me.config import Config
 from better_me.engine import BetterMeEngine
-from better_me.ingest import ingest_text, record_user_feedback
+from better_me.guard import PermissionDeniedError, check_privacy_for_model, safe_resolve
+from better_me.index import TimelineIndex
+from better_me.ingest import ingest_text, parse_frontmatter, record_user_feedback
 from better_me.people import PeopleGraph
 from better_me.setup_ui import SETUP_HTML, SetupController
 from better_me.workspace import OutboxItem, Workspace, atomic_write_text, utc_now_iso
+from better_me_protocol.redact import redact_secrets
 from better_me_protocol.schema import (
     DEVICE_TOKEN_PREFIX,
     MAX_DECOMPRESSED_BYTES,
@@ -47,6 +50,8 @@ from better_me_protocol.schema import (
     validate_contacts_request,
     validate_feedback_request,
     validate_pair_request,
+    validate_query_context_request,
+    validate_query_search_request,
 )
 
 
@@ -1229,6 +1234,129 @@ class BrainAPIService:
             "updated": True,
         }
 
+    def handle_query_search(
+        self,
+        raw_payload: Any,
+        *,
+        device: dict[str, Any],
+    ) -> tuple[int, dict[str, Any]]:
+        """Read-only FTS5 timeline & memory search for Edge MCP clients (strictly sanitized, no local_only leak)."""
+        try:
+            req = validate_query_search_request(raw_payload)
+        except ProtocolValidationError as exc:
+            return HTTPStatus.BAD_REQUEST, {"error": str(exc)}
+
+        did = str(device.get("device_id") or "")
+        if did:
+            self.registry.touch_device(did)
+
+        idx = TimelineIndex(self.workspace)
+        hits = idx.search(
+            req["query"],
+            scope=req["scope"],
+            source=req["source"],
+            actor=req["actor"],
+            days=req["days"],
+            limit=req["limit"],
+            is_local_model=False,
+        )
+        safe_hits: list[dict[str, Any]] = []
+        for h in hits:
+            snippet, _ = redact_secrets(str(h.get("snippet") or ""))
+            safe_hits.append(
+                {
+                    "path": str(h.get("path") or ""),
+                    "source": str(h.get("source") or ""),
+                    "actor": str(h.get("actor") or ""),
+                    "timestamp": str(h.get("timestamp") or ""),
+                    "start_line": int(h.get("start_line") or 1),
+                    "end_line": int(h.get("end_line") or 1),
+                    "snippet": snippet,
+                }
+            )
+        return HTTPStatus.OK, {"ok": True, "query": req["query"], "hits": safe_hits}
+
+    def handle_query_context(
+        self,
+        raw_payload: Any,
+        *,
+        device: dict[str, Any],
+    ) -> tuple[int, dict[str, Any]]:
+        """Read-only curated memory, active threads, cold topics, and PeopleGraph lookup for Edge MCP."""
+        try:
+            req = validate_query_context_request(raw_payload)
+        except ProtocolValidationError as exc:
+            return HTTPStatus.BAD_REQUEST, {"error": str(exc)}
+
+        did = str(device.get("device_id") or "")
+        if did:
+            self.registry.touch_device(did)
+
+        section_map = {
+            "threads": "threads.md",
+            "principles": "memory/principles.md",
+            "self": "memory/self.md",
+            "recent": "memory/recent.md",
+            "interests": "memory/interests.md",
+        }
+        out: dict[str, Any] = {"ok": True, "sections": {}}
+
+        for sec in req["sections"]:
+            if sec == "topics":
+                topics_dir = self.workspace.memory_dir / "topics"
+                out["topics"] = (
+                    sorted(p.name for p in topics_dir.glob("*.md") if p.is_file())
+                    if topics_dir.is_dir()
+                    else []
+                )
+                continue
+            rel = section_map.get(sec)
+            if not rel:
+                continue
+            fp = self.workspace.root / rel
+            if not fp.is_file():
+                out["sections"][sec] = ""
+                continue
+            raw_txt = fp.read_text(encoding="utf-8", errors="replace")
+            meta, _ = parse_frontmatter(raw_txt)
+            if not check_privacy_for_model(meta, is_local_model=False, rel_path=rel).allowed:
+                out["sections"][sec] = "[BLOCKED: local_only]"
+                continue
+            clean_txt, _ = redact_secrets(raw_txt[:16000])
+            out["sections"][sec] = clean_txt
+
+        if req["topic_name"]:
+            tname = req["topic_name"].strip()
+            if not tname.endswith(".md"):
+                tname += ".md"
+            if "/" in tname or "\\" in tname or ".." in tname:
+                return HTTPStatus.BAD_REQUEST, {"error": "Invalid topic_name"}
+            rel_topic = f"memory/topics/{tname}"
+            try:
+                target = safe_resolve(self.workspace.root, rel_topic)
+            except PermissionDeniedError as exc:
+                return HTTPStatus.BAD_REQUEST, {"error": str(exc)}
+            if not target.is_file():
+                out["topic"] = {"name": tname, "found": False, "content": ""}
+            else:
+                raw_t = target.read_text(encoding="utf-8", errors="replace")
+                meta_t, _ = parse_frontmatter(raw_t)
+                if not check_privacy_for_model(meta_t, is_local_model=False, rel_path=rel_topic).allowed:
+                    out["topic"] = {"name": tname, "found": True, "blocked": True, "content": ""}
+                else:
+                    clean_t, _ = redact_secrets(raw_t[:20000])
+                    out["topic"] = {"name": tname, "found": True, "content": clean_t}
+
+        if req["person_query"]:
+            pg = PeopleGraph(self.workspace)
+            out["person"] = pg.lookup_person(
+                req["person_query"],
+                depth=req["person_depth"],
+                is_local_model=False,
+            )
+
+        return HTTPStatus.OK, out
+
 
 def _read_bounded_json_body(handler: BaseHTTPRequestHandler) -> tuple[int | None, Any]:
     """Read request body enforcing MAX_REQUEST_BYTES & MAX_DECOMPRESSED_BYTES (gzip bomb safe)."""
@@ -1531,6 +1659,16 @@ class BrainAPIServer:
 
                 if path == "/v1/ingest/contacts":
                     status, body = svc.handle_ingest_contacts(payload, device=dev)
+                    self._send_json(status, body)
+                    return
+
+                if path == "/v1/query/search":
+                    status, body = svc.handle_query_search(payload, device=dev)
+                    self._send_json(status, body)
+                    return
+
+                if path == "/v1/query/context":
+                    status, body = svc.handle_query_context(payload, device=dev)
                     self._send_json(status, body)
                     return
 

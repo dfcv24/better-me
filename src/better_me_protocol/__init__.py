@@ -22,6 +22,8 @@ from better_me_protocol.schema import (
     validate_contacts_request,
     validate_feedback_request,
     validate_pair_request,
+    validate_query_context_request,
+    validate_query_search_request,
 )
 
 __all__ = [
@@ -46,4 +48,6 @@ __all__ = [
     "validate_contacts_request",
     "validate_feedback_request",
     "validate_pair_request",
+    "validate_query_context_request",
+    "validate_query_search_request",
 ]

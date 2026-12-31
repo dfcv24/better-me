@@ -62,6 +62,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_doc = sub.add_parser("doctor", help="Run traffic-light diagnostics for Brain link, queue, and collectors.")
     p_doc.add_argument("--json", action="store_true", dest="as_json")
 
+    sub.add_parser("mcp", help="Run read-only stdio MCP server for Antigravity / Codex / Claude Code / Cursor.")
+
+    p_ui = sub.add_parser("ui", help="Start Edge background loop + localhost control UI (http://127.0.0.1:8791).")
+    p_ui.add_argument("--port", type=int, default=8791)
+    p_ui.add_argument("--no-browser", action="store_true")
+
     return parser
 
 
@@ -184,6 +190,34 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  [GitDocs]    enabled={gd['enabled']} watched={gd['watched_repos']} valid_git={gd['valid_git_repos']}")
             print(f"  [WeChat]     enabled={wx.get('enabled')} ready={wx.get('ready')} {wx.get('reason', '')}")
         return 0 if report["overall"] == "green" else 1
+
+    if args.command == "mcp":
+        from better_me_edge.mcp_server import ReadOnlyEdgeMCPServer
+
+        srv = ReadOnlyEdgeMCPServer(BrainClient(config))
+        srv.serve_stdio()
+        return 0
+
+    if args.command == "ui":
+        import webbrowser
+
+        from better_me_edge.local_ui import EdgeLocalUIServer
+
+        runner = EdgeRunner(config)
+        ui = EdgeLocalUIServer(runner, port=args.port)
+        host, port = ui.start()
+        url = f"http://{host}:{port}"
+        print(f"[better-me-edge] Local Companion UI listening on {url}", flush=True)
+        if not args.no_browser:
+            try:
+                webbrowser.open(url)
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            runner.run_forever()
+        finally:
+            ui.stop()
+        return 0
 
     return 0
 
