@@ -56,6 +56,7 @@ jobs:
         with:
           name: BetterMe-Edge-macos
           path: dist/BetterMe-Edge-macos.dmg
+          compression-level: 0
 
   edge-windows:
     name: Build BetterMe-Edge-windows-x64.zip
@@ -84,6 +85,7 @@ jobs:
         with:
           name: BetterMe-Edge-windows
           path: dist/BetterMe-Edge-windows-x64.zip
+          compression-level: 0
 
   edge-android:
     name: Build BetterMe-Edge-android.apk
@@ -107,6 +109,7 @@ jobs:
         with:
           name: BetterMe-Edge-android
           path: android/BetterMe-Edge-android.apk
+          compression-level: 0
 
   publish-release:
     if: startsWith(github.ref, 'refs/tags/')
@@ -115,8 +118,18 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
+          name: BetterMe-Edge-macos
           path: release-assets
-          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: BetterMe-Edge-windows
+          path: release-assets
+      - uses: actions/download-artifact@v4
+        with:
+          name: BetterMe-Edge-android
+          path: release-assets
+      - name: Verify release assets
+        run: ls -lh release-assets
       - uses: softprops/action-gh-release@v2
         with:
           files: release-assets/*
