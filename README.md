@@ -55,18 +55,19 @@ Zero heavy third-party runtime dependencies. Works with **OpenAI-compatible APIs
 ### 1. Deploy Your Private Brain (Ubuntu / Mac mini / Cloud VM)
 
 ```bash
-git clone https://github.com/dfcv24/better-me.git
-cd better-me
-
-# Docker (recommended for Ubuntu / Cloud VM / NAS)
-# Optional network sidecars: --profile easytier | tailscale | caddy | cloudflare | frpc
-bash deploy/install-brain.sh
-
-# Or native mode (recommended for Mac mini launchd / Ubuntu systemd --user)
-bash deploy/install-brain.sh --native
+git clone https://github.com/dfcv24/better-me.git && cd better-me
 ```
 
-Open `http://<your-brain-host>:8790/setup` in your browser, paste the one-time `setup_token` printed in the startup logs to set your admin password, configure your LLM, and generate a 5-minute pairing URI (`bm://pair?...`).
+Then pick the single command matching your host — the script starts Brain and **prints a one-time `bm://pair?...` URI directly in your terminal** (no separate browser initialization required):
+
+| Your Host Environment | One-Command Install |
+|---|---|
+| **No domain / Home Ubuntu / Unfiled Cloud VM (Recommended)** | `EASYTIER_NETWORK_NAME=mybm EASYTIER_NETWORK_SECRET=StrongPass bash deploy/install-brain.sh --profile easytier` *(or `--profile tailscale`)* |
+| **Cloud VM with your own domain (Auto HTTPS)** | `BRAIN_DOMAIN=brain.example.com bash deploy/install-brain.sh --profile caddy` |
+| **Cloud VM with NO domain (Free `sslip.io` Auto HTTPS)** | `bash deploy/install-brain.sh --auto-https` *(requires open ports 80/443)* |
+| **Home LAN / Local Testing** | `BRAIN_BIND_IP=0.0.0.0 bash deploy/install-brain.sh` *(or `--native` for Mac mini `launchd` / Ubuntu `systemd`)* |
+
+> *(Optional)* Prefer a visual Web UI for editing LLM keys, external push channels, or managing paired devices? Open `<your-brain-url>/setup` anytime (protected by a one-time `setup_token` printed in `docker logs better-me-brain`).
 
 ### 2. Connect Your Mac or Windows Edge Companion
 

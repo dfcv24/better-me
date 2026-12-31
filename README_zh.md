@@ -25,20 +25,18 @@
 
 ### 方式一：Brain（7×24 常驻主脑）+ Edge（多端随身伴侣，开源推荐形态）
 
-**1. 部署你的个人单租户 Brain**（家庭 Ubuntu / 家庭 Mac mini / 云端 Ubuntu）：
+**1. 部署你的个人单租户 Brain**（先 `git clone https://github.com/dfcv24/better-me.git && cd better-me`，再按你的宿主机环境选对应一行）：
 
-```bash
-git clone https://github.com/dfcv24/better-me.git
-cd better-me
+启动后终端会**直接输出一次性 `bm://pair?...` 配对串**，直接复制贴进 Edge 客户端即可开用，**无需打开浏览器做二次初始化**：
 
-# Docker 一键启动（支持 --profile easytier | tailscale | caddy | cloudflare | frpc）
-bash deploy/install-brain.sh
+| 你的宿主机环境 | 一键启动命令 |
+|---|---|
+| **无域名 / 国内未备案云服务器 / 家里 Ubuntu（最推荐）** | `EASYTIER_NETWORK_NAME=mybm EASYTIER_NETWORK_SECRET=强密码 bash deploy/install-brain.sh --profile easytier` *(或 `--profile tailscale`)* |
+| **有域名的云服务器（全自动免费 HTTPS）** | `BRAIN_DOMAIN=brain.你的域名.com bash deploy/install-brain.sh --profile caddy` |
+| **无域名的海外云服务器（`sslip.io` 免费真 HTTPS）** | `bash deploy/install-brain.sh --auto-https` *（需放行 80/443 端口）* |
+| **家庭局域网 / 本机试用 / Mac mini 原生** | `BRAIN_BIND_IP=0.0.0.0 bash deploy/install-brain.sh` *（或 `bash deploy/install-brain.sh --native`）* |
 
-# 或家庭 Mac mini / Ubuntu 原生 systemd / launchd 模式：
-bash deploy/install-brain.sh --native
-```
-
-启动后在浏览器打开 `http://<你的Brain地址>:8790/setup`，输入日志打印的一次性 `setup_token` 设置管理员口令，即可可视化配置模型、可选外部推送 App（Telegram / Bark / ntfy / 飞书免 SSH 绑定），并生成 5 分钟一次性 `bm://pair?...` 配对串。
+> *（可选）* 如果不想改 `.env`、更喜欢在浏览器点鼠标配置模型或外部推送 App，可随时打开 `<Brain地址>/setup`（首次进入凭 `docker logs better-me-brain` 里的 `setup_token` 验证）。
 
 **2. 在随身 Mac / Windows 电脑安装轻量 Edge 伴侣**：
 
