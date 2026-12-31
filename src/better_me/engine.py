@@ -315,9 +315,10 @@ class BetterMeEngine:
             return out
 
         def read_and_hash(rel: str) -> str:
-            raw_txt = self.workspace.read_text(rel)
-            hot_hashes[rel] = self.workspace.file_sha256(rel)
-            return clean(raw_txt)
+            path = self.workspace.root / rel
+            raw_bytes = path.read_bytes() if path.is_file() else b""
+            hot_hashes[rel] = hashlib.sha256(raw_bytes).hexdigest() if raw_bytes or path.is_file() else ""
+            return clean(raw_bytes.decode("utf-8", errors="replace"))
 
         identity_text = clean(self.workspace.read_text("identity.md"))
         threads_text = read_and_hash("threads.md")
@@ -670,6 +671,8 @@ class BetterMeEngine:
             all_failed = True
             for tc in resp.tool_calls:
                 result = executor.execute(tc.name, tc.arguments)
+                if tc.name == "spawn_worker" and isinstance(result.get("_worker_usage"), dict):
+                    agg_usage = merge_usage(agg_usage, normalize_usage(result.pop("_worker_usage")))
                 ok = bool(result.get("ok", False))
                 if ok:
                     all_failed = False
@@ -830,7 +833,8 @@ class BetterMeEngine:
             return public_res, loop
 
         if not async_mode:
-            public_res, _ = _execute_worker_with_loop()
+            public_res, loop = _execute_worker_with_loop()
+            public_res["_worker_usage"] = loop["usage"]
             return public_res
 
         job_id = f"worker-{uuid.uuid4().hex[:8]}"

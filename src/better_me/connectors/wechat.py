@@ -762,6 +762,7 @@ class WeChatConnector:
         self_wxid: str,
         mention_tokens: list[str],
         by_server_id: dict[str, dict[str, Any]],
+        raw_self_wxid: str = "",
         allow_strip_self: bool = True,
     ) -> bool:
         if is_self:
@@ -771,7 +772,9 @@ class WeChatConnector:
         reply_sid = str(msg.get("reply_to_server_id") or "").strip()
         if reply_sid and reply_sid in by_server_id:
             ref = by_server_id[reply_sid]
-            if WeChatConnector._is_self_message(ref, self_wxid, allow_strip_self=allow_strip_self):
+            if WeChatConnector._is_self_message(
+                ref, self_wxid, raw_self_wxid=raw_self_wxid, allow_strip_self=allow_strip_self
+            ):
                 return True
         text = str(msg.get("content") or "")
         if not text:
@@ -875,6 +878,7 @@ class WeChatConnector:
         state = self.load_sync_state()
         info = self._probe_info()
         probed_wxid = str(info.get("active_wxid") or "").strip()
+        raw_self_wxid = str(info.get("raw_active_wxid") or state.get("raw_self_wxid") or "").strip()
         is_canonical = bool(info.get("self_wxid_canonical")) if probed_wxid else bool(state.get("self_wxid_canonical"))
         self_wxid = probed_wxid or str(state.get("self_wxid") or "").strip()
         if not probed_wxid and not is_canonical:
@@ -975,7 +979,9 @@ class WeChatConnector:
             sender_counter: Counter[str] = Counter()
             for m in batch:
                 idx = len(lines)
-                is_self = self._is_self_message(m, self_wxid, allow_strip_self=allow_strip_self)
+                is_self = self._is_self_message(
+                    m, self_wxid, raw_self_wxid=raw_self_wxid, allow_strip_self=allow_strip_self
+                )
                 if is_self:
                     my_cnt += 1
                     highlight_indices.append(idx)
@@ -989,6 +995,7 @@ class WeChatConnector:
                         self_wxid=self_wxid,
                         mention_tokens=mention_tokens,
                         by_server_id=by_sid,
+                        raw_self_wxid=raw_self_wxid,
                         allow_strip_self=allow_strip_self,
                     ):
                         mention_cnt += 1

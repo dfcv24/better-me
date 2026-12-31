@@ -170,9 +170,7 @@ def deliver_due_outbox(
         for item in due:
             item.status = "delivered"
             item.delivered_at = delivered_at
-            path = workspace.outbox_dir / f"{item.id}.json"
-            from better_me.workspace import atomic_write_text
-
+            path = workspace._outbox_item_path(item.id)
             atomic_write_text(path, json.dumps(item.to_dict(), ensure_ascii=False, indent=2))
 
     delivered_records: list[dict[str, Any]] = []
@@ -194,6 +192,17 @@ def deliver_due_outbox(
             if notification_router is None
             else bool(notification_router.should_deliver_external(edge_notified_devices=edge_notified))
         )
+
+        # Guard against Edge disconnecting in the narrow TOCTOU window after claim: revert to pending instead of dropping
+        if notification_router is not None and not edge_notified and not allow_external and not macos_notify:
+            with workspace.file_lock("outbox"):
+                item.status = "pending"
+                item.delivered_at = ""
+                atomic_write_text(
+                    workspace._outbox_item_path(item.id),
+                    json.dumps(item.to_dict(), ensure_ascii=False, indent=2),
+                )
+            continue
 
         action_path = _extract_output_path(workspace, item.body)
         if macos_notify and _send_macos_notification(
@@ -311,20 +320,37 @@ def _spawn_connector_chat_thread(
     poll_seconds: int,
     *,
     engine: BetterMeEngine | None = None,
+    config_provider: Callable[[], Config] | None = None,
 ) -> threading.Thread:
     """Launch a dedicated non-blocking real-time chat thread for one SourceConnector."""
+    active_cfg: Config = config_provider() if config_provider is not None else config
     chat_engine: BetterMeEngine | None = engine
     if chat_engine is None:
         try:
-            chat_engine = BetterMeEngine(workspace, config)
+            chat_engine = BetterMeEngine(workspace, active_cfg)
         except Exception as exc:  # noqa: BLE001
             safe_init_err, _ = redact_secrets(str(exc))
             print(f"[{connector.name} chat] engine init error: {safe_init_err}", flush=True)
 
+    def _refresh_runtime() -> Config:
+        nonlocal active_cfg, chat_engine
+        if config_provider is not None:
+            latest = config_provider()
+            if latest != active_cfg:
+                active_cfg = latest
+                if engine is None:
+                    chat_engine = None
+                if hasattr(connector, "config"):
+                    try:
+                        setattr(connector, "config", latest)
+                    except Exception:  # noqa: BLE001
+                        pass
+        return active_cfg
+
     def _safe_send_error(now_iso: str, exc: Exception) -> None:
         safe_err, _ = redact_secrets(str(exc))
         print(f"[{now_iso}] [{connector.name} chat] error: {safe_err}", flush=True)
-        err_reply = format_realtime_chat_error(exc, config)
+        err_reply = format_realtime_chat_error(exc, _refresh_runtime())
         try:
             connector.send_realtime_reply(err_reply)
             print(f"[{now_iso}] [{connector.name} chat] sent error notice to user.", flush=True)
@@ -338,9 +364,10 @@ def _spawn_connector_chat_thread(
         print(f"[{now_iso}] [{connector.name} chat] user: {combined[:120]}", flush=True)
         if not combined.strip():
             return
+        cur_cfg = _refresh_runtime()
         try:
             if chat_engine is None:
-                chat_engine = BetterMeEngine(workspace, config)
+                chat_engine = BetterMeEngine(workspace, cur_cfg)
             chat_res = chat_engine.chat(combined, channel=connector.name, current_time=now_iso)
         except Exception as exc:  # noqa: BLE001
             _safe_send_error(now_iso, exc)
@@ -788,13 +815,20 @@ def _spawn_outbox_delivery_thread(
     macos_notify: bool,
     check_interval_sec: int = 15,
     notification_router: Any | None = None,
+    config_provider: Callable[[], Config] | None = None,
 ) -> threading.Thread:
     """Dedicated lightweight thread for timed outbox delivery so long sync/wake cycles never delay notifications."""
-    delivery_connectors = build_connectors(workspace, config)
+    last_cfg = config_provider() if config_provider is not None else config
+    delivery_connectors = build_connectors(workspace, last_cfg)
 
     def _delivery_main() -> None:
+        nonlocal last_cfg, delivery_connectors
         while not stop_event.is_set():
             try:
+                cur_cfg = config_provider() if config_provider is not None else last_cfg
+                if cur_cfg != last_cfg:
+                    last_cfg = cur_cfg
+                    delivery_connectors = build_connectors(workspace, cur_cfg)
                 expired = workspace.expire_unresponded_outbox(max_age_hours=24)
                 for item in expired:
                     print(
@@ -806,7 +840,7 @@ def _spawn_outbox_delivery_thread(
                 workspace.expire_stale_pocket_outbox(max_age_hours=72)
                 delivered = deliver_due_outbox(
                     workspace,
-                    config,
+                    last_cfg,
                     macos_notify=macos_notify,
                     connectors=delivery_connectors,
                     notification_router=notification_router,
@@ -908,16 +942,29 @@ def run_daemon(
                 flush=True,
             )
 
+    config_lock = threading.Lock()
+    current_config_box: list[Config] = [config]
+
+    def _get_live_config() -> Config:
+        with config_lock:
+            return current_config_box[0]
+
     chat_threads = [
-        _spawn_connector_chat_thread(conn, workspace, config, stop_event, poll_seconds)
+        _spawn_connector_chat_thread(
+            conn, workspace, config, stop_event, poll_seconds, config_provider=_get_live_config
+        )
         for conn in realtime_connectors
         if getattr(conn, "supports_interactive_chat", True)
     ]
+    tg_started = False
     tg_channel = TelegramChannel(workspace, config)
     if tg_channel.is_configured():
         chat_threads.append(
-            _spawn_connector_chat_thread(tg_channel, workspace, config, stop_event, poll_seconds)
+            _spawn_connector_chat_thread(
+                tg_channel, workspace, config, stop_event, poll_seconds, config_provider=_get_live_config
+            )
         )
+        tg_started = True
     outbox_thread = _spawn_outbox_delivery_thread(
         workspace,
         config,
@@ -925,27 +972,48 @@ def run_daemon(
         macos_notify=macos_notify,
         check_interval_sec=15,
         notification_router=notification_router,
+        config_provider=_get_live_config,
     )
 
     bg_engine: BetterMeEngine | None = None
     _missing_llm_warned = False
+    _llm_unconfigured = False
 
     def _get_bg_engine() -> BetterMeEngine | None:
-        nonlocal bg_engine, config, _missing_llm_warned
+        nonlocal bg_engine, config, bg_connectors, max_idle_hb_sec, tg_started, _missing_llm_warned, _llm_unconfigured
         if config_reload_event.is_set() and brain_service is not None:
             config_reload_event.clear()
-            config = brain_service.setup.current_config()
+            new_cfg = brain_service.setup.current_config()
+            with config_lock:
+                current_config_box[0] = new_cfg
+            config = new_cfg
+            bg_connectors = build_connectors(workspace, new_cfg)
+            max_idle_hb_sec = max(interval_sec, max(1, int(new_cfg.idle_heartbeat_max_minutes)) * 60)
+            if not tg_started:
+                new_tg = TelegramChannel(workspace, new_cfg)
+                if new_tg.is_configured():
+                    chat_threads.append(
+                        _spawn_connector_chat_thread(
+                            new_tg, workspace, new_cfg, stop_event, poll_seconds, config_provider=_get_live_config
+                        )
+                    )
+                    tg_started = True
             bg_engine = None
             _missing_llm_warned = False
+            _llm_unconfigured = False
         if bg_engine is not None:
             return bg_engine
+        if _llm_unconfigured:
+            return None
         try:
             bg_engine = BetterMeEngine(workspace, config)
             _missing_llm_warned = False
+            _llm_unconfigured = False
             return bg_engine
         except ValueError as exc:
             if not enable_brain_api:
                 raise
+            _llm_unconfigured = True
             if not _missing_llm_warned:
                 _missing_llm_warned = True
                 print(
@@ -955,7 +1023,6 @@ def run_daemon(
                 )
             return None
 
-    _get_bg_engine()
     last_wake = time.monotonic()
     last_sync = 0.0
     stalled_inbox_sig: tuple[str, ...] = ()
@@ -963,6 +1030,7 @@ def run_daemon(
     last_wake_signal = workspace.read_wake_signal()
     consecutive_idle_heartbeats = 0
     max_idle_hb_sec = max(interval_sec, max(1, int(config.idle_heartbeat_max_minutes)) * 60)
+    _get_bg_engine()
     memory_migrated = workspace.get_memory_format_version() >= CURRENT_MEMORY_FORMAT_VERSION
     last_migration_attempt = -source_sync_sec
 
@@ -1150,13 +1218,16 @@ def run_daemon(
             next_sync_in = max(0.0, source_sync_sec - (now_mono - last_sync))
             next_hb_in = max(0.0, effective_hb_sec - (now_mono - last_wake))
             wait_sec = min(next_sync_in, next_hb_in, 5.0)
-            remaining_now = tuple(p.name for p in workspace.list_inbox())
-            if remaining_now and remaining_now != stalled_inbox_sig:
-                retry_wait = float(digest_error_state.get("next_retry_mono", 0.0)) - now_mono
-                if retry_wait <= 0:
-                    wait_sec = 0.0
-                else:
-                    wait_sec = min(wait_sec, retry_wait)
+            if _get_bg_engine() is not None:
+                remaining_now = tuple(p.name for p in workspace.list_inbox())
+                if remaining_now and remaining_now != stalled_inbox_sig:
+                    retry_wait = float(digest_error_state.get("next_retry_mono", 0.0)) - now_mono
+                    if retry_wait <= 0:
+                        wait_sec = 0.0
+                    else:
+                        wait_sec = min(wait_sec, retry_wait)
+            elif wait_sec <= 0.0:
+                wait_sec = 1.0
             if wait_sec > 0:
                 realtime_wake_event.wait(timeout=wait_sec)
     except KeyboardInterrupt:

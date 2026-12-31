@@ -143,31 +143,36 @@ class EdgeConfig:
         path: str | Path,
         *,
         policy: str = "normal",
-        git_watch: bool = False,
+        git_watch: bool | None = None,
         doc_globs: list[str] | None = None,
     ) -> ProjectRule:
         pol = policy.strip().lower()
         if pol not in VALID_PROJECT_POLICIES:
             raise ValueError(f"Invalid policy {policy!r}; expected one of {VALID_PROJECT_POLICIES}")
         norm_p = str(Path(path).expanduser().resolve())
-        rule = ProjectRule(
-            path=norm_p,
-            policy=pol,
-            git_watch=bool(git_watch),
-            doc_globs=list(doc_globs) if doc_globs else ["docs/**/*.md", "README.md"],
-        )
         updated: list[ProjectRule] = []
-        replaced = False
+        replaced_rule: ProjectRule | None = None
         for existing in self.project_rules:
             if str(existing.normalized_path()) == norm_p:
-                updated.append(rule)
-                replaced = True
+                replaced_rule = ProjectRule(
+                    path=norm_p,
+                    policy=pol,
+                    git_watch=existing.git_watch if git_watch is None else bool(git_watch),
+                    doc_globs=list(doc_globs) if doc_globs is not None else list(existing.doc_globs),
+                )
+                updated.append(replaced_rule)
             else:
                 updated.append(existing)
-        if not replaced:
-            updated.append(rule)
+        if replaced_rule is None:
+            replaced_rule = ProjectRule(
+                path=norm_p,
+                policy=pol,
+                git_watch=bool(git_watch) if git_watch is not None else False,
+                doc_globs=list(doc_globs) if doc_globs else ["docs/**/*.md", "README.md"],
+            )
+            updated.append(replaced_rule)
         self.project_rules = updated
-        return rule
+        return replaced_rule
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)

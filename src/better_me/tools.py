@@ -757,7 +757,7 @@ class ToolExecutor:
         if not path.is_file():
             raise FileNotFoundError(f"File not found: {rel_path}")
         norm_rel = path.relative_to(self.workspace.root).as_posix()
-        if not self.config.is_local_model and norm_rel in (
+        if not self.config.is_local_model and norm_rel.lower() in (
             "memory/people/entities.jsonl",
             "memory/people/relations.jsonl",
             "memory/people/merge_candidates.jsonl",
@@ -770,12 +770,13 @@ class ToolExecutor:
                     "to enforce per-person local_only filtering. Use lookup_person / query_network instead."
                 ),
             }
-        raw = path.read_text(encoding="utf-8")
+        raw_bytes = path.read_bytes()
+        raw = raw_bytes.decode("utf-8", errors="replace")
         meta, _ = parse_frontmatter(raw)
         privacy = check_privacy_for_model(meta, is_local_model=self.config.is_local_model, rel_path=rel_path)
         if not privacy.allowed:
             return {"ok": False, "status": "privacy_blocked", "content": privacy.redacted_notice}
-        self._seen_hashes[norm_rel] = self.workspace.file_sha256(norm_rel)
+        self._seen_hashes[norm_rel] = hashlib.sha256(raw_bytes).hexdigest()
 
         lines = raw.splitlines()
         total_lines = len(lines)
@@ -792,6 +793,9 @@ class ToolExecutor:
                 e = min(total_lines, max(1, int(end_line or total_lines)))
                 s = max(1, e - 199)
             selected = "\n".join(f"L{i}: {lines[i - 1]}" for i in range(s, e + 1)) if total_lines else ""
+            if len(selected) > 60_000:
+                selected = selected[:60_000] + "\n\n... [line range truncated at 60000 chars — request a narrower line range]"
+                truncated = True
             safe_text, redacted = sanitize_for_model(selected, is_local_model=self.config.is_local_model)
             return {
                 "ok": True,
@@ -799,7 +803,7 @@ class ToolExecutor:
                 "start_line": s,
                 "end_line": e,
                 "total_lines": total_lines,
-                "truncated": e < total_lines or s > 1,
+                "truncated": truncated or e < total_lines or s > 1,
                 "content": safe_text,
                 "secrets_redacted": redacted,
             }
@@ -827,6 +831,14 @@ class ToolExecutor:
             )
         final_content = enforce_pa_provenance_header(content, rel_path=norm_rel)
         with self.workspace.file_lock("workspace"):
+            if target.is_file():
+                existing_raw = target.read_text(encoding="utf-8", errors="replace")
+                existing_meta, _ = parse_frontmatter(existing_raw)
+                privacy = check_privacy_for_model(
+                    existing_meta, is_local_model=self.config.is_local_model, rel_path=norm_rel
+                )
+                if not privacy.allowed:
+                    return {"ok": False, "status": "privacy_blocked", "content": privacy.redacted_notice}
             if norm_rel in self._seen_hashes:
                 current_hash = hashlib.sha256(target.read_bytes()).hexdigest() if target.is_file() else ""
                 if current_hash != self._seen_hashes[norm_rel]:
@@ -1549,6 +1561,7 @@ class ToolExecutor:
             confidence=confidence,
             source="pa",
             bidirectional=bidirectional,
+            is_local_model=self.config.is_local_model,
         )
         return {
             "ok": True,

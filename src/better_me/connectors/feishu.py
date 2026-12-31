@@ -479,6 +479,9 @@ def _extract_message_text(msg_type: str, raw_content: str) -> str:
     except json.JSONDecodeError:
         return raw_content.strip()
 
+    if not isinstance(obj, dict):
+        return f"[{msg_type}] {raw_content[:240]}".strip()
+
     if msg_type == "text":
         return str(obj.get("text", "")).strip()
 
@@ -503,9 +506,6 @@ def _extract_message_text(msg_type: str, raw_content: str) -> str:
             if row_txt:
                 lines.append(row_txt)
         return "\n".join(lines).strip() or raw_content[:200]
-
-    if not isinstance(obj, dict):
-        return f"[{msg_type}] {raw_content[:240]}".strip()
 
     if msg_type == "interactive":
         header = obj.get("header") if isinstance(obj.get("header"), dict) else {}

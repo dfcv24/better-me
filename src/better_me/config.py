@@ -94,13 +94,22 @@ class Config:
         def get(name: str, default: str = "") -> str:
             return os.environ.get(name, file_env.get(name, default))
 
-        provider = (provider_override or get("BETTER_ME_PROVIDER", "openai_compat")).strip().lower()
-        model = (model_override or get("BETTER_ME_MODEL", "gpt-4.1")).strip()
+        env_provider = (get("BETTER_ME_PROVIDER", "openai_compat") or "openai_compat").strip().lower()
+        provider = (provider_override or env_provider).strip().lower() or "openai_compat"
+        provider_was_overridden = bool(provider_override and provider != env_provider)
+        model = (model_override or get("BETTER_ME_MODEL", "gpt-4.1") or "gpt-4.1").strip()
+        provider_key_env = {
+            "openai_compat": "OPENAI_API_KEY",
+            "anthropic": "ANTHROPIC_API_KEY",
+            "gemini": "GEMINI_API_KEY",
+        }.get(provider, "")
         api_key = (
-            get("BETTER_ME_API_KEY")
-            or os.environ.get("OPENAI_API_KEY", "")
-            or os.environ.get("ANTHROPIC_API_KEY", "")
-            or os.environ.get("GEMINI_API_KEY", "")
+            ""
+            if provider == "mock"
+            else (
+                get("BETTER_ME_API_KEY")
+                or (get(provider_key_env) if provider_key_env else "")
+            )
         ).strip()
 
         default_base = {
@@ -110,12 +119,22 @@ class Config:
             "mock": "",
         }.get(provider, "https://api.openai.com/v1")
 
-        base_url = get("BETTER_ME_BASE_URL", default_base).strip().rstrip("/")
-        is_local = _as_bool(
-            get("BETTER_ME_IS_LOCAL_MODEL", "true" if provider == "mock" else "false"),
-            default=(provider == "mock"),
+        raw_base = "" if provider_was_overridden else get("BETTER_ME_BASE_URL", "")
+        base_url = (raw_base or default_base).strip().rstrip("/")
+        if provider == "mock":
+            is_local = True
+        else:
+            is_local = _as_bool(
+                get("BETTER_ME_IS_LOCAL_MODEL", "false") or "false",
+                default=False,
+            )
+        ws_raw = (
+            str(workspace_override).strip()
+            if workspace_override is not None
+            else (get("BETTER_ME_WORKSPACE", "./workspace").strip() or "./workspace")
         )
-        ws_raw = str(workspace_override) if workspace_override is not None else get("BETTER_ME_WORKSPACE", "./workspace")
+        if not ws_raw:
+            ws_raw = "./workspace"
         context_limit_tokens = int(get("BETTER_ME_CONTEXT_LIMIT", "1000000") or "1000000")
         compact_threshold_tokens = int(get("BETTER_ME_COMPACT_THRESHOLD", "750000") or "750000")
         if compact_threshold_tokens <= 0 or compact_threshold_tokens >= context_limit_tokens:
@@ -129,8 +148,9 @@ class Config:
         feishu_app_secret = get("FEISHU_APP_SECRET", "").strip()
         feishu_relay_url = get("FEISHU_RELAY_URL", "").strip().rstrip("/")
         feishu_relay_secret = get("FEISHU_RELAY_SECRET", "").strip()
-        feishu_redirect_uri = get(
-            "FEISHU_REDIRECT_URI", "http://127.0.0.1:8765/oauth/feishu/callback"
+        feishu_redirect_uri = (
+            get("FEISHU_REDIRECT_URI", "http://127.0.0.1:8765/oauth/feishu/callback")
+            or "http://127.0.0.1:8765/oauth/feishu/callback"
         ).strip()
         feishu_sync_chats = get("FEISHU_SYNC_CHATS", "*").strip()
         feishu_extra_chat_ids = get("FEISHU_EXTRA_CHAT_IDS", "").strip()

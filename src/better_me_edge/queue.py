@@ -258,6 +258,10 @@ class EdgeStore:
                 ),
             )
 
+    def delete_draft(self, draft_key: str) -> None:
+        with self._lock, closing(self._connect()) as conn, conn:
+            conn.execute("DELETE FROM session_drafts WHERE draft_key = ?", (draft_key,))
+
     def list_drafts(self) -> list[dict[str, Any]]:
         with self._lock, closing(self._connect()) as conn:
             rows = conn.execute("SELECT * FROM session_drafts ORDER BY last_activity_ts ASC").fetchall()

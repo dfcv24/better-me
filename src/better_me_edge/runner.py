@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import threading
+import time
 from typing import Any, Callable
 
 from better_me_edge.client import BrainClient, send_desktop_notification
@@ -13,6 +14,37 @@ from better_me_edge.collectors.wechat_macos import WeChatMacOSEdgeCollector
 from better_me_edge.config import EdgeConfig
 from better_me_edge.queue import EdgeStore
 from better_me_protocol.redact import redact_secrets
+
+
+class _CompositeStopEvent:
+    """Stop event that triggers when either the outer runner stop or per-thread stop fires."""
+
+    def __init__(self, outer: threading.Event, inner: threading.Event) -> None:
+        self._outer = outer
+        self._inner = inner
+
+    def is_set(self) -> bool:
+        return self._outer.is_set() or self._inner.is_set()
+
+    def set(self) -> None:
+        self._inner.set()
+
+    def wait(self, timeout: float | None = None) -> bool:
+        if self.is_set():
+            return True
+        if timeout is None:
+            while not self.is_set():
+                if self._inner.wait(0.2):
+                    return True
+            return True
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while not self.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return self.is_set()
+            if self._inner.wait(min(0.2, remaining)):
+                return True
+        return True
 
 
 class EdgeRunner:
@@ -42,6 +74,7 @@ class EdgeRunner:
         self._sse_lock = threading.Lock()
         self._sse_thread: threading.Thread | None = None
         self._sse_stop: threading.Event | None = None
+        self._sse_thread_stop: threading.Event | None = None
         self._auth_err_notified: bool = False
 
     def detect_self_identities(self) -> list[dict[str, str]]:
@@ -152,6 +185,9 @@ class EdgeRunner:
             if self._sse_thread is not None and self._sse_thread.is_alive():
                 return self._sse_thread
             self._sse_stop = stop_event
+            inner_stop = threading.Event()
+            self._sse_thread_stop = inner_stop
+            composite_stop = _CompositeStopEvent(stop_event, inner_stop)
             self._auth_err_notified = False
             last_eid = self.store.get_kv("last_sse_event_id", "")
 
@@ -176,7 +212,7 @@ class EdgeRunner:
 
             t = threading.Thread(
                 target=self.client.stream_events,
-                args=(_handle_event, stop_event),
+                args=(_handle_event, composite_stop),
                 kwargs={"initial_last_event_id": last_eid, "on_auth_error": _on_auth_err},
                 daemon=True,
                 name="edge-sse-stream",
@@ -187,6 +223,19 @@ class EdgeRunner:
 
     def ensure_notification_thread(self) -> threading.Thread | None:
         """Start SSE notification thread dynamically after pairing if not already running."""
+        stop = self._sse_stop or threading.Event()
+        return self.start_notification_thread(stop)
+
+    def restart_notification_thread(self) -> threading.Thread | None:
+        """Stop any existing SSE listener (e.g. after re-pairing), reset cursor, and start a fresh stream."""
+        with self._sse_lock:
+            if self._sse_thread_stop is not None:
+                self._sse_thread_stop.set()
+            self._sse_thread = None
+            self._sse_thread_stop = None
+            self._auth_err_notified = False
+            self.last_auth_error = ""
+            self.store.set_kv("last_sse_event_id", "")
         stop = self._sse_stop or threading.Event()
         return self.start_notification_thread(stop)
 

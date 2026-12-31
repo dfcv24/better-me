@@ -27,15 +27,41 @@ import Foundation
 final class EdgeAppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private var process: Process?
+    private var signalSources: [DispatchSourceSignal] = []
     private let uiPort = 8791
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if let bundleId = Bundle.main.bundleIdentifier {
+            let me = ProcessInfo.processInfo.processIdentifier
+            let others = NSRunningApplication.runningApplications(withBundleIdentifier: bundleId)
+                .filter { $0.processIdentifier != me }
+            if !others.isEmpty {
+                openDashboard()
+                NSApp.terminate(nil)
+                return
+            }
+        }
+        installSignalHandlers()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let btn = statusItem.button {
             btn.image = NSImage(systemSymbolName: "antenna.radiowaves.left.and.right", accessibilityDescription: "Better Me Edge")
         }
         buildMenu()
         startEdgeProcess()
+    }
+
+    private func installSignalHandlers() {
+        signal(SIGTERM, SIG_IGN)
+        signal(SIGINT, SIG_IGN)
+        for sig in [SIGTERM, SIGINT] {
+            let src = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+            src.setEventHandler { [weak self] in
+                self?.stopEdgeProcess()
+                NSApp.terminate(nil)
+            }
+            src.resume()
+            signalSources.append(src)
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -92,7 +118,9 @@ final class EdgeAppDelegate: NSObject, NSApplicationDelegate {
     private func stopEdgeProcess() {
         if let proc = self.process, proc.isRunning {
             proc.terminate()
-            proc.waitUntilExit()
+            let deadline = Date().addingTimeInterval(2.5)
+            while proc.isRunning && Date() < deadline { usleep(50_000) }
+            if proc.isRunning { kill(proc.processIdentifier, SIGKILL) }
         }
         self.process = nil
     }
@@ -148,8 +176,9 @@ def build_edge_app(*, project_root: Path, output_dir: Path, sign_identity: str =
     edge_src_dir.mkdir(parents=True, exist_ok=True)
 
     # Copy strictly Edge + shared protocol packages (zero Brain/LLM bloat)
-    shutil.copytree(root / "src" / "better_me_edge", edge_src_dir / "better_me_edge")
-    shutil.copytree(root / "src" / "better_me_protocol", edge_src_dir / "better_me_protocol")
+    _ignore = shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo", ".DS_Store")
+    shutil.copytree(root / "src" / "better_me_edge", edge_src_dir / "better_me_edge", ignore=_ignore)
+    shutil.copytree(root / "src" / "better_me_protocol", edge_src_dir / "better_me_protocol", ignore=_ignore)
 
     # Compile lightweight native Swift menu bar host
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
@@ -177,8 +206,8 @@ def build_edge_app(*, project_root: Path, output_dir: Path, sign_identity: str =
         "CFBundleInfoDictionaryVersion": "6.0",
         "CFBundleName": "Better Me Edge",
         "CFBundlePackageType": "APPL",
-        "CFBundleShortVersionString": "0.4.2",
-        "CFBundleVersion": "6",
+        "CFBundleShortVersionString": "0.4.3",
+        "CFBundleVersion": "7",
         "LSMinimumSystemVersion": "13.0",
         "LSUIElement": True,
         "NSHighResolutionCapable": True,

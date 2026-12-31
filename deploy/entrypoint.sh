@@ -23,8 +23,8 @@ if [ -f /app/.env ]; then
 fi
 
 # Ensure git identity exists for workspace auto-snapshots
-gosu "${USER_NAME}" git config --global user.name "${GIT_AUTHOR_NAME:-Better Me}" || true
-gosu "${USER_NAME}" git config --global user.email "${GIT_AUTHOR_EMAIL:-better-me@local}" || true
-gosu "${USER_NAME}" git config --global --add safe.directory /workspace || true
+gosu "${PUID}:${PGID}" git config --global user.name "${GIT_AUTHOR_NAME:-Better Me}" || true
+gosu "${PUID}:${PGID}" git config --global user.email "${GIT_AUTHOR_EMAIL:-better-me@local}" || true
+gosu "${PUID}:${PGID}" git config --global --add safe.directory /workspace || true
 
-exec gosu "${USER_NAME}" "$@"
+exec gosu "${PUID}:${PGID}" "$@"

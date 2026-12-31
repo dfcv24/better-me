@@ -801,26 +801,52 @@ class PeopleGraph:
 
         return ent, created
 
-    def _resolve_person_ref_unlocked(self, ref: str, entities: dict[str, PersonEntity]) -> str:
+    def _resolve_person_ref_unlocked(
+        self,
+        ref: str,
+        entities: dict[str, PersonEntity],
+        *,
+        is_local_model: bool = True,
+    ) -> str:
         raw = (ref or "").strip()
         if not raw:
             raise ValueError("Empty person reference.")
         low = _norm_key(raw)
         if low in ("self", "me", "我", "本人", "p_self"):
             return "self"
+
+        def _visible(ent: PersonEntity) -> bool:
+            return is_local_model or str(ent.sensitivity or "normal").strip().lower() != "local_only"
+
         if raw in entities:
+            if not _visible(entities[raw]):
+                raise PermissionDeniedError(
+                    f"Person {raw!r} is marked sensitivity=local_only and cannot be accessed by a cloud model."
+                )
             return raw
         # Exact match on external identities first
         for ent in entities.values():
             for vals in ent.identities.values():
                 if any(_norm_key(v) == low for v in vals):
+                    if not _visible(ent):
+                        raise PermissionDeniedError(
+                            f"Person {ent.id!r} is marked sensitivity=local_only and cannot be accessed by a cloud model."
+                        )
                     return ent.id
         # Exact match on canonical_name or alias
-        hits = [
-            ent.id
+        matched_ents = [
+            ent
             for ent in entities.values()
             if _norm_key(ent.canonical_name) == low or any(_norm_key(a) == low for a in ent.aliases)
         ]
+        if matched_ents and not is_local_model and any(not _visible(e) for e in matched_ents):
+            visible_ents = [e for e in matched_ents if _visible(e)]
+            if not visible_ents:
+                raise PermissionDeniedError(
+                    f"Person {ref!r} is marked sensitivity=local_only and cannot be accessed by a cloud model."
+                )
+            matched_ents = visible_ents
+        hits = [ent.id for ent in matched_ents]
         if len(hits) == 1:
             return hits[0]
         if len(hits) > 1:
@@ -838,6 +864,7 @@ class PeopleGraph:
         confidence: str = "inferred",
         source: str = "pa",
         bidirectional: bool = False,
+        is_local_model: bool = True,
     ) -> list[PersonRelation]:
         """Atomically upsert a relationship edge (or pair of edges when bidirectional=True)."""
         rtype = (relation_type or "").strip().lower().replace(" ", "_")
@@ -849,8 +876,8 @@ class PeopleGraph:
 
         with self.workspace.file_lock("people_graph"):
             entities = self.load_entities()
-            src_id = self._resolve_person_ref_unlocked(from_person, entities)
-            dst_id = self._resolve_person_ref_unlocked(to_person, entities)
+            src_id = self._resolve_person_ref_unlocked(from_person, entities, is_local_model=is_local_model)
+            dst_id = self._resolve_person_ref_unlocked(to_person, entities, is_local_model=is_local_model)
             if src_id == dst_id:
                 raise ValueError("Cannot link a person to themselves.")
 
@@ -1378,10 +1405,15 @@ class PeopleGraph:
         if queue_outbox and pending_to_ask:
             pending_to_ask.sort(key=lambda c: (-c.score, c.pair_id))
             lines: list[str] = []
-            if auto_merged:
-                merged_names = "、".join(m["canonical_name"] for m in auto_merged[:10])
+            safe_auto_merged = [
+                m
+                for m in auto_merged
+                if str((cur_entities.get(m.get("keep_id", "")).sensitivity if m.get("keep_id") in cur_entities else "normal") or "normal").lower() != "local_only"
+            ]
+            if safe_auto_merged:
+                merged_names = "、".join(m["canonical_name"] for m in safe_auto_merged[:10])
                 lines.append(
-                    f"同步飞书与微信联系人时，已自动合并 {len(auto_merged)} 位完全同名同事（{merged_names}）。"
+                    f"同步飞书与微信联系人时，已自动合并 {len(safe_auto_merged)} 位完全同名同事（{merged_names}）。"
                 )
             lines.append(f"以下 {len(pending_to_ask)} 组跨渠道联系人疑似同一人，请一句确认是否合并（直接回“是/合并”或“不是”即可）：")
             for idx, c in enumerate(pending_to_ask[:10], start=1):

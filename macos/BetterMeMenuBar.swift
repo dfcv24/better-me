@@ -22,15 +22,25 @@ private func loadDotEnv(at url: URL) -> [String: String] {
 }
 
 private func formatDotEnvValue(_ value: String) -> String {
-    let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-    if trimmed.contains(" ") || trimmed.contains("#") || trimmed.contains("\"") {
-        let escaped = trimmed.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+    let sanitized = value
+        .replacingOccurrences(of: "\r", with: "")
+        .replacingOccurrences(of: "\n", with: "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+    if sanitized.contains(" ") || sanitized.contains("#") || sanitized.contains("\"") || sanitized.contains("'") {
+        if !sanitized.contains("\"") {
+            return "\"\(sanitized)\""
+        }
+        if !sanitized.contains("'") {
+            return "'\(sanitized)'"
+        }
+        let escaped = sanitized.replacingOccurrences(of: "\"", with: "")
         return "\"\(escaped)\""
     }
-    return trimmed
+    return sanitized
 }
 
 /// Safely updates specified keys in `.env` while preserving comments, blank lines, and all untouched keys.
+/// Deduplicates updated keys and atomically writes with 0600 permissions (no world-readable window).
 private func saveDotEnvUpdates(at envURL: URL, exampleURL: URL, updates: [String: String]) throws {
     let fm = FileManager.default
     let baseText: String
@@ -43,13 +53,18 @@ private func saveDotEnvUpdates(at envURL: URL, exampleURL: URL, updates: [String
     }
 
     var remaining = updates
+    var appliedKeys = Set<String>()
     var outLines: [String] = []
     for rawLine in baseText.components(separatedBy: "\n") {
         let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
         if !trimmed.isEmpty, !trimmed.hasPrefix("#"), let eqIdx = trimmed.firstIndex(of: "=") {
             let key = String(trimmed[..<eqIdx]).trimmingCharacters(in: .whitespaces)
+            if appliedKeys.contains(key) {
+                continue
+            }
             if let newVal = remaining.removeValue(forKey: key) {
                 outLines.append("\(key)=\(formatDotEnvValue(newVal))")
+                appliedKeys.insert(key)
                 continue
             }
         }
@@ -68,8 +83,23 @@ private func saveDotEnvUpdates(at envURL: URL, exampleURL: URL, updates: [String
     }
 
     let finalText = outLines.joined(separator: "\n") + (outLines.last == "" ? "" : "\n")
-    try Data(finalText.utf8).write(to: envURL, options: .atomic)
-    try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: envURL.path)
+    let dirURL = envURL.deletingLastPathComponent()
+    let tmpURL = dirURL.appendingPathComponent(".\(envURL.lastPathComponent).\(ProcessInfo.processInfo.processIdentifier).\(UUID().uuidString.prefix(8)).tmp")
+    let fd = open(tmpURL.path, O_WRONLY | O_CREAT | O_EXCL, S_IRUSR | S_IWUSR)
+    guard fd >= 0 else {
+        throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+    }
+    do {
+        let fh = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        try fh.write(contentsOf: Data(finalText.utf8))
+        try fh.close()
+        if rename(tmpURL.path, envURL.path) != 0 {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+    } catch {
+        unlink(tmpURL.path)
+        throw error
+    }
 }
 
 private func isTruthy(_ value: String?) -> Bool {
@@ -139,9 +169,10 @@ private func loadDigestProgressSnapshot(workspaceDir: URL, stateDir: URL) -> Dig
             totalInbox += 1
             var isBootstrap = false
             if let fh = try? FileHandle(forReadingFrom: fileURL) {
-                let data = fh.readData(ofLength: 1024)
+                let data = fh.readData(ofLength: 4096)
                 try? fh.close()
-                if let head = String(data: data, encoding: .utf8), head.hasPrefix("---\n"),
+                let head = String(decoding: data, as: UTF8.self)
+                if head.hasPrefix("---\n"),
                    let endRange = head.range(of: "\n---\n", range: head.index(head.startIndex, offsetBy: 4)..<head.endIndex) {
                     let fmBlock = head[head.index(head.startIndex, offsetBy: 4)..<endRange.lowerBound]
                     for line in fmBlock.components(separatedBy: .newlines) where line.hasPrefix("tags:") {
@@ -485,7 +516,10 @@ final class BetterMeToastPresenter: NSObject {
                 return
             }
         }
-        if !actionURL.isEmpty, let url = URL(string: actionURL) {
+        if !actionURL.isEmpty,
+           let url = URL(string: actionURL),
+           let scheme = url.scheme?.lowercased(),
+           (scheme == "http" || scheme == "https") {
             NSWorkspace.shared.open(url)
             return
         }
@@ -1414,8 +1448,7 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate, N
             let newAppSecret = appSecretField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
             updates["FEISHU_APP_ID"] = newAppId
             updates["FEISHU_APP_SECRET"] = newAppSecret
-            let hadLocalRelay = (existing["FEISHU_RELAY_URL"] ?? "").contains("127.0.0.1")
-            if !newAppId.isEmpty && !hadLocalRelay {
+            if !newAppId.isEmpty {
                 updates["FEISHU_RELAY_URL"] = ""
             }
         }
@@ -1729,7 +1762,7 @@ private func readTailLines(at url: URL, maxBytes: Int = 262_144) -> [String] {
     let offset = size > UInt64(maxBytes) ? (size - UInt64(maxBytes)) : 0
     fh.seek(toFileOffset: offset)
     let data = fh.readDataToEndOfFile()
-    guard let text = String(data: data, encoding: .utf8) else { return [] }
+    let text = String(decoding: data, as: UTF8.self)
     var lines = text.components(separatedBy: .newlines)
     if offset > 0 && !lines.isEmpty {
         lines.removeFirst() // Drop potentially partial first line
@@ -1744,7 +1777,7 @@ private func readTailText(at url: URL, maxBytes: Int = 163_840) -> String {
     let offset = size > UInt64(maxBytes) ? (size - UInt64(maxBytes)) : 0
     fh.seek(toFileOffset: offset)
     let data = fh.readDataToEndOfFile()
-    guard var text = String(data: data, encoding: .utf8) else { return "" }
+    var text = String(decoding: data, as: UTF8.self)
     if offset > 0, let nl = text.firstIndex(of: "\n") {
         text = "…（较早日志已省略，点击右上角「打开日志目录」可查看完整文件）\n" + String(text[text.index(after: nl)...])
     }
@@ -2882,6 +2915,8 @@ final class ManagedService {
             self.process = proc
             DispatchQueue.main.async { self.onStateChange?() }
         } catch {
+            try? self.logHandle?.close()
+            self.logHandle = nil
             appendAppLog(at: logURL, message: "[BetterMe.app] failed to start \(name): \(error)")
             DispatchQueue.main.async { self.onStateChange?() }
         }
@@ -2913,6 +2948,7 @@ final class BetterMeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     private var logsDir: URL!
     private var appLogURL: URL!
     private var relayPort: Int = 8780
+    private let serviceLifecycleQueue = DispatchQueue(label: "com.better-me.service-lifecycle")
     private let servicesLock = NSLock()
     private var services: [ManagedService] = []
 
@@ -3019,8 +3055,12 @@ final class BetterMeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
             proc.arguments = ["-m", "better_me.cli", "init"]
             proc.currentDirectoryURL = root
             proc.environment = runtime.env
-            try? proc.run()
-            proc.waitUntilExit()
+            do {
+                try proc.run()
+                proc.waitUntilExit()
+            } catch {
+                NSLog("Better Me workspace init failed: \(error)")
+            }
             DispatchQueue.main.async {
                 self?.settingsController?.reloadFromDisk()
             }
@@ -3186,10 +3226,11 @@ final class BetterMeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         var built: [ManagedService] = []
 
         if shouldHostRelay(dotenv: dotenv) {
+            let effectiveRelayPort = URL(string: (dotenv["FEISHU_RELAY_URL"] ?? "").trimmingCharacters(in: .whitespaces))?.port ?? relayPort
             let exe = runtime.uvExe ?? runtime.pythonExe
             let args: [String] = runtime.uvExe != nil
-                ? ["run", "--with", "lark-oapi", "--python", "3.12", "better-me", "relay", "--host", "0.0.0.0", "--port", "\(relayPort)"]
-                : ["-m", "better_me.cli", "relay", "--host", "0.0.0.0", "--port", "\(relayPort)"]
+                ? ["run", "--with", "lark-oapi", "--python", "3.12", "better-me", "relay", "--host", "0.0.0.0", "--port", "\(effectiveRelayPort)"]
+                : ["-m", "better_me.cli", "relay", "--host", "0.0.0.0", "--port", "\(effectiveRelayPort)"]
             built.append(ManagedService(
                 name: "relay",
                 displayName: "Relay",
@@ -3332,10 +3373,13 @@ final class BetterMeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         }
         intSrc.resume()
 
-        let usr1Src = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .main)
+        let usr1Src = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: serviceLifecycleQueue)
         usr1Src.setEventHandler { [weak self] in
-            self?.buildAndStartServices()
-            self?.refreshLocalState()
+            guard let self else { return }
+            self.buildAndStartServices()
+            DispatchQueue.main.async {
+                self.refreshLocalState()
+            }
         }
         usr1Src.resume()
 
@@ -3831,7 +3875,13 @@ final class BetterMeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
                     timedOutLock.lock()
                     didTimeout = true
                     timedOutLock.unlock()
-                    if proc.isRunning { proc.terminate() }
+                    if proc.isRunning {
+                        proc.terminate()
+                        let pid = proc.processIdentifier
+                        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2.0) {
+                            if proc.isRunning { kill(pid, SIGKILL) }
+                        }
+                    }
                 }
                 timer.resume()
                 let data = pipe.fileHandleForReading.readDataToEndOfFile()
@@ -3840,7 +3890,7 @@ final class BetterMeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
                 timedOutLock.lock()
                 let timedOut = didTimeout
                 timedOutLock.unlock()
-                let text = (String(data: data, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let text = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
                 return (proc.terminationStatus, text, timedOut)
             } catch {
                 return (-1, error.localizedDescription, false)

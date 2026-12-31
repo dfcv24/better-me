@@ -40,7 +40,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_proj_add = proj_sub.add_parser("add", help="Add or update a project directory policy.")
     p_proj_add.add_argument("path", help="Local project directory path.")
     p_proj_add.add_argument("--policy", default="normal", choices=["normal", "local_only", "ignore"])
-    p_proj_add.add_argument("--git-watch", action="store_true", help="Collect commit summaries & key doc diffs from this Git repo.")
+    p_proj_add.add_argument(
+        "--git-watch",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable or disable commit summaries & key doc diffs for this Git repo (preserves existing setting if omitted).",
+    )
     proj_sub.add_parser("list", help="List configured project rules.")
 
     p_wx = sub.add_parser("wechat", help="macOS WeChat read-only Edge commands.")
@@ -128,9 +133,31 @@ def main(argv: list[str] | None = None) -> int:
             config.enable_wechat = True
             runner = EdgeRunner(config)
             col = runner.wechat_collector.collect(lookback_hours=max(1, args.days) * 24, is_bootstrap=True)
-            fl = runner.flush_queue(limit=200)
-            print(json.dumps({"collected": col, "flushed": fl}, ensure_ascii=False, indent=2))
-            return 0 if col.get("ok") else 1
+            total_sent = 0
+            total_retried = 0
+            total_dead = 0
+            auth_err = ""
+            last_queue = runner.store.queue_stats()
+            while True:
+                fl = runner.flush_queue(limit=200)
+                total_sent += int(fl.get("sent") or 0)
+                total_retried += int(fl.get("retried") or 0)
+                total_dead += int(fl.get("dead_letter") or 0)
+                last_queue = fl.get("queue") or last_queue
+                if fl.get("auth_error"):
+                    auth_err = str(fl["auth_error"])
+                    break
+                if int(fl.get("sent") or 0) == 0:
+                    break
+            fl_summary = {
+                "sent": total_sent,
+                "retried": total_retried,
+                "dead_letter": total_dead,
+                "auth_error": auth_err,
+                "queue": last_queue,
+            }
+            print(json.dumps({"collected": col, "flushed": fl_summary}, ensure_ascii=False, indent=2))
+            return 0 if (col.get("ok") and not auth_err) else 1
 
     if args.command == "sync-once":
         runner = EdgeRunner(config)
