@@ -82,12 +82,27 @@ private val DarkPalette = darkColorScheme(
 private data class ChatBubble(val isUser: Boolean, val text: String)
 
 class MainActivity : ComponentActivity() {
+    private val incomingPairUri = mutableStateOf("")
     private val notifPermLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { _ -> }
 
+    private fun handleIncomingIntent(intent: Intent?) {
+        val data = intent?.data ?: return
+        if (data.scheme == "bm" && data.host == "pair") {
+            incomingPairUri.value = data.toString()
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingIntent(intent)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        handleIncomingIntent(intent)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val granted = ContextCompat.checkSelfPermission(
@@ -108,7 +123,13 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             MaterialTheme(colorScheme = DarkPalette) {
-                EdgeAppRoot(prefs = prefs, queue = queue, client = client)
+                EdgeAppRoot(
+                    prefs = prefs,
+                    queue = queue,
+                    client = client,
+                    incomingPairUri = incomingPairUri.value,
+                    onConsumeIncomingPairUri = { incomingPairUri.value = "" },
+                )
             }
         }
     }
@@ -120,10 +141,18 @@ private fun EdgeAppRoot(
     prefs: EdgePrefs,
     queue: OfflineQueue,
     client: BrainClient,
+    incomingPairUri: String = "",
+    onConsumeIncomingPairUri: () -> Unit = {},
 ) {
     val live by EdgeLiveState.state.collectAsState()
-    var selectedTab by remember { mutableIntStateOf(if (prefs.isPaired) 0 else 2) }
+    var selectedTab by remember { mutableIntStateOf(if (prefs.isPaired && incomingPairUri.isBlank()) 0 else 2) }
     val chatMessages = remember { mutableStateListOf<ChatBubble>() }
+
+    LaunchedEffect(incomingPairUri) {
+        if (incomingPairUri.isNotBlank()) {
+            selectedTab = 2
+        }
+    }
 
     val statusDotColor = when (live.status) {
         "connected" -> Color(0xFF3FB950)
@@ -199,7 +228,13 @@ private fun EdgeAppRoot(
                     onNeedPair = { selectedTab = 2 }
                 )
                 1 -> QuickNoteScreen(client = client, queue = queue)
-                else -> BrainSettingsScreen(prefs = prefs, queue = queue, client = client)
+                else -> BrainSettingsScreen(
+                    prefs = prefs,
+                    queue = queue,
+                    client = client,
+                    incomingPairUri = incomingPairUri,
+                    onConsumeIncomingPairUri = onConsumeIncomingPairUri,
+                )
             }
         }
     }
@@ -396,6 +431,8 @@ private fun BrainSettingsScreen(
     prefs: EdgePrefs,
     queue: OfflineQueue,
     client: BrainClient,
+    incomingPairUri: String = "",
+    onConsumeIncomingPairUri: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -405,6 +442,14 @@ private fun BrainSettingsScreen(
     var feedback by remember { mutableStateOf("") }
     var isPaired by remember { mutableStateOf(prefs.isPaired) }
     var healthText by remember { mutableStateOf("") }
+
+    LaunchedEffect(incomingPairUri) {
+        if (incomingPairUri.isNotBlank()) {
+            pairInput = incomingPairUri
+            feedback = "Pairing URI loaded from QR / link — review URL and tap 'Pair with Brain'."
+            onConsumeIncomingPairUri()
+        }
+    }
 
     LaunchedEffect(isPaired) {
         if (isPaired) {

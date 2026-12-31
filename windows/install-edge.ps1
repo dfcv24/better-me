@@ -15,6 +15,18 @@ if (Test-Path $BundledExe) {
     $TargetExe = Join-Path $InstallDir "better-me-edge.exe"
     Write-Host "[1/2] 正在安装独立可执行程序到 $TargetExe ..."
     Copy-Item -Force $BundledExe $TargetExe
+
+    # Add install directory to user PATH so `better-me-edge mcp` works directly in coding agents
+    $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
+    if (-not $UserPath) { $UserPath = "" }
+    $PathItems = $UserPath -split ";" | Where-Object { $_ -ne "" }
+    if ($PathItems -notcontains $InstallDir) {
+        $NewUserPath = if ($UserPath) { "$UserPath;$InstallDir" } else { $InstallDir }
+        [Environment]::SetEnvironmentVariable("Path", $NewUserPath, "User")
+        $env:Path = "$env:Path;$InstallDir"
+        Write-Host "[info] 已将 $InstallDir 加入当前用户 PATH（重开终端/编辑器后可直接运行 better-me-edge）"
+    }
+
     $TaskExe = $TargetExe
     $TaskArgs = "ui --port 8791 --no-browser"
     $WorkDir = $InstallDir

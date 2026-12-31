@@ -65,10 +65,10 @@ Choose the one command that matches where your Brain runs:
   # With your own domain pointing to this VM:
   BRAIN_DOMAIN=brain.example.com bash deploy/install-brain.sh --profile caddy
 
-  # Or without a domain (free sslip.io auto HTTPS):
+  # Or without a domain (free sslip.io auto HTTPS; requires public 80/443 access):
   bash deploy/install-brain.sh --auto-https
   ```
-  > *Already running Nginx / another web server on ports 80/443?* Skip `--profile caddy` — just run `bash deploy/install-brain.sh` (binds `127.0.0.1:8790`) and proxy your existing HTTPS domain to it ([Nginx SSE snippet](docs/advanced-deploy.md#1-existing-nginx--reverse-proxy-bring-your-own-https)).
+  > *Already running Nginx / another web server on ports 80/443?* Skip `--profile caddy` — just run `bash deploy/install-brain.sh` (binds `127.0.0.1:8790`) and proxy your existing HTTPS domain to it ([Nginx SSE snippet](docs/advanced-deploy.md#1-existing-nginx--reverse-proxy-bring-your-own-https)). *(Note: on Mainland China cloud VMs without ICP filing, public 80/443 is blocked—use EasyTier below instead.)*
 - **Home Host / NAS / Local Machine (No Public IP Required)**
   ```bash
   # Private P2P mesh (EasyTier — works behind NAT, no domain needed):
@@ -77,6 +77,7 @@ Choose the one command that matches where your Brain runs:
   # Or trusted home LAN only:
   BRAIN_BIND_IP=0.0.0.0 bash deploy/install-brain.sh
   ```
+  > *Using EasyTier?* Also install EasyTier on your laptop/phone and join the **same network name & secret** so your devices can open `http://10.144.144.10:8790`.
 
 > Using existing Nginx, `frp`, Tailscale, Cloudflare Tunnel, native Mac mini `launchd` / Ubuntu `systemd`, or headless CLI pairing? See **[Advanced Deployment Guide](docs/advanced-deploy.md)**.
 
@@ -97,9 +98,13 @@ Open it in your browser to finish setup in under a minute:
 
 Download the installer for your device from **[GitHub Releases](https://github.com/dfcv24/better-me/releases)**:
 
-- **macOS (`BetterMe-Edge-macos.dmg`)** — Drag to Applications, launch, paste the `bm://pair?...` URI.
-- **Windows (`BetterMe-Edge-windows-x64.zip`)** — Unzip and run (or `powershell -ExecutionPolicy Bypass -File windows\install-edge.ps1`).
-- **Android (`BetterMe-Edge-android.apk`)** — Install APK, scan the QR code (or paste URI) for native SSE push notifications, quick chat, offline notes, and Share Intent — zero Google FCM required.
+- **macOS (`BetterMe-Edge-macos.dmg`)** — Drag `Better Me Edge.app` to Applications, launch (if macOS Gatekeeper blocks the unsigned open-source app on first run, right-click → Open or run `xattr -cr "/Applications/Better Me Edge.app"`), and paste the `bm://pair?...` URI. *(Requires Python 3 on macOS, e.g. Homebrew or Xcode CLT.)*
+- **Windows (`BetterMe-Edge-windows-x64.zip`)** — Unzip, open PowerShell **inside the unzipped folder**, and run:
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File install-edge.ps1
+  ```
+  *(Do not double-click `better-me-edge.exe` directly; `install-edge.ps1` installs it to `%LOCALAPPDATA%\BetterMeEdge`, adds it to your user `PATH`, registers login auto-start, and opens `http://127.0.0.1:8791`.)*
+- **Android (`BetterMe-Edge-android.apk`)** — Install APK, then scan the Step 2 QR code with your phone's system camera (opens Better Me Edge directly via `bm://pair`) or paste the URI inside the app for native SSE push notifications, quick chat, offline notes, and Share Intent — zero Google FCM required.
 - **From source (CLI / local UI)**:
   ```bash
   PYTHONPATH=src python3 -m better_me_edge.cli ui   # opens http://127.0.0.1:8791
@@ -107,16 +112,31 @@ Download the installer for your device from **[GitHub Releases](https://github.c
 
 *(Optional)* **Feed your long-term memory back into coding agents** (Antigravity, Claude Code, Codex, Cursor) via read-only stdio MCP:
 
-```json
-{
-  "mcpServers": {
-    "better-me": {
-      "command": "better-me-edge",
-      "args": ["mcp"]
+- **Windows (after `install-edge.ps1`) or CLI install (`uv tool install` / `pip install`)**:
+  ```json
+  {
+    "mcpServers": {
+      "better-me": {
+        "command": "better-me-edge",
+        "args": ["mcp"]
+      }
     }
   }
-}
-```
+  ```
+- **macOS `.dmg` app users** (no global CLI install needed):
+  ```json
+  {
+    "mcpServers": {
+      "better-me": {
+        "command": "python3",
+        "args": ["-m", "better_me_edge.cli", "mcp"],
+        "env": {
+          "PYTHONPATH": "/Applications/Better Me Edge.app/Contents/Resources/edge_src"
+        }
+      }
+    }
+  }
+  ```
 
 Available strictly read-only tools:
 - `better_me_search_timeline` — FTS5 search across Feishu, WeChat, agent sessions, and docs

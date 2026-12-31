@@ -110,12 +110,12 @@ Ideal for **Home Mac mini** (uses macOS `launchd` + Apple Vision OCR) or bare-me
 bash deploy/install-brain.sh --native
 ```
 
-Service management commands:
+Service management commands (run from the cloned repo directory):
 ```bash
-better-me service status
-better-me service logs --lines 50
-better-me service restart
-better-me service uninstall
+.venv/bin/better-me service status
+.venv/bin/better-me service logs --lines 50
+.venv/bin/better-me service restart
+.venv/bin/better-me service uninstall
 ```
 
 ---
@@ -130,10 +130,10 @@ docker exec better-me-brain better-me brain pair --url https://brain.example.com
 docker exec better-me-brain better-me brain devices
 docker exec better-me-brain better-me brain revoke <device_id>
 
-# Native:
-better-me brain pair --url https://brain.example.com
-better-me brain devices
-better-me brain revoke <device_id>
+# Native (from the cloned repo directory):
+.venv/bin/better-me brain pair --url https://brain.example.com
+.venv/bin/better-me brain devices
+.venv/bin/better-me brain revoke <device_id>
 ```
 
 > **Note:** `better-me brain pair` works even before `/setup` is initialized (useful for automated or purely headless deployments where you pre-populate `.env`).

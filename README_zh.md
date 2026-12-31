@@ -36,10 +36,10 @@ git clone https://github.com/dfcv24/better-me.git && cd better-me
   # 有已解析到本机的域名（把 brain.example.com 换成你的域名）：
   BRAIN_DOMAIN=brain.example.com bash deploy/install-brain.sh --profile caddy
 
-  # 没有域名（用免费 sslip.io 自动申请 HTTPS）：
+  # 没有域名（用免费 sslip.io 自动申请 HTTPS，需公网可直连 80/443）：
   bash deploy/install-brain.sh --auto-https
   ```
-  > *服务器里已经装了 Nginx / 别的网站占着 80/443 端口？* 不要加 `--profile caddy`，直接跑 `bash deploy/install-brain.sh`（仅监听 `127.0.0.1:8790`），再从你已有的 Nginx 反代过来即可（配置模板见 [进阶部署指南](docs/advanced-deploy.md#1-existing-nginx--reverse-proxy-bring-your-own-https)）。
+  > *服务器里已经装了 Nginx / 别的网站占着 80/443 端口？* 不要加 `--profile caddy`，直接跑 `bash deploy/install-brain.sh`（仅监听 `127.0.0.1:8790`），再从你已有的 Nginx 反代过来即可（配置模板见 [进阶部署指南](docs/advanced-deploy.md#1-existing-nginx--reverse-proxy-bring-your-own-https)）。*（注：中国大陆未备案云服务器默认封禁 80/443，`--auto-https` 会签发失败，请改用下方 EasyTier 或已有已备案域名。）*
 - **家庭主机 / NAS / 本机（无需公网 IP 与域名）**
   ```bash
   # EasyTier 加密内网穿透（推荐，穿透家庭宽带与 NAT）：
@@ -48,6 +48,7 @@ git clone https://github.com/dfcv24/better-me.git && cd better-me
   # 或仅在家庭局域网内访问：
   BRAIN_BIND_IP=0.0.0.0 bash deploy/install-brain.sh
   ```
+  > *使用 EasyTier 时*：请同时在你的随身电脑/手机上安装 EasyTier 并加入**相同的网络名与密钥**，才能在浏览器打开 `http://10.144.144.10:8790`。
 
 > 已有 Nginx 反向代理、想用 `frp` / Tailscale / Cloudflare Tunnel、原生 Mac mini `launchd` / Ubuntu `systemd`，或纯命令行配对？详见 **[进阶部署指南](docs/advanced-deploy.md)**。
 
@@ -68,9 +69,13 @@ git clone https://github.com/dfcv24/better-me.git && cd better-me
 
 从 **[GitHub Releases](https://github.com/dfcv24/better-me/releases)** 直接下载对应平台的安装包：
 
-- **macOS（`BetterMe-Edge-macos.dmg`）**：拖入应用程序打开，粘贴 `bm://pair?...` 配对串即可。
-- **Windows（`BetterMe-Edge-windows-x64.zip`）**：解压运行（或执行 `powershell -ExecutionPolicy Bypass -File windows\install-edge.ps1`）。
-- **Android（`BetterMe-Edge-android.apk`）**：安装 APK，直接扫第 2 步的二维码（或粘贴配对串）即可接收前台服务 SSE 原生推送、通知栏一键批准/忽略、快聊、离线速记与系统分享，零 Google FCM 依赖。
+- **macOS（`BetterMe-Edge-macos.dmg`）**：拖入应用程序并打开，粘贴 `bm://pair?...` 配对串即可。*（开源安装包未做 Apple 公证，首次打开若被系统拦截，请右键选「打开」或终端执行 `xattr -cr "/Applications/Better Me Edge.app"`；运行依赖本机 Python 3。）*
+- **Windows（`BetterMe-Edge-windows-x64.zip`）**：解压后，**在解压目录内**打开 PowerShell 运行：
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File install-edge.ps1
+  ```
+  *（请勿直接双击命令行程序 `better-me-edge.exe`；`install-edge.ps1` 会自动安装到 `%LOCALAPPDATA%\BetterMeEdge`、写入用户 `PATH`、注册开机自启并自动打开 `http://127.0.0.1:8791`。）*
+- **Android（`BetterMe-Edge-android.apk`）**：安装 APK 后，用手机系统相机直接扫第 2 步二维码（通过 `bm://pair` 深链直接唤起 App 填入，确认即可）或在 App 内粘贴配对串，即可接收前台服务 SSE 原生推送、通知栏一键批准/忽略、快聊、离线速记与系统分享，零 Google FCM 依赖。
 - **源码运行本地控制页**：
   ```bash
   PYTHONPATH=src python3 -m better_me_edge.cli ui   # 打开 http://127.0.0.1:8791
@@ -78,16 +83,31 @@ git clone https://github.com/dfcv24/better-me.git && cd better-me
 
 *（可选）* **把 Brain 长期记忆通过只读 MCP 反哺给桌面 Coding Agent**（Antigravity / Codex / Claude Code / Cursor）：
 
-```json
-{
-  "mcpServers": {
-    "better-me": {
-      "command": "better-me-edge",
-      "args": ["mcp"]
+- **Windows（执行过 `install-edge.ps1` 后）或源码 CLI 安装**：
+  ```json
+  {
+    "mcpServers": {
+      "better-me": {
+        "command": "better-me-edge",
+        "args": ["mcp"]
+      }
     }
   }
-}
-```
+  ```
+- **macOS `.dmg` 安装包用户**（无需额外安装全局 CLI）：
+  ```json
+  {
+    "mcpServers": {
+      "better-me": {
+        "command": "python3",
+        "args": ["-m", "better_me_edge.cli", "mcp"],
+        "env": {
+          "PYTHONPATH": "/Applications/Better Me Edge.app/Contents/Resources/edge_src"
+        }
+      }
+    }
+  }
+  ```
 
 > 保留兼容：macOS 单机一体化试用仍可执行 `bash install.sh`；更多文档见 [进阶部署指南](docs/advanced-deploy.md)。
 

@@ -64,15 +64,34 @@ detect_lan_ip() {
 
 read_setup_token() {
   # Wait up to 10s for Brain to write setup_token.json (or detect admin_auth.json)
+  local mode="${1:-docker}"
   local i=0
+  local tok=""
   while [[ $i -lt 10 ]]; do
     if [[ -f workspace/.state/admin_auth.json ]]; then
       echo ""
       return 0
     fi
     if [[ -f workspace/.state/setup_token.json ]]; then
-      python3 -c 'import json,sys; d=json.load(open("workspace/.state/setup_token.json")); print(d.get("setup_token",""))' 2>/dev/null || true
-      return 0
+      tok="$(python3 -c 'import json; d=json.load(open("workspace/.state/setup_token.json")); print(d.get("setup_token",""))' 2>/dev/null || true)"
+      if [[ -z "$tok" && "$mode" == "docker" ]]; then
+        tok="$("${DOCKER_CMD[@]}" exec better-me-brain python3 -c 'import json; d=json.load(open("/workspace/.state/setup_token.json")); print(d.get("setup_token",""))' 2>/dev/null || true)"
+      fi
+      if [[ -n "$tok" ]]; then
+        echo "$tok"
+        return 0
+      fi
+    elif [[ "$mode" == "docker" ]]; then
+      # Fallback if host dir permissions hide .state from non-root user
+      if "${DOCKER_CMD[@]}" exec better-me-brain test -f /workspace/.state/admin_auth.json 2>/dev/null; then
+        echo ""
+        return 0
+      fi
+      tok="$("${DOCKER_CMD[@]}" exec better-me-brain python3 -c 'import json; d=json.load(open("/workspace/.state/setup_token.json")); print(d.get("setup_token",""))' 2>/dev/null || true)"
+      if [[ -n "$tok" ]]; then
+        echo "$tok"
+        return 0
+      fi
     fi
     sleep 1
     i=$((i + 1))
@@ -82,8 +101,9 @@ read_setup_token() {
 
 print_launch_url() {
   local base_url="$1"
+  local mode="${2:-docker}"
   local tok
-  tok="$(read_setup_token)"
+  tok="$(read_setup_token "$mode")"
   echo ""
   echo "✅ Better Me Brain is running!"
   echo ""
@@ -114,7 +134,7 @@ if [[ "$MODE" == "native" ]]; then
   fi
   echo "[3/3] Registering background service (brain)..."
   PYTHONPATH=src .venv/bin/python -m better_me.cli service install brain
-  print_launch_url "http://$(detect_lan_ip):${B_PORT}"
+  print_launch_url "http://$(detect_lan_ip):${B_PORT}" "native"
   exit 0
 fi
 
@@ -235,9 +255,12 @@ case "$PROFILE" in
     ;;
 esac
 
-print_launch_url "$BRAIN_URL"
+print_launch_url "$BRAIN_URL" "docker"
 
-if [[ -n "${SSH_CONNECTION:-}" && -z "$PROFILE" && "${BRAIN_BIND_IP:-127.0.0.1}" == "127.0.0.1" ]]; then
+if [[ "$PROFILE" == "easytier" ]]; then
+  echo ""
+  echo "💡 EasyTier reminder: install EasyTier on your laptop/phone and join the SAME network name & secret to open the link above."
+elif [[ -n "${SSH_CONNECTION:-}" && -z "$PROFILE" && "${BRAIN_BIND_IP:-127.0.0.1}" == "127.0.0.1" ]]; then
   echo ""
   echo "💡 Running over SSH on loopback 127.0.0.1:${B_PORT}:"
   echo "   - If you already use Nginx/reverse proxy on this host, open https://<your-domain>/setup?token=..."
