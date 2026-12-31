@@ -256,6 +256,31 @@ class WeChatMacOSEdgeCollector:
                 },
             )
 
+        def _load_seen_keys() -> list[str]:
+            raw_seen = self.store.get_kv("wechat_seen_msg_keys", "")
+            if not raw_seen:
+                return []
+            try:
+                arr = json.loads(raw_seen)
+                return [str(x) for x in arr if x] if isinstance(arr, list) else []
+            except json.JSONDecodeError:
+                return []
+
+        seen_list = _load_seen_keys()
+        seen_set = set(seen_list)
+        seen_dirty = False
+
+        def _mark_seen(chat_id: str, msg_id: str) -> bool:
+            """Return True if message was not seen before, recording it in bounded dedup ring."""
+            nonlocal seen_dirty
+            key = f"{chat_id}|{msg_id}"
+            if key in seen_set:
+                return False
+            seen_set.add(key)
+            seen_list.append(key)
+            seen_dirty = True
+            return True
+
         # Primary path: real chatvault-mcp `timeline` + `crm` CLI (never jumps cursor across >24h sleep!)
         global_cursor = int(self.store.get_kv("wechat_timeline_cursor", "0") or "0")
         timeline_since = cutoff_epoch if (is_bootstrap or global_cursor <= 0) else max(0, global_cursor - 1)
@@ -314,6 +339,8 @@ class WeChatMacOSEdgeCollector:
                         if norm is None:
                             continue
                         ts, day_label, msg_obj = norm
+                        if not _mark_seen(chat_id, msg_obj["msg_id"]):
+                            continue
                         if ts > max_global_ts:
                             max_global_ts = ts
                         bucket = by_chat.setdefault(
@@ -443,6 +470,8 @@ class WeChatMacOSEdgeCollector:
                     if norm is None:
                         continue
                     _, day_label, msg_obj = norm
+                    if not _mark_seen(chat_id, msg_obj["msg_id"]):
+                        continue
                     by_day[day_label].append(msg_obj)
                     if ts > max_seen_ts:
                         max_seen_ts = ts
@@ -474,14 +503,18 @@ class WeChatMacOSEdgeCollector:
                 if max_seen_ts > last_ts:
                     self.store.set_kv(cursor_key, str(max_seen_ts))
 
+        if seen_dirty:
+            self.store.set_kv("wechat_seen_msg_keys", json.dumps(seen_list[-4000:], ensure_ascii=False))
+
         # Enqueue contact metadata + verified self_identity snapshot ONLY when signature changes
         if contacts_seen or self_wxid:
             contact_sig = hashlib.sha256(
-                f"{self_wxid}|{len(contacts_seen)}|{sorted(contacts_seen.keys())[:20]}".encode("utf-8")
+                f"{self_wxid}|{self.config.wechat_sensitivity}|{len(contacts_seen)}|{sorted(contacts_seen.keys())[:20]}".encode("utf-8")
             ).hexdigest()[:12]
             if self.store.get_kv("wechat_last_contacts_sig", "") != contact_sig:
                 contact_payload: dict[str, Any] = {
                     "channel": "wechat",
+                    "sensitivity": self.config.wechat_sensitivity,
                     "contacts": list(contacts_seen.values()),
                 }
                 if self_wxid:

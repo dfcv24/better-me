@@ -33,6 +33,8 @@ from better_me.connectors.feishu import FeishuConnector
 from better_me.llm import create_llm_client
 from better_me.ocr import detect_ocr_backend
 from better_me.workspace import Workspace, atomic_write_text, utc_now_iso
+from better_me_protocol.redact import redact_secrets
+from better_me_protocol.schema import ProtocolValidationError
 
 
 _SESSION_TTL_SEC = 86_400
@@ -503,7 +505,8 @@ class SetupController:
             resp = client.chat([{"role": "user", "content": "Reply with OK."}], tools=[])
             return HTTPStatus.OK, {"ok": True, "reply": (resp.content or "OK")[:120]}
         except Exception as exc:  # noqa: BLE001
-            return HTTPStatus.BAD_GATEWAY, {"ok": False, "error": str(exc)[:240]}
+            safe_err, _ = redact_secrets(str(exc))
+            return HTTPStatus.BAD_GATEWAY, {"ok": False, "error": safe_err[:240]}
 
     def handle_create_pair(self, payload: Any) -> tuple[int, dict[str, Any]]:
         body = payload if isinstance(payload, dict) else {}
@@ -518,7 +521,10 @@ class SetupController:
                 ttl = int(raw_ttl)
             except (ValueError, TypeError):
                 return HTTPStatus.BAD_REQUEST, {"error": "Invalid ttl_seconds"}
-        info = self.registry.create_pair_code(ttl_seconds=ttl, brain_url=brain_url)
+        try:
+            info = self.registry.create_pair_code(ttl_seconds=ttl, brain_url=brain_url)
+        except (ProtocolValidationError, ValueError) as exc:
+            return HTTPStatus.BAD_REQUEST, {"error": str(exc)}
         return HTTPStatus.OK, info
 
     def handle_revoke_device(self, payload: Any) -> tuple[int, dict[str, Any]]:
@@ -563,7 +569,8 @@ class SetupController:
             res = feishu.exchange_code(code)
             return HTTPStatus.OK, {"ok": True, "user_name": res.get("user_name") or "", "open_id": res.get("open_id") or ""}
         except Exception as exc:  # noqa: BLE001
-            return HTTPStatus.BAD_GATEWAY, {"ok": False, "error": str(exc)[:240]}
+            safe_err, _ = redact_secrets(str(exc))
+            return HTTPStatus.BAD_GATEWAY, {"ok": False, "error": safe_err[:240]}
 
     def handle_import_bundle(self, raw_bytes: bytes) -> tuple[int, dict[str, Any]]:
         try:

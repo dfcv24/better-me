@@ -305,7 +305,7 @@ class EdgeLocalUIServer:
                         runner.config.device_name = dev_name
                     try:
                         res = runner.client.pair_from_uri(uri, self_identities=runner.detect_self_identities())
-                        runner.ensure_notification_thread()
+                        runner.restart_notification_thread()
                         safe = {k: v for k, v in res.items() if k != "device_token"}
                         self._send_json(HTTPStatus.OK, safe)
                     except (BrainClientError, ValueError) as exc:
@@ -317,10 +317,12 @@ class EdgeLocalUIServer:
                         self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Missing path"})
                         return
                     try:
+                        raw_git_watch = body.get("git_watch")
+                        git_watch_arg = None if raw_git_watch is None else bool(raw_git_watch)
                         rule = runner.config.upsert_project_rule(
                             Path(p),
                             policy=str(body.get("policy") or "normal"),
-                            git_watch=bool(body.get("git_watch", False)),
+                            git_watch=git_watch_arg,
                         )
                         runner.config.save()
                         self._send_json(HTTPStatus.OK, rule.to_dict())

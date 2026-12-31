@@ -533,16 +533,17 @@ class EdgeStreamBroker:
         self._lock = threading.Lock()
         self._subscribers: dict[str, set[queue.Queue[tuple[str, str, dict[str, Any]] | None]]] = {}
         self._history: deque[tuple[str, str, dict[str, Any]]] = deque(maxlen=max(20, history_size))
+        self._boot_id = secrets.token_hex(4)
         self._seq = 0
         self._closed = False
 
     def _next_event_id(self) -> str:
         self._seq += 1
-        return f"{int(time.time())}_{self._seq}"
+        return f"{self._boot_id}_{int(time.time())}_{self._seq}"
 
     def current_cursor_id(self) -> str:
         with self._lock:
-            return f"cursor_{self._seq}"
+            return f"cursor_{self._boot_id}_{self._seq}"
 
     @staticmethod
     def _event_seq(eid: str) -> int | None:
@@ -557,27 +558,32 @@ class EdgeStreamBroker:
         with self._lock:
             return [did for did, qset in self._subscribers.items() if qset]
 
-    def subscribe(
+    def subscribe_with_cursor(
         self,
         device_id: str,
         *,
         last_event_id: str = "",
-    ) -> tuple[queue.Queue[tuple[str, str, dict[str, Any]] | None], list[tuple[str, str, dict[str, Any]]]]:
+    ) -> tuple[queue.Queue[tuple[str, str, dict[str, Any]] | None], list[tuple[str, str, dict[str, Any]]], str]:
         q: queue.Queue[tuple[str, str, dict[str, Any]] | None] = queue.Queue(maxsize=128)
         replay: list[tuple[str, str, dict[str, Any]]] = []
         with self._lock:
+            cursor_id = f"cursor_{self._boot_id}_{self._seq}"
             if self._closed:
                 q.put(None)
-                return q, []
+                return q, [], cursor_id
             self._subscribers.setdefault(device_id, set()).add(q)
             if last_event_id:
-                if last_event_id.startswith("cursor_"):
+                expected_prefix = f"cursor_{self._boot_id}_"
+                if last_event_id.startswith(expected_prefix):
                     anchor_seq = self._event_seq(last_event_id)
                     if anchor_seq is not None:
                         for ev in self._history:
                             ev_seq = self._event_seq(ev[0])
                             if ev_seq is not None and ev_seq > anchor_seq:
                                 replay.append(ev)
+                elif last_event_id.startswith("cursor_"):
+                    # Different server boot nonce (Brain restarted) -> replay buffered events from current boot
+                    replay.extend(self._history)
                 else:
                     seen_anchor = False
                     for ev in self._history:
@@ -585,6 +591,15 @@ class EdgeStreamBroker:
                             replay.append(ev)
                         elif ev[0] == last_event_id:
                             seen_anchor = True
+        return q, replay, cursor_id
+
+    def subscribe(
+        self,
+        device_id: str,
+        *,
+        last_event_id: str = "",
+    ) -> tuple[queue.Queue[tuple[str, str, dict[str, Any]] | None], list[tuple[str, str, dict[str, Any]]]]:
+        q, replay, _ = self.subscribe_with_cursor(device_id, last_event_id=last_event_id)
         return q, replay
 
     def unsubscribe(
@@ -1224,6 +1239,7 @@ class BrainAPIService:
                     "aliases": aliases,
                     "chats": c.get("chats") or [],
                     "small_chats": c.get("small_chats") or [],
+                    "sensitivity": c.get("sensitivity") or req.get("sensitivity") or "normal",
                 }
             )
 
@@ -1251,16 +1267,16 @@ class BrainAPIService:
         if did:
             self.registry.touch_device(did)
 
-        before_pocket_ids = {it.id for it in self._list_pocket_items()}
         now_iso = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
         try:
             with self._chat_lock:
+                before_pocket_ids = {it.id for it in self._list_pocket_items()}
                 engine = self._get_chat_engine()
                 res = engine.chat(req["text"], channel=f"edge:{did or 'unknown'}", current_time=now_iso)
+                after_pocket_ids = {it.id for it in self._list_pocket_items()}
         except (LLMError, ValueError, RuntimeError) as exc:
             safe_err, _ = redact_secrets(str(exc))
             return HTTPStatus.BAD_GATEWAY, {"error": safe_err[:300]}
-        after_pocket_ids = {it.id for it in self._list_pocket_items()}
         consumed = sorted(before_pocket_ids - after_pocket_ids)
         if len(after_pocket_ids) != len(before_pocket_ids):
             self.router.broadcast_pocket_count(len(after_pocket_ids))
@@ -1595,8 +1611,7 @@ class BrainAPIServer:
                     did = str(dev["device_id"])
                     svc.registry.touch_device(did)
                     last_eid = (self.headers.get("Last-Event-ID") or "").strip()
-                    cursor_id = svc.broker.current_cursor_id()
-                    q, replay = svc.broker.subscribe(did, last_event_id=last_eid)
+                    q, replay, cursor_id = svc.broker.subscribe_with_cursor(did, last_event_id=last_eid)
                     self.close_connection = True
                     self.send_response(int(HTTPStatus.OK))
                     self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -1605,8 +1620,8 @@ class BrainAPIServer:
                     self.send_header("X-BetterMe-Protocol", str(PROTOCOL_VERSION))
                     self.end_headers()
                     try:
-                        # Emit initial pocket count using a replayable cursor anchor (never clobber an existing Last-Event-ID)
-                        init_eid = "" if last_eid else cursor_id
+                        # Emit initial pocket count using a replayable boot-scoped cursor anchor
+                        init_eid = "" if (last_eid and not last_eid.startswith("cursor_")) else cursor_id
                         init_frame = _format_sse_frame(
                             init_eid,
                             "pocket_update",

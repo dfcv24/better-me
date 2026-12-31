@@ -171,26 +171,26 @@ def build_app(
     resources_dir.mkdir(parents=True, exist_ok=True)
 
     binary_path = macos_dir / EXECUTABLE_NAME
-    module_cache = Path("/tmp/better-me-swift-module-cache")
-    module_cache.mkdir(parents=True, exist_ok=True)
-    _run(
-        [
-            "swiftc",
-            "-swift-version",
-            "5",
-            "-O",
-            "-module-cache-path",
-            str(module_cache),
-            "-framework",
-            "Cocoa",
-            str(swift_src),
-            "-o",
-            str(binary_path),
-        ]
-    )
+    with tempfile.TemporaryDirectory(prefix="better-me-swift-cache-") as cache_dir:
+        module_cache = Path(cache_dir)
+        _run(
+            [
+                "swiftc",
+                "-swift-version",
+                "5",
+                "-O",
+                "-module-cache-path",
+                str(module_cache),
+                "-framework",
+                "Cocoa",
+                str(swift_src),
+                "-o",
+                str(binary_path),
+            ]
+        )
 
-    icns_path = resources_dir / "AppIcon.icns"
-    has_icon = _build_icns(icns_path, module_cache=module_cache)
+        icns_path = resources_dir / "AppIcon.icns"
+        has_icon = _build_icns(icns_path, module_cache=module_cache)
 
     info_plist = {
         "CFBundleDevelopmentRegion": "zh_CN",
@@ -200,8 +200,8 @@ def build_app(
         "CFBundleInfoDictionaryVersion": "6.0",
         "CFBundleName": "Better Me",
         "CFBundlePackageType": "APPL",
-        "CFBundleShortVersionString": "0.2.0",
-        "CFBundleVersion": "2",
+        "CFBundleShortVersionString": "0.4.3",
+        "CFBundleVersion": "7",
         "LSMinimumSystemVersion": "13.0",
         "LSUIElement": True,
         "NSHighResolutionCapable": True,
@@ -268,10 +268,25 @@ def main() -> int:
     print(f"Built: {built}")
 
     if args.install:
-        dest = Path("/Applications") / APP_NAME
-        if dest.exists():
-            shutil.rmtree(dest)
-        shutil.copytree(built, dest, symlinks=True)
+        apps_dir = Path("/Applications")
+        dest = apps_dir / APP_NAME
+        staging = apps_dir / f".{APP_NAME}.staging.{os.getpid()}"
+        backup = apps_dir / f".{APP_NAME}.backup.{os.getpid()}"
+        if staging.exists():
+            shutil.rmtree(staging)
+        shutil.copytree(built, staging, symlinks=True)
+        try:
+            if dest.exists():
+                os.replace(dest, backup)
+            os.replace(staging, dest)
+            if backup.exists():
+                shutil.rmtree(backup, ignore_errors=True)
+        except Exception:
+            if not dest.exists() and backup.exists():
+                os.replace(backup, dest)
+            if staging.exists():
+                shutil.rmtree(staging, ignore_errors=True)
+            raise
         print(f"Installed: {dest}")
     return 0
 

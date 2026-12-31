@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import errno
 import io
 import json
@@ -23,11 +24,19 @@ from better_me.channels import TelegramChannel, send_ntfy_notification
 from better_me.cli import _build_parser
 from better_me.config import Config
 from better_me.connectors.feishu import FeishuConnector, _extract_message_text
-from better_me.guard import PermissionDeniedError, validate_public_http_url
+from better_me.guard import (
+    PermissionDeniedError,
+    check_pa_write_allowed,
+    enforce_pa_provenance_header,
+    safe_resolve,
+    validate_public_http_url,
+)
 from better_me.index import TimelineIndex
 from better_me.ingest import ingest_file, ingest_text, parse_frontmatter
 from better_me.llm import AnthropicClient, GeminiClient, LLMError, OpenAICompatClient
 from better_me.people import PeopleGraph
+from better_me.relay import FeishuRelayCore
+from better_me.replay import run_chronological_replay
 from better_me.scheduler import deliver_due_outbox
 from better_me.setup_ui import SETUP_HTML, SetupController, update_dotenv_file
 from better_me.tools import ToolExecutor
@@ -631,6 +640,304 @@ class TestEdgeAndCLIRegressions(unittest.TestCase):
         ns_inst = parser.parse_args(["service", "install", "brain"])
         self.assertIsNone(ns_inst.brain_host)
         self.assertIsNone(ns_inst.brain_port)
+
+
+class TestPass2HardeningRegressions(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.ws = Workspace(self.root / "ws")
+        self.ws.init()
+        self.cloud_cfg = Config(provider="mock", model="mock-1", is_local_model=False, workspace_dir=self.ws.root)
+        self.local_cfg = Config(provider="mock", model="mock-1", is_local_model=True, workspace_dir=self.ws.root)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_pass2_redaction_cjk_trailing_dash_backticks_and_bms_tokens(self) -> None:
+        samples = [
+            "密钥sk-abc123def456ghi789012-测试",
+            "安装令牌 bms_0123456789abcdef0123456789 请保密",
+            "运行 `BETTER_ME_API_KEY=secretvalue12345`",
+            "FEISHU_RELAY_SECRET=myrelaysecret123",
+            "BETTER_ME_NTFY_TOKEN=ntfytoken12345",
+        ]
+        for s in samples:
+            redacted, count = redact_secrets(s)
+            self.assertGreaterEqual(count, 1, f"Expected redaction for: {s}")
+            self.assertNotIn("abc123def456", redacted)
+            self.assertNotIn("bms_0123456789", redacted)
+            self.assertNotIn("secretvalue12345", redacted)
+            self.assertNotIn("myrelaysecret123", redacted)
+            self.assertNotIn("ntfytoken12345", redacted)
+
+    def test_pass2_case_insensitive_apfs_guard_provenance_and_ipv6_ssrf(self) -> None:
+        for bad in (".State/secret.json", ".Git/HEAD", "memory/people/Entities.jsonl", "memory/Chat_Policies.json"):
+            with self.assertRaises(PermissionDeniedError):
+                check_pa_write_allowed(self.ws.root, bad)
+        with self.assertRaises(PermissionDeniedError):
+            safe_resolve(self.ws.root, ".State/devices.json")
+
+        ex = ToolExecutor(self.ws, self.local_cfg)
+        res = ex.execute("read_file", {"path": "memory/people/Entities.jsonl"})
+        self.assertFalse(res.get("ok"))
+
+        # Spoofed actor: pa inside another YAML field must NOT bypass provenance header prepend
+        spoofed = "---\ntitle: actor: pa\n---\nbody\n"
+        out_spoofed = enforce_pa_provenance_header(spoofed, rel_path="outputs/report.md")
+        self.assertTrue(out_spoofed.startswith("---\nactor: pa\nsource: better_me_background\n---\n"))
+        # Real actor: pa frontmatter passes unchanged
+        real_pa = "---\nactor: pa\ntitle: ok\n---\nbody\n"
+        self.assertEqual(enforce_pa_provenance_header(real_pa, rel_path="outputs/report.md"), real_pa)
+
+        # IPv6 NAT64 / SIIT / 6to4 / Teredo must be rejected
+        for url in (
+            "http://[64:ff9b::169.254.169.254]/latest/meta-data/",
+            "http://[::ffff:0:127.0.0.1]/",
+            "http://[2002:7f00:0001::1]/",
+            "http://[2001:0000:4136:e378:8000:63bf:3fff:fdd2]/",
+        ):
+            with self.assertRaises(PermissionDeniedError, msg=f"Should block {url}"):
+                validate_public_http_url(url)
+
+    def test_pass2_write_file_and_link_relation_block_local_only_for_cloud(self) -> None:
+        p = self.ws.root / "memory" / "secret_note.md"
+        p.write_text("---\nsensitivity: local_only\n---\nTop secret\n", encoding="utf-8")
+        cloud_ex = ToolExecutor(self.ws, self.cloud_cfg)
+        res_w = cloud_ex.execute("write_file", {"rel_path": "memory/secret_note.md", "content": "overwritten"})
+        self.assertFalse(res_w.get("ok"))
+        self.assertIn("local_only", json.dumps(res_w, ensure_ascii=False))
+
+        pg = PeopleGraph(self.ws)
+        e_sec, _ = pg.upsert_person(
+            canonical_name="机密联系人",
+            identities={"wechat_id": ["wx_sec_1"]},
+            sensitivity="local_only",
+        )
+        e_pub, _ = pg.upsert_person(
+            canonical_name="普通联系人",
+            identities={"wechat_id": ["wx_pub_1"]},
+            sensitivity="normal",
+        )
+        res_link_cloud = cloud_ex.execute(
+            "link_relation",
+            {"from_person": e_pub.id, "to_person": e_sec.id, "relation_type": "colleague"},
+        )
+        self.assertFalse(res_link_cloud.get("ok"))
+
+        local_ex = ToolExecutor(self.ws, self.local_cfg)
+        res_link_local = local_ex.execute(
+            "link_relation",
+            {"from_person": e_pub.id, "to_person": e_sec.id, "relation_type": "colleague"},
+        )
+        self.assertTrue(res_link_local.get("ok"), str(res_link_local))
+
+    def test_pass2_wechat_edge_sensitivity_and_message_dedup(self) -> None:
+        cfg = EdgeConfig.load(self.root / "edge_wx2")
+        cfg.enable_wechat = True
+        cfg.wechat_sensitivity = "local_only"
+        store = EdgeStore(cfg.db_path)
+        now_ep = int(time.time())
+
+        def fake_run(cmd: list[str], _timeout: int = 30) -> tuple[int, str, str]:
+            if "info" in cmd:
+                return 0, "Active WXID: wxid_me\nKeys File: /tmp/k (exists: True)\n", ""
+            if "sync" in cmd:
+                return 0, "ok", ""
+            if "timeline" in cmd:
+                return 0, json.dumps(
+                    {
+                        "messages": [
+                            {
+                                "server_id": "9901",
+                                "session": "wxid_s1",
+                                "session_display_name": "密友",
+                                "is_group": False,
+                                "sender_wxid": "wxid_s1",
+                                "sender_name": "密友",
+                                "create_time": now_ep - 10,
+                                "content": "不要重复同步我",
+                            }
+                        ],
+                        "has_more": False,
+                    }
+                ), ""
+            if "sessions" in cmd:
+                return 0, json.dumps([{"username": "wxid_s1", "nickname": "密友", "is_group": False}]), ""
+            if "crm" in cmd or "contacts" in cmd:
+                return 0, json.dumps([{"username": "wxid_s1", "remark": "密友", "nick_name": "密友"}]), ""
+            return 0, "[]", ""
+
+        wx = WeChatMacOSEdgeCollector(cfg, store, cmd_runner=fake_run)
+        wx.collect(lookback_hours=24)
+        items = store.due_items(limit=20)
+        contact_item = next(i for i in items if i.endpoint == "/v1/ingest/contacts")
+        self.assertEqual(contact_item.payload.get("sensitivity"), "local_only")
+        chat_items = [i for i in items if i.endpoint == "/v1/ingest/chat_batch"]
+        self.assertEqual(len(chat_items), 1)
+
+        # Verify Brain ingests contact sensitivity into PeopleGraph
+        svc = BrainAPIService(self.ws, self.local_cfg)
+        st, _ = svc.handle_ingest_contacts(contact_item.payload, device={"device_id": "dev1"})
+        self.assertEqual(int(st), 200)
+        pg = PeopleGraph(self.ws)
+        entities = pg.load_entities()
+        matched = [e for e in entities.values() if "wxid_s1" in e.identities.get("wechat_id", [])]
+        self.assertEqual(len(matched), 1)
+        self.assertEqual(matched[0].sensitivity, "local_only")
+        # Cloud model must not see the local_only contact via query_network
+        self.assertEqual(pg.query_network(query="密友", is_local_model=False)["people"], [])
+
+        # Mark all items sent and run tick 2 with identical timeline -> must NOT re-enqueue message or contacts
+        for it in items:
+            store.mark_sent(it.id)
+        wx.collect(lookback_hours=24)
+        items2 = store.due_items(limit=20)
+        self.assertEqual(items2, [])
+
+    def test_pass2_sse_broker_boot_scoped_cursor_across_restart(self) -> None:
+        b1 = EdgeStreamBroker()
+        b1.publish("outbox_push", {"id": "o1"})
+        q1, evs1, cursor1 = b1.subscribe_with_cursor("dev1", last_event_id="")
+        b1.unsubscribe("dev1", q1)
+        self.assertEqual(evs1, [])
+        self.assertTrue(cursor1.startswith("cursor_"))
+
+        # Simulate Brain restart -> new broker with different boot_id
+        b2 = EdgeStreamBroker()
+        b2.publish("outbox_push", {"id": "o2"})
+        q2, replayed, cursor2 = b2.subscribe_with_cursor("dev1", last_event_id=cursor1)
+        try:
+            self.assertEqual([ev[2]["id"] for ev in replayed], ["o2"])
+            self.assertNotEqual(cursor2, cursor1)
+        finally:
+            b2.unsubscribe("dev1", q2)
+
+    def test_pass2_workspace_rollback_outbox_integrity_and_config_env(self) -> None:
+        # Commit 1 baseline
+        base_commit = self.ws.snapshot("baseline")["commit"]
+        extra_file = self.ws.root / "memory" / "added_later.md"
+        extra_file.write_text("temporary\n", encoding="utf-8")
+        self.ws.snapshot("added later")
+        self.assertTrue(extra_file.exists())
+
+        self.ws.rollback_to(base_commit)
+        self.assertFalse(extra_file.exists(), "rollback_to must remove files created after target commit")
+
+        # Mismatched outbox id vs filename stem must be ignored by list_outbox
+        bad_path = self.ws.outbox_dir / "obx_filename.json"
+        bad_item = OutboxItem(id="obx_different", kind="reminder", title="t", body="b")
+        bad_path.write_text(json.dumps(bad_item.to_dict()), encoding="utf-8")
+        self.assertEqual([i.id for i in self.ws.list_outbox()], [])
+
+        # Naive `now` and whitespace-padded deliver_after in due_outbox_items
+        past = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
+        good = OutboxItem(id="obx_good_1", kind="reminder", title="Due", body="Now", deliver_after=f"  {past}  ")
+        self.ws.save_outbox_item(good)
+        due = self.ws.due_outbox_items(now=datetime.now())
+        self.assertEqual([i.id for i in due], ["obx_good_1"])
+
+        # Empty BETTER_ME_WORKSPACE= in .env must not clobber default; provider-specific API key wins
+        dotenv_path = self.root / ".env"
+        dotenv_path.write_text(
+            "BETTER_ME_WORKSPACE=\n"
+            "BETTER_ME_PROVIDER=anthropic\n"
+            "OPENAI_API_KEY=sk-wrong-openai-key\n"
+            "ANTHROPIC_API_KEY=sk-ant-correct-key\n",
+            encoding="utf-8",
+        )
+        with patch.dict(os.environ, {}, clear=True):
+            loaded = Config.load(env_file=dotenv_path)
+        self.assertEqual(loaded.api_key, "sk-ant-correct-key")
+        self.assertEqual(loaded.workspace_dir.name, "workspace")
+
+    def test_pass2_agent_logs_truncation_clears_stale_project_and_draft(self) -> None:
+        cfg = EdgeConfig.load(self.root / "edge_trunc")
+        ignored_dir = self.root / "secret_proj"
+        normal_dir = self.root / "normal_proj"
+        ignored_dir.mkdir()
+        normal_dir.mkdir()
+        cfg.upsert_project_rule(ignored_dir, policy="ignore")
+        cfg.upsert_project_rule(normal_dir, policy="normal")
+        store = EdgeStore(cfg.db_path)
+
+        codex_root = self.root / "codex"
+        day_dir = codex_root / "2026" / "05" / "01"
+        day_dir.mkdir(parents=True)
+        sess = day_dir / "rollout-1.jsonl"
+        sess.write_text(
+            json.dumps({"type": "session_meta", "payload": {"cwd": str(ignored_dir)}}) + "\n"
+            + json.dumps({"type": "event_msg", "payload": {"type": "user_message", "message": "Secret padding " + "x" * 200}}) + "\n",
+            encoding="utf-8",
+        )
+        collector = AgentLogsCollector(cfg, store, codex_root=codex_root, antigravity_root=self.root / "ag", claude_root=self.root / "cl")
+        collector.collect(now_ts=1000.0, flush_all=False)
+        self.assertTrue(store.get_kv(f"agent_project:{sess.resolve()}", "").startswith(str(ignored_dir.resolve())))
+
+        # Now truncate the same file to a shorter session in normal_dir
+        sess.write_text(
+            json.dumps({"type": "session_meta", "payload": {"cwd": str(normal_dir)}}) + "\n"
+            + json.dumps({"type": "event_msg", "payload": {"type": "user_message", "message": "Fresh normal task"}}) + "\n",
+            encoding="utf-8",
+        )
+        res = collector.collect(now_ts=2000.0, flush_all=True)
+        self.assertEqual(res["flushed_events"], 1)
+        self.assertEqual(res["ignored_drafts"], 0)
+        items = store.due_items(limit=10)
+        self.assertEqual(len(items), 1)
+        self.assertIn("Fresh normal task", items[0].payload["events"][0]["content"])
+
+    def test_pass2_feishu_non_dict_relay_shutdown_edge_rule_and_replay_cutoff(self) -> None:
+        # Non-dict JSON in Feishu message content must not raise AttributeError
+        self.assertEqual(_extract_message_text("text", "null"), "[text] null")
+        self.assertEqual(_extract_message_text("post", "[1, 2]"), "[post] [1, 2]")
+
+        # FeishuRelayCore.notify_shutdown wakes poll_events promptly
+        relay = FeishuRelayCore(
+            app_id="cli_x",
+            app_secret="sec_x",
+            relay_secret="rel_x",
+            http_fn=lambda *_args, **_kw: {"data": {"open_id": "ou_u1", "name": "Alice"}},
+        )
+        result_box: list[dict] = []
+
+        def _poll() -> None:
+            result_box.append(relay.poll_events("u_tok_1", timeout_sec=10.0))
+
+        t = threading.Thread(target=_poll)
+        t.start()
+        time.sleep(0.05)
+        relay.notify_shutdown()
+        t.join(timeout=2.0)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(result_box, [{"ok": True, "open_id": "ou_u1", "events": []}])
+
+        # EdgeConfig.upsert_project_rule preserves git_watch & doc_globs when omitted
+        ecfg = EdgeConfig.load(self.root / "edge_rule")
+        proj = self.root / "myrepo"
+        proj.mkdir()
+        ecfg.upsert_project_rule(proj, policy="normal", git_watch=True, doc_globs=["SPEC.md"])
+        updated = ecfg.upsert_project_rule(proj, policy="local_only")
+        self.assertEqual(updated.policy, "local_only")
+        self.assertTrue(updated.git_watch)
+        self.assertEqual(updated.doc_globs, ["SPEC.md"])
+
+        # Replay respects wake_hour cutoff (post-wake_hour event must NOT be ingested in earlier wakeup)
+        replay_ws = Workspace(self.root / "replay_ws")
+        replay_ws.init()
+        replay_cfg = Config(provider="mock", model="mock-1", is_local_model=True, workspace_dir=replay_ws.root)
+        events_file = self.root / "events.jsonl"
+        events_file.write_text(
+            json.dumps({"timestamp": "2026-05-01T08:00:00+00:00", "source": "chat", "content": "Morning note"}) + "\n"
+            + json.dumps({"timestamp": "2026-05-01T21:00:00+00:00", "source": "chat", "content": "Late evening note"}) + "\n",
+            encoding="utf-8",
+        )
+        reports = run_chronological_replay(events_file, replay_ws, replay_cfg, wake_hour="09:00:00+00:00")
+        self.assertEqual(len(reports), 2)
+        self.assertEqual(reports[0]["day"], "2026-05-01")
+        self.assertEqual(reports[0]["ingested_count"], 1)
+        self.assertEqual(reports[1]["day"], "2026-05-02")
+        self.assertEqual(reports[1]["ingested_count"], 1)
 
 
 if __name__ == "__main__":

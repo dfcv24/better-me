@@ -28,7 +28,7 @@ def _inspect_inbox_file(path: Path) -> tuple[bool, str, int | None]:
     fm_ts = ""
     try:
         with path.open("rb") as fh:
-            head = fh.read(1024).decode("utf-8", errors="ignore")
+            head = fh.read(4096).decode("utf-8", errors="ignore")
     except OSError:
         head = ""
     if head.startswith("---\n"):
@@ -57,12 +57,16 @@ def atomic_write_text(path: Path, content: str, *, mode: int | None = None) -> N
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.parent / f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
     try:
-        tmp_path.write_text(content, encoding="utf-8")
         if mode is not None:
+            fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(content)
             try:
                 os.chmod(tmp_path, mode)
             except OSError:
                 pass
+        else:
+            tmp_path.write_text(content, encoding="utf-8")
         os.replace(tmp_path, path)
     finally:
         if tmp_path.exists():
@@ -464,12 +468,46 @@ class Workspace:
         return res.stdout if res.returncode == 0 else res.stderr
 
     def rollback_to(self, commit: str) -> dict[str, Any]:
-        """Safely restore workspace files to a prior snapshot as a new forward commit."""
+        """Safely restore workspace tracked files to a prior snapshot (including removing newer files) as a new commit."""
         safe_commit = _validate_git_ref(commit)
         with self.file_lock("workspace"), self._git_lock():
             self._ensure_git()
-            self._run_git("checkout", safe_commit, "--", ".")
-        return self.snapshot(f"revert: restore workspace state from {safe_commit}")
+            # Reset index & working tree to exact tree of safe_commit (deletes tracked files added later, preserves .state/)
+            self._run_git("read-tree", "--reset", "-u", safe_commit)
+            self._run_git("add", "-A")
+            status = self._run_git("status", "--porcelain")
+            if not status.stdout.strip():
+                head = self._run_git("rev-parse", "--short", "HEAD", check=False)
+                snap: dict[str, Any] = {
+                    "committed": False,
+                    "commit": head.stdout.strip(),
+                    "stat": "no changes",
+                }
+            else:
+                self._run_git("commit", "-m", f"revert: restore workspace state from {safe_commit}")
+                head = self._run_git("rev-parse", "--short", "HEAD")
+                stat = self._run_git("show", "--stat", "--oneline", "HEAD")
+                snap = {
+                    "committed": True,
+                    "commit": head.stdout.strip(),
+                    "stat": stat.stdout.strip(),
+                }
+            # Keep chat watermark in sync with restored chat_history.jsonl so future turns are never skipped
+            chat_path = self.telemetry_dir / "chat_history.jsonl"
+            restored_lines = (
+                len([ln for ln in chat_path.read_text(encoding="utf-8").splitlines() if ln.strip()])
+                if chat_path.is_file()
+                else 0
+            )
+            wm_path = self.root / ".state" / "wake_chat_watermark.json"
+            if wm_path.is_file():
+                try:
+                    cur_wm = int(json.loads(wm_path.read_text(encoding="utf-8")).get("lines_digested", 0) or 0)
+                    if cur_wm > restored_lines:
+                        self.advance_chat_watermark(restored_lines)
+                except (OSError, json.JSONDecodeError, ValueError, TypeError):
+                    pass
+            return snap
 
     def classify_inbox(self) -> tuple[list[Path], list[Path]]:
         """Partition inbox/ into (realtime_paths, bootstrap_paths) with strict real-time priority.
@@ -741,18 +779,23 @@ class Workspace:
         bucket = month_bucket or _extract_month_bucket_from_file(src)
         dest_dir = self.archive_dir / bucket
         dest_dir.mkdir(parents=True, exist_ok=True)
-        dest = dest_dir / src.name
-        if dest.exists():
-            dest = dest_dir / f"{src.stem}-{uuid.uuid4().hex[:6]}{src.suffix}"
-        src.rename(dest)
-        archived_rel = dest.relative_to(self.root).as_posix()
-        # Keep O(1) fingerprint index in sync if initialized
         fp_match = re.search(r"-([0-9a-f]{12})\.md$", src.name)
-        if fp_match:
-            fp = fp_match.group(1)
-            fp_path = self.root / ".state" / "fingerprints.json"
-            if fp_path.is_file():
-                with self.file_lock("fingerprints"):
+        with self.file_lock("fingerprints"):
+            dest = dest_dir / src.name
+            if dest.exists():
+                if fp_match:
+                    prefix = src.name[: fp_match.start()]
+                    fp_hex = fp_match.group(1)
+                    dest = dest_dir / f"{prefix}-{uuid.uuid4().hex[:6]}-{fp_hex}.md"
+                else:
+                    dest = dest_dir / f"{src.stem}-{uuid.uuid4().hex[:6]}{src.suffix}"
+            src.rename(dest)
+            archived_rel = dest.relative_to(self.root).as_posix()
+            # Keep O(1) fingerprint index in sync if initialized
+            if fp_match:
+                fp = fp_match.group(1)
+                fp_path = self.root / ".state" / "fingerprints.json"
+                if fp_path.is_file():
                     try:
                         idx = json.loads(fp_path.read_text(encoding="utf-8"))
                         if isinstance(idx, dict):
@@ -815,9 +858,11 @@ class Workspace:
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
                 item = OutboxItem(**data)
+                if not _SAFE_OUTBOX_ID_RE.fullmatch(str(item.id or "").strip()) or item.id != path.stem:
+                    continue
                 if status is None or item.status == status:
                     items.append(item)
-            except (json.JSONDecodeError, TypeError):
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError, TypeError):
                 continue
         return items
 
@@ -995,7 +1040,7 @@ class Workspace:
                     "auto_expired": True,
                 }
                 atomic_write_text(
-                    self.outbox_dir / f"{item.id}.json",
+                    self._outbox_item_path(item.id),
                     json.dumps(item.to_dict(), ensure_ascii=False, indent=2),
                 )
                 expired.append(item)
@@ -1055,7 +1100,7 @@ class Workspace:
                     "auto_expired": True,
                 }
                 atomic_write_text(
-                    self.outbox_dir / f"{item.id}.json",
+                    self._outbox_item_path(item.id),
                     json.dumps(item.to_dict(), ensure_ascii=False, indent=2),
                 )
                 expired.append(item)
@@ -1118,9 +1163,14 @@ class Workspace:
         last_seen = 0
         if wm_path.is_file():
             try:
-                last_seen = int(json.loads(wm_path.read_text(encoding="utf-8")).get("lines_digested", 0) or 0)
-            except (json.JSONDecodeError, ValueError):
+                wm_data = json.loads(wm_path.read_text(encoding="utf-8"))
+                if isinstance(wm_data, dict):
+                    last_seen = max(0, int(wm_data.get("lines_digested", 0) or 0))
+            except (OSError, json.JSONDecodeError, ValueError, TypeError):
                 last_seen = 0
+        if last_seen > total:
+            # File was truncated/rolled back; reset watermark to 0 so new turns are never permanently dropped
+            last_seen = 0
         if last_seen >= total:
             return [], total
         eff_limit = max(1, int(limit))
@@ -1145,15 +1195,18 @@ class Workspace:
     def due_outbox_items(self, now: datetime | None = None) -> list[OutboxItem]:
         """Return pending push outbox items whose deliver_after time has arrived (excludes on_next_chat items)."""
         current = now or datetime.now(timezone.utc).astimezone()
+        if current.tzinfo is None:
+            current = current.replace(tzinfo=datetime.now(timezone.utc).astimezone().tzinfo)
         due: list[OutboxItem] = []
         for item in self.list_outbox(status="pending"):
             if item.delivery_mode == "on_next_chat":
                 continue
-            if not item.deliver_after:
+            deliver_after = (item.deliver_after or "").strip()
+            if not deliver_after:
                 due.append(item)
                 continue
             try:
-                target_dt = datetime.fromisoformat(item.deliver_after)
+                target_dt = datetime.fromisoformat(deliver_after.replace("Z", "+00:00"))
                 if target_dt.tzinfo is None:
                     target_dt = target_dt.replace(tzinfo=current.tzinfo)
                 if target_dt <= current:
@@ -1230,6 +1283,8 @@ class Workspace:
                 try:
                     obj = json.loads(ln)
                 except json.JSONDecodeError:
+                    continue
+                if not isinstance(obj, dict):
                     continue
                 if stream == "chat_history" and obj.get("role") != "assistant":
                     continue

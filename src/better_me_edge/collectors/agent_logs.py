@@ -403,18 +403,27 @@ class AgentLogsCollector:
             cur_fid, committed_offset, _ = self.store.get_file_cursor(file_path_str)
             draft_key = f"{tool_name}:{session_id}"
             draft = self.store.get_draft(draft_key)
+            proj_kv_key = f"agent_project:{file_path_str}"
 
-            # Handle file rotation/truncation
+            # Handle file rotation or truncation (including truncation below draft.pending_offset)
+            draft_pending_offset = int(draft.get("pending_offset") or 0) if draft is not None else 0
+            rotated_or_truncated = False
             if cur_fid and cur_fid != fid:
-                committed_offset = 0
-                draft = None
+                rotated_or_truncated = True
             elif size < committed_offset:
+                rotated_or_truncated = True
+            elif draft is not None and (draft.get("file_id") != fid or size < draft_pending_offset):
+                rotated_or_truncated = True
+
+            if rotated_or_truncated:
                 committed_offset = 0
-                draft = None
+                if draft is not None:
+                    self.store.delete_draft(draft_key)
+                    draft = None
+                self.store.set_kv(proj_kv_key, "")
 
             read_offset = committed_offset
             entries: list[dict[str, Any]] = []
-            proj_kv_key = f"agent_project:{file_path_str}"
             project_path = self.store.get_kv(proj_kv_key, "")
             last_activity = mtime
             if draft is not None and draft.get("file_id") == fid and int(draft.get("pending_offset") or 0) >= committed_offset:

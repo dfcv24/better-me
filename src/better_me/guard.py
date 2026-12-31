@@ -60,7 +60,7 @@ def safe_resolve(workspace_root: Path, rel_path: str) -> Path:
         raise PermissionDeniedError(f"Path escapes workspace boundary: {rel_path!r}") from exc
 
     rel_parts = candidate.relative_to(root).parts
-    if rel_parts and rel_parts[0] in (".git", ".state"):
+    if rel_parts and rel_parts[0].lower() in (".git", ".state"):
         raise PermissionDeniedError("Direct access to .git or .state is forbidden.")
 
     return candidate
@@ -71,16 +71,17 @@ def check_pa_write_allowed(workspace_root: Path, rel_path: str) -> Path:
     target = safe_resolve(workspace_root, rel_path)
     rel = target.relative_to(workspace_root.resolve())
     rel_str = rel.as_posix()
+    rel_low = rel_str.lower()
 
-    if rel_str in _PA_STRUCTURED_ONLY_PATHS:
+    if rel_low in _PA_STRUCTURED_ONLY_PATHS:
         raise PermissionDeniedError(
             f"Direct raw write to {rel_str!r} is forbidden. "
             "Use structured people graph tools (upsert_person, link_relation, merge_people) instead."
         )
 
-    if rel_str in _PA_WRITABLE_EXACT:
+    if rel_low in _PA_WRITABLE_EXACT:
         return target
-    if rel.parts and rel.parts[0] in _PA_WRITABLE_TOP_LEVEL and len(rel.parts) >= 2:
+    if rel.parts and rel.parts[0].lower() in _PA_WRITABLE_TOP_LEVEL and len(rel.parts) >= 2:
         return target
 
     raise PermissionDeniedError(
@@ -123,18 +124,36 @@ def check_privacy_for_model(metadata: dict[str, Any], *, is_local_model: bool, r
 
 def enforce_pa_provenance_header(content: str, *, rel_path: str) -> str:
     """Ensure every artifact written under outputs/ carries explicit actor=pa provenance."""
-    if not rel_path.startswith("outputs/"):
+    if not rel_path.lower().startswith("outputs/"):
         return content
     stripped = content.lstrip()
-    if stripped.startswith("---\n") and "actor: pa" in stripped.split("---", 2)[1]:
-        return content
+    if stripped.startswith("---\n"):
+        end_idx = stripped.find("\n---\n", 4)
+        if end_idx != -1:
+            fm_lines = [ln.strip().lower() for ln in stripped[4:end_idx].splitlines()]
+            if any(ln == "actor: pa" for ln in fm_lines):
+                return content
     header = "---\nactor: pa\nsource: better_me_background\n---\n\n"
     return header + content
 
 
+_IPV6_EMBEDDED_FORBIDDEN_NETS = (
+    ipaddress.ip_network("64:ff9b::/96"),       # RFC 6052 Well-Known NAT64
+    ipaddress.ip_network("64:ff9b:1::/48"),     # RFC 8215 Local-Use NAT64
+    ipaddress.ip_network("::ffff:0:0:0/96"),    # RFC 2765 SIIT IPv4-translated
+)
+
+
 def _is_forbidden_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped
+    if isinstance(ip, ipaddress.IPv6Address):
+        if any(ip in net for net in _IPV6_EMBEDDED_FORBIDDEN_NETS):
+            return True
+        if ip.ipv4_mapped is not None:
+            return _is_forbidden_ip(ip.ipv4_mapped)
+        if ip.sixtofour is not None and _is_forbidden_ip(ip.sixtofour):
+            return True
+        if ip.teredo is not None and any(_is_forbidden_ip(t) for t in ip.teredo):
+            return True
     return (
         (not ip.is_global)
         or ip.is_private

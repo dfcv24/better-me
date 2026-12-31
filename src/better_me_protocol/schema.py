@@ -335,18 +335,21 @@ def normalize_events_request(raw: Any) -> list[dict[str, Any]]:
 def validate_contacts_request(raw: Any) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ProtocolValidationError("Contacts payload must be a JSON object")
-    channel = _req_str(raw, "channel", max_len=40).lower()
+    channel = _req_str(raw, "channel", max_len=40, single_line=True).lower()
+    default_sens = _opt_str(raw, "sensitivity", "normal", max_len=32, single_line=True).lower()
+    if default_sens not in VALID_SENSITIVITIES:
+        raise ProtocolValidationError(f"Invalid sensitivity {default_sens!r}")
     self_identity = None
     if isinstance(raw.get("self_identity"), dict):
         si = raw["self_identity"]
-        ext_id = _opt_str(si, "external_id", "", max_len=160)
-        disp = _opt_str(si, "display_name", "", max_len=120)
+        ext_id = _opt_str(si, "external_id", "", max_len=160, single_line=True)
+        disp = _opt_str(si, "display_name", "", max_len=120, single_line=True)
         if ext_id or disp:
             self_identity = {
                 "channel": channel,
                 "external_id": ext_id,
                 "display_name": disp,
-                "verified_by": _opt_str(si, "verified_by", "edge_contacts", max_len=80),
+                "verified_by": _opt_str(si, "verified_by", "edge_contacts", max_len=80, single_line=True),
             }
 
     raw_contacts = raw.get("contacts")
@@ -359,22 +362,27 @@ def validate_contacts_request(raw: Any) -> dict[str, Any]:
     for item in raw_contacts[:5000]:
         if not isinstance(item, dict):
             raise ProtocolValidationError("Each contact must be an object")
-        ext_id = _req_str(item, "external_id", max_len=160)
-        display_name = _opt_str(item, "display_name", "", max_len=120)
-        remark = _opt_str(item, "remark", "", max_len=120)
+        ext_id = _req_str(item, "external_id", max_len=160, single_line=True)
+        display_name = _opt_str(item, "display_name", "", max_len=120, single_line=True)
+        remark = _opt_str(item, "remark", "", max_len=120, single_line=True)
+        item_sens = _opt_str(item, "sensitivity", default_sens, max_len=32, single_line=True).lower()
+        if item_sens not in VALID_SENSITIVITIES:
+            item_sens = default_sens
         contacts.append(
             {
                 "external_id": ext_id,
                 "display_name": display_name or remark or ext_id,
                 "remark": remark,
-                "aliases": _opt_str_list(item, "aliases", max_items=32),
-                "chats": _opt_str_list(item, "chats", max_items=100),
-                "small_chats": _opt_str_list(item, "small_chats", max_items=100),
+                "aliases": _opt_str_list(item, "aliases", max_items=32, single_line=True),
+                "chats": _opt_str_list(item, "chats", max_items=100, single_line=True),
+                "small_chats": _opt_str_list(item, "small_chats", max_items=100, single_line=True),
+                "sensitivity": item_sens,
             }
         )
 
     return {
         "channel": channel,
+        "sensitivity": default_sens,
         "self_identity": self_identity,
         "contacts": contacts,
     }

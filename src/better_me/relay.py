@@ -80,6 +80,7 @@ class FeishuRelayCore:
 
         self.ws_running: bool = False
         self.ws_last_error: str = ""
+        self._shutdown: bool = False
 
     def _get_condition(self, open_id: str) -> threading.Condition:
         cond = self._conditions.get(open_id)
@@ -354,6 +355,8 @@ class FeishuRelayCore:
         with self._lock:
             cond = self._get_condition(open_id)
             while True:
+                if self._shutdown:
+                    return {"ok": True, "open_id": open_id, "events": []}
                 q = self._mailboxes.get(open_id)
                 now = time.time()
                 cutoff = now - self._event_ttl_sec
@@ -385,6 +388,7 @@ class FeishuRelayCore:
     def notify_shutdown(self) -> None:
         """Wake all blocked long-poll threads during server shutdown."""
         with self._lock:
+            self._shutdown = True
             for cond in self._conditions.values():
                 cond.notify_all()
 
