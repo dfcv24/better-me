@@ -7,11 +7,13 @@ cd "$ROOT_DIR"
 
 MODE="docker"
 PROFILE=""
+BUILD_LOCAL="false"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --native) MODE="native"; shift ;;
     --docker) MODE="docker"; shift ;;
+    --build) BUILD_LOCAL="true"; shift ;;
     --profile)
       if [[ $# -lt 2 || -z "${2:-}" ]]; then
         echo "Missing value for --profile (expected: easytier|tailscale|caddy|cloudflare|frpc)" >&2
@@ -21,7 +23,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     -h|--help)
-      echo "Usage: bash deploy/install-brain.sh [--docker | --native] [--profile easytier|tailscale|caddy|cloudflare|frpc]"
+      echo "Usage: bash deploy/install-brain.sh [--docker | --native] [--build] [--profile easytier|tailscale|caddy|cloudflare|frpc]"
       exit 0
       ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
@@ -110,8 +112,14 @@ if [[ -n "$PROFILE" ]]; then
   COMPOSE_ARGS+=(--profile "$PROFILE")
 fi
 
-echo "[1/2] 正在构建/拉取并启动 Better Me Brain 容器..."
-"${DOCKER_CMD[@]}" compose "${COMPOSE_ARGS[@]}" up -d --build
+if [[ "$BUILD_LOCAL" == "true" ]]; then
+  echo "[1/2] 正在从本地源码构建并启动 Better Me Brain 容器..."
+  "${DOCKER_CMD[@]}" compose "${COMPOSE_ARGS[@]}" up -d --build
+else
+  echo "[1/2] 正在拉取预构建镜像 (${BETTER_ME_IMAGE:-ghcr.io/dfcv24/better-me-brain:latest}) 并启动 Better Me Brain 容器..."
+  "${DOCKER_CMD[@]}" compose "${COMPOSE_ARGS[@]}" pull
+  "${DOCKER_CMD[@]}" compose "${COMPOSE_ARGS[@]}" up -d --no-build
+fi
 
 echo "[2/2] 等待服务就绪并输出一次性 setup_token..."
 sleep 3

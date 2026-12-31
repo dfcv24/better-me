@@ -15,7 +15,7 @@ services:
       dockerfile: deploy/Dockerfile
       args:
         BASE_IMAGE: ${BASE_IMAGE:-python:3.12-slim}
-    image: ${BETTER_ME_IMAGE:-better-me-brain:local}
+    image: ${BETTER_ME_IMAGE:-ghcr.io/dfcv24/better-me-brain:latest}
     container_name: better-me-brain
     restart: unless-stopped
     environment:
