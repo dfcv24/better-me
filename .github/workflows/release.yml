@@ -30,7 +30,7 @@ jobs:
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-') }}
       - uses: docker/build-push-action@v6
         with:
           context: .
@@ -49,7 +49,9 @@ jobs:
         with:
           python-version: "3.12"
       - name: Build self-contained Better Me Edge.app & DMG
-        run: python3 macos/build_edge_app.py --dmg --output-dir dist
+        run: |
+          python3 macos/build_edge_app.py --dmg --output-dir dist
+          ls -lh dist/BetterMe-Edge-macos.dmg
       - uses: actions/upload-artifact@v4
         with:
           name: BetterMe-Edge-macos
@@ -64,13 +66,20 @@ jobs:
         with:
           python-version: "3.12"
       - name: Build standalone better-me-edge.exe via PyInstaller
+        shell: pwsh
         run: |
-          pip install pyinstaller
-          pyinstaller --onefile --name better-me-edge --paths src src/better_me_edge/cli.py
-          mkdir dist-win
-          copy dist\better-me-edge.exe dist-win\
-          copy windows\install-edge.ps1 dist-win\
-          Compress-Archive -Path dist-win\* -DestinationPath dist\BetterMe-Edge-windows-x64.zip
+          python -m pip install --upgrade pip pyinstaller
+          pyinstaller --onefile --name better-me-edge --paths src `
+            --hidden-import better_me_edge.mcp_server `
+            --hidden-import better_me_edge.local_ui `
+            --hidden-import better_me_protocol.redact `
+            --hidden-import better_me_protocol.schema `
+            src/better_me_edge/cli.py
+          .\dist\better-me-edge.exe --help
+          New-Item -ItemType Directory -Force dist-win | Out-Null
+          Copy-Item dist\better-me-edge.exe dist-win\
+          Copy-Item windows\install-edge.ps1 dist-win\
+          Compress-Archive -Force -Path dist-win\* -DestinationPath dist\BetterMe-Edge-windows-x64.zip
       - uses: actions/upload-artifact@v4
         with:
           name: BetterMe-Edge-windows
