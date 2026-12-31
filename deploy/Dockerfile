@@ -1,5 +1,6 @@
 # Multi-arch Better Me Brain image (linux/amd64 & linux/arm64)
-FROM python:3.12-slim
+ARG BASE_IMAGE=python:3.12-slim
+FROM ${BASE_IMAGE}
 
 ARG INSTALL_OCR=true
 ARG INSTALL_FEISHU=true
