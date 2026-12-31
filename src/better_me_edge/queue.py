@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
@@ -53,7 +54,7 @@ class EdgeStore:
         return conn
 
     def _init_db(self) -> None:
-        with self._lock, self._connect() as conn:
+        with self._lock, closing(self._connect()) as conn, conn:
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS outbox_queue (
@@ -105,7 +106,7 @@ class EdgeStore:
         """Atomically enqueue an HTTP ingest payload. Returns True if newly added, False if duplicate key."""
         raw = json.dumps(payload, ensure_ascii=False)
         now_iso = _now_iso()
-        with self._lock, self._connect() as conn:
+        with self._lock, closing(self._connect()) as conn, conn:
             cur = conn.execute(
                 """
                 INSERT OR IGNORE INTO outbox_queue(endpoint, event_key, payload_json, attempts, next_retry_at, status, last_error, created_at)
@@ -117,7 +118,7 @@ class EdgeStore:
 
     def due_items(self, *, limit: int = 20, now_ts: float | None = None) -> list[QueuedItem]:
         now = time.time() if now_ts is None else float(now_ts)
-        with self._lock, self._connect() as conn:
+        with self._lock, closing(self._connect()) as conn:
             rows = conn.execute(
                 """
                 SELECT id, endpoint, event_key, payload_json, attempts, next_retry_at, status, last_error, created_at
@@ -150,12 +151,12 @@ class EdgeStore:
         return out
 
     def mark_sent(self, item_id: int) -> None:
-        with self._lock, self._connect() as conn:
+        with self._lock, closing(self._connect()) as conn, conn:
             conn.execute("DELETE FROM outbox_queue WHERE id = ?", (item_id,))
 
     def mark_retry(self, item_id: int, error: str, *, now_ts: float | None = None) -> int:
         now = time.time() if now_ts is None else float(now_ts)
-        with self._lock, self._connect() as conn:
+        with self._lock, closing(self._connect()) as conn, conn:
             row = conn.execute("SELECT attempts FROM outbox_queue WHERE id = ?", (item_id,)).fetchone()
             attempts = (int(row["attempts"]) if row else 0) + 1
             delay = compute_retry_delay(attempts)
@@ -166,14 +167,14 @@ class EdgeStore:
             return delay
 
     def mark_dead_letter(self, item_id: int, error: str) -> None:
-        with self._lock, self._connect() as conn:
+        with self._lock, closing(self._connect()) as conn, conn:
             conn.execute(
                 "UPDATE outbox_queue SET status = 'dead_letter', last_error = ? WHERE id = ?",
                 ((error or "")[:500], item_id),
             )
 
     def queue_stats(self) -> dict[str, int]:
-        with self._lock, self._connect() as conn:
+        with self._lock, closing(self._connect()) as conn:
             pending = conn.execute("SELECT COUNT(*) FROM outbox_queue WHERE status = 'pending'").fetchone()[0]
             dead = conn.execute("SELECT COUNT(*) FROM outbox_queue WHERE status = 'dead_letter'").fetchone()[0]
             drafts = conn.execute("SELECT COUNT(*) FROM session_drafts").fetchone()[0]
@@ -182,7 +183,7 @@ class EdgeStore:
     # ── File Cursors & Lid-Close-Safe Session Drafts ─────────────────────
 
     def get_file_cursor(self, file_path: str) -> tuple[str, int, float]:
-        with self._lock, self._connect() as conn:
+        with self._lock, closing(self._connect()) as conn:
             row = conn.execute(
                 "SELECT file_id, byte_offset, mtime FROM file_cursors WHERE file_path = ?",
                 (file_path,),
@@ -192,7 +193,7 @@ class EdgeStore:
             return str(row["file_id"]), int(row["byte_offset"]), float(row["mtime"])
 
     def set_file_cursor(self, file_path: str, *, file_id: str, byte_offset: int, mtime: float) -> None:
-        with self._lock, self._connect() as conn:
+        with self._lock, closing(self._connect()) as conn, conn:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO file_cursors(file_path, file_id, byte_offset, mtime, updated_at)
@@ -202,7 +203,7 @@ class EdgeStore:
             )
 
     def get_draft(self, draft_key: str) -> dict[str, Any] | None:
-        with self._lock, self._connect() as conn:
+        with self._lock, closing(self._connect()) as conn:
             row = conn.execute("SELECT * FROM session_drafts WHERE draft_key = ?", (draft_key,)).fetchone()
             if not row:
                 return None
@@ -235,7 +236,7 @@ class EdgeStore:
         entries: list[dict[str, Any]],
         last_activity_ts: float,
     ) -> None:
-        with self._lock, self._connect() as conn:
+        with self._lock, closing(self._connect()) as conn, conn:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO session_drafts(
@@ -258,7 +259,7 @@ class EdgeStore:
             )
 
     def list_drafts(self) -> list[dict[str, Any]]:
-        with self._lock, self._connect() as conn:
+        with self._lock, closing(self._connect()) as conn:
             rows = conn.execute("SELECT * FROM session_drafts ORDER BY last_activity_ts ASC").fetchall()
         out: list[dict[str, Any]] = []
         for row in rows:
@@ -299,7 +300,7 @@ class EdgeStore:
         """
         raw = json.dumps(payload, ensure_ascii=False)
         now_iso = _now_iso()
-        with self._lock, self._connect() as conn:
+        with self._lock, closing(self._connect()) as conn, conn:
             cur = conn.execute(
                 """
                 INSERT OR IGNORE INTO outbox_queue(endpoint, event_key, payload_json, attempts, next_retry_at, status, last_error, created_at)
@@ -328,7 +329,7 @@ class EdgeStore:
     ) -> None:
         """Advance cursor and drop draft when a project is ignored or produced no meaningful signal."""
         now_iso = _now_iso()
-        with self._lock, self._connect() as conn:
+        with self._lock, closing(self._connect()) as conn, conn:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO file_cursors(file_path, file_id, byte_offset, mtime, updated_at)
@@ -341,12 +342,12 @@ class EdgeStore:
     # ── Generic KV State ─────────────────────────────────────────────────
 
     def get_kv(self, key: str, default: str = "") -> str:
-        with self._lock, self._connect() as conn:
+        with self._lock, closing(self._connect()) as conn:
             row = conn.execute("SELECT value FROM kv_state WHERE key = ?", (key,)).fetchone()
             return str(row["value"]) if row else default
 
     def set_kv(self, key: str, value: str) -> None:
-        with self._lock, self._connect() as conn:
+        with self._lock, closing(self._connect()) as conn, conn:
             conn.execute(
                 "INSERT OR REPLACE INTO kv_state(key, value, updated_at) VALUES (?, ?, ?)",
                 (key, str(value), _now_iso()),

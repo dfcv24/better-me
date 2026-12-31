@@ -9,8 +9,11 @@ if ! getent group "${PGID}" >/dev/null 2>&1; then
 fi
 GROUP_NAME="$(getent group "${PGID}" | cut -d: -f1)"
 
-if ! id -u betterme >/dev/null 2>&1; then
+if getent passwd "${PUID}" >/dev/null 2>&1; then
+  USER_NAME="$(getent passwd "${PUID}" | cut -d: -f1)"
+else
   useradd -u "${PUID}" -g "${GROUP_NAME}" -m -s /bin/bash betterme
+  USER_NAME="betterme"
 fi
 
 mkdir -p /workspace
@@ -20,8 +23,8 @@ if [ -f /app/.env ]; then
 fi
 
 # Ensure git identity exists for workspace auto-snapshots
-gosu betterme git config --global user.name "${GIT_AUTHOR_NAME:-Better Me}" || true
-gosu betterme git config --global user.email "${GIT_AUTHOR_EMAIL:-better-me@local}" || true
-gosu betterme git config --global --add safe.directory /workspace || true
+gosu "${USER_NAME}" git config --global user.name "${GIT_AUTHOR_NAME:-Better Me}" || true
+gosu "${USER_NAME}" git config --global user.email "${GIT_AUTHOR_EMAIL:-better-me@local}" || true
+gosu "${USER_NAME}" git config --global --add safe.directory /workspace || true
 
-exec gosu betterme "$@"
+exec gosu "${USER_NAME}" "$@"

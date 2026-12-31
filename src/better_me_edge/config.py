@@ -181,13 +181,19 @@ class EdgeConfig:
             self.client_fingerprint = str(uuid.uuid4())
         if not self.device_name:
             self.device_name = socket.gethostname() or f"better-me-edge-{self.platform_name}"
-        tmp = self.config_path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(self.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp = self.edge_home / f".{self.config_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+        payload = json.dumps(self.to_dict(), ensure_ascii=False, indent=2).encode("utf-8")
         try:
-            tmp.chmod(0o600)
-        except OSError:
-            pass
-        os.replace(tmp, self.config_path)
+            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(payload)
+            os.replace(tmp, self.config_path)
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
         return self.config_path
 
     @classmethod

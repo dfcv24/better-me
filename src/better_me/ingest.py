@@ -136,18 +136,25 @@ def ingest_text(
         else:
             dest = workspace.inbox_dir / filename
 
+        def _fm_safe(val: str) -> str:
+            return " ".join(str(val).replace("\r", " ").replace("\n", " ").split())
+
         meta_lines = [
             "---",
-            f"timestamp: {ts}",
-            f"source: {source}",
-            f"actor: {actor_clean}",
-            f"sensitivity: {sensitivity_clean}",
-            f"fingerprint: {fp}",
+            f"timestamp: {_fm_safe(ts)}",
+            f"source: {_fm_safe(source)}",
+            f"actor: {_fm_safe(actor_clean)}",
+            f"sensitivity: {_fm_safe(sensitivity_clean)}",
+            f"fingerprint: {_fm_safe(fp)}",
         ]
         if title:
-            meta_lines.append(f"title: {title}")
+            safe_title = _fm_safe(title)
+            if safe_title:
+                meta_lines.append(f"title: {safe_title}")
         if tags:
-            meta_lines.append(f"tags: {', '.join(tags)}")
+            safe_tags = [_fm_safe(t).replace(",", " ") for t in tags if _fm_safe(t)]
+            if safe_tags:
+                meta_lines.append(f"tags: {', '.join(safe_tags)}")
         meta_lines.append("---")
 
         full_text = "\n".join(meta_lines) + "\n\n" + content.strip() + "\n"
@@ -216,7 +223,15 @@ def ingest_file(
                     )
                 else:
                     results.append(
-                        ingest_text(workspace, str(entry), source=src_label, actor=actor, title=f"{path.stem}-{idx}")
+                        ingest_text(
+                            workspace,
+                            str(entry),
+                            source=src_label,
+                            actor=actor,
+                            title=f"{path.stem}-{idx}",
+                            timestamp=timestamp,
+                            sensitivity=sensitivity,
+                        )
                     )
             return results
         if isinstance(obj, dict):

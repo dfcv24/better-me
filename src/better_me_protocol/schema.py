@@ -38,29 +38,54 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
 
 
-def _req_str(obj: dict[str, Any], key: str, *, max_len: int = 0) -> str:
+def _collapse_newlines(text: str) -> str:
+    return " ".join(text.replace("\r", " ").replace("\n", " ").split())
+
+
+def _req_str(obj: dict[str, Any], key: str, *, max_len: int = 0, single_line: bool = False) -> str:
     val = obj.get(key)
     if not isinstance(val, str) or not val.strip():
         raise ProtocolValidationError(f"Missing or empty string field: {key!r}")
-    out = val.strip()
+    out = _collapse_newlines(val) if single_line else val.strip()
+    if not out:
+        raise ProtocolValidationError(f"Missing or empty string field: {key!r}")
     if max_len > 0 and len(out) > max_len:
         raise ProtocolValidationError(f"Field {key!r} exceeds max length {max_len}")
     return out
 
 
-def _opt_str(obj: dict[str, Any], key: str, default: str = "", *, max_len: int = 0) -> str:
+def _opt_str(
+    obj: dict[str, Any],
+    key: str,
+    default: str = "",
+    *,
+    max_len: int = 0,
+    single_line: bool = False,
+) -> str:
     val = obj.get(key)
     if val is None:
         return default
     if not isinstance(val, str):
         raise ProtocolValidationError(f"Field {key!r} must be a string")
-    out = val.strip()
+    out = _collapse_newlines(val) if single_line else val.strip()
     if max_len > 0 and len(out) > max_len:
         out = out[:max_len]
     return out
 
 
-def _opt_str_list(obj: dict[str, Any], key: str, *, max_items: int = 200) -> list[str]:
+def _opt_int(obj: dict[str, Any], key: str, default: int = 0) -> int:
+    val = obj.get(key)
+    if val is None or val == "":
+        return default
+    if isinstance(val, bool):
+        raise ProtocolValidationError(f"Field {key!r} must be an integer")
+    try:
+        return int(val)
+    except (ValueError, TypeError) as exc:
+        raise ProtocolValidationError(f"Field {key!r} must be an integer") from exc
+
+
+def _opt_str_list(obj: dict[str, Any], key: str, *, max_items: int = 200, single_line: bool = False) -> list[str]:
     raw = obj.get(key)
     if raw is None:
         return []
@@ -68,7 +93,7 @@ def _opt_str_list(obj: dict[str, Any], key: str, *, max_items: int = 200) -> lis
         raise ProtocolValidationError(f"Field {key!r} must be a list of strings")
     out: list[str] = []
     for item in raw[:max_items]:
-        s = str(item or "").strip()
+        s = _collapse_newlines(str(item or "")) if single_line else str(item or "").strip()
         if s and s not in out:
             out.append(s)
     return out
@@ -121,8 +146,8 @@ def is_private_or_loopback_url(url: str) -> bool:
 def validate_pair_request(raw: Any) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ProtocolValidationError("Pair payload must be a JSON object")
-    pair_code = _req_str(raw, "pair_code", max_len=64)
-    device_name = _req_str(raw, "device_name", max_len=120)
+    pair_code = _req_str(raw, "pair_code", max_len=64, single_line=True)
+    device_name = _req_str(raw, "device_name", max_len=120, single_line=True)
     platform_val = _opt_str(raw, "platform", "other", max_len=32).lower()
     if platform_val not in VALID_PLATFORMS:
         raise ProtocolValidationError(f"Unsupported platform {platform_val!r}; expected one of {VALID_PLATFORMS}")
@@ -191,11 +216,11 @@ def _validate_single_chat_message(msg: Any) -> dict[str, Any]:
 def validate_chat_batch(raw: Any) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ProtocolValidationError("Chat batch payload must be a JSON object")
-    channel = _req_str(raw, "channel", max_len=40).lower()
-    chat_id = _req_str(raw, "chat_id", max_len=200)
-    chat_name = _opt_str(raw, "chat_name", chat_id, max_len=200)
+    channel = _req_str(raw, "channel", max_len=40, single_line=True).lower()
+    chat_id = _req_str(raw, "chat_id", max_len=200, single_line=True)
+    chat_name = _opt_str(raw, "chat_name", chat_id, max_len=200, single_line=True)
     is_group = bool(raw.get("is_group", False))
-    member_count = int(raw.get("member_count") or 0)
+    member_count = _opt_int(raw, "member_count", 0)
     is_bootstrap = bool(raw.get("is_bootstrap", False))
     sensitivity = _opt_str(raw, "sensitivity", "normal", max_len=32).lower()
     if sensitivity not in VALID_SENSITIVITIES:
@@ -254,22 +279,22 @@ def validate_chat_batch(raw: Any) -> dict[str, Any]:
 def _validate_single_event(raw: Any) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ProtocolValidationError("Each event must be a JSON object")
-    source = _req_str(raw, "source", max_len=120)
+    source = _req_str(raw, "source", max_len=120, single_line=True)
     content = str(raw.get("content") or "").strip()
     if not content:
         raise ProtocolValidationError("Event 'content' must not be empty")
-    kind = _opt_str(raw, "kind", "note", max_len=40).lower()
+    kind = _opt_str(raw, "kind", "note", max_len=40, single_line=True).lower()
     if kind not in VALID_EVENT_KINDS:
         kind = "generic"
-    actor = _opt_str(raw, "actor", "user", max_len=24).lower()
+    actor = _opt_str(raw, "actor", "user", max_len=24, single_line=True).lower()
     if actor not in VALID_ACTORS:
         raise ProtocolValidationError(f"Invalid event actor {actor!r}; expected one of {VALID_ACTORS}")
-    sensitivity = _opt_str(raw, "sensitivity", "normal", max_len=32).lower()
+    sensitivity = _opt_str(raw, "sensitivity", "normal", max_len=32, single_line=True).lower()
     if sensitivity not in VALID_SENSITIVITIES:
         raise ProtocolValidationError(f"Invalid sensitivity {sensitivity!r}")
-    timestamp = _opt_str(raw, "timestamp", _now_iso(), max_len=64)
-    title = _opt_str(raw, "title", source, max_len=200)
-    tags = _opt_str_list(raw, "tags", max_items=32)
+    timestamp = _opt_str(raw, "timestamp", _now_iso(), max_len=64, single_line=True)
+    title = _opt_str(raw, "title", source, max_len=200, single_line=True)
+    tags = _opt_str_list(raw, "tags", max_items=32, single_line=True)
     metadata = raw.get("metadata") if isinstance(raw.get("metadata"), dict) else {}
     event_id = _opt_str(raw, "event_id", "", max_len=200)
     if not event_id:
@@ -387,8 +412,8 @@ def validate_query_search_request(raw: Any) -> dict[str, Any]:
     actor = _opt_str(raw, "actor", "", max_len=24).lower()
     if actor and actor not in ("user", "other", "pa", "system"):
         actor = ""
-    days = max(0, min(3650, int(raw.get("days") or 0)))
-    limit = max(1, min(30, int(raw.get("limit") or 10)))
+    days = max(0, min(3650, _opt_int(raw, "days", 0)))
+    limit = max(1, min(30, _opt_int(raw, "limit", 10)))
     return {
         "query": query,
         "scope": scope,
@@ -412,7 +437,7 @@ def validate_query_context_request(raw: Any) -> dict[str, Any]:
                 sections.append(val)
     topic_name = _opt_str(raw, "topic_name", "", max_len=120)
     person_query = _opt_str(raw, "person_query", "", max_len=120)
-    person_depth = 2 if int(raw.get("person_depth") or 1) >= 2 else 1
+    person_depth = 2 if _opt_int(raw, "person_depth", 1) >= 2 else 1
     return {
         "sections": sections,
         "topic_name": topic_name,

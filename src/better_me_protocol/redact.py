@@ -19,7 +19,7 @@ _SECRET_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     ),
     # Better Me Edge device tokens
     (
-        re.compile(r"\bbme_live_[A-Za-z0-9_-]{16,}\b"),
+        re.compile(r"\bbme_live_[A-Za-z0-9_-]{16,}(?![A-Za-z0-9_-])"),
         "[REDACTED_DEVICE_TOKEN]",
     ),
     # DB / cache connection URLs with embedded credentials
@@ -43,7 +43,7 @@ _SECRET_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     ),
     # Authorization Bearer tokens
     (
-        re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{20,}\b"),
+        re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{20,}(?![A-Za-z0-9._~+/=-])"),
         "Bearer [REDACTED_TOKEN]",
     ),
     # URL query string secrets (e.g. ?key=AQ.xxx / ?api_key=... / ?access_token=...)
@@ -53,10 +53,10 @@ _SECRET_PATTERNS: list[tuple[re.Pattern[str], str]] = [
         ),
         r"\1[REDACTED_SECRET]",
     ),
-    # Explicit key/secret/password assignments (ENV or JSON style)
+    # Explicit key/secret/password assignments (ENV or JSON style, including prefixed ENV vars like BETTER_ME_API_KEY=...)
     (
         re.compile(
-            r"(?i)(\b(?:api[_-]?key|app[_-]?secret|client[_-]?secret|secret[_-]?key|access[_-]?token|refresh[_-]?token|db[_-]?password|password|passwd|private[_-]?key)\b\s*[\"']?\s*[:=]\s*[\"']?)([^\s\"',;}{]{8,})"
+            r"(?i)((?:^|(?<=[\s\"'{\[,;]))(?:[A-Za-z0-9_-]{0,40}[_-])?(?:api[_-]?key|app[_-]?secret|client[_-]?secret|secret[_-]?key|access[_-]?token|refresh[_-]?token|bot[_-]?token|db[_-]?password|admin[_-]?password|password|passwd|private[_-]?key)\b\s*[\"']?\s*[:=]\s*[\"']?)([^\s\"',;}{]{8,})"
         ),
         r"\1[REDACTED_SECRET]",
     ),

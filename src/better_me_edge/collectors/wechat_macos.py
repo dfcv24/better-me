@@ -32,8 +32,11 @@ _SELF_LABELS = {"我", "me", "self", "owner"}
 
 
 def _default_cmd_runner(args: list[str], timeout: int = 90) -> tuple[int, str, str]:
-    proc = subprocess.run(args, capture_output=True, text=True, timeout=timeout, check=False)
-    return proc.returncode, proc.stdout or "", proc.stderr or ""
+    try:
+        proc = subprocess.run(args, capture_output=True, text=True, timeout=timeout, check=False)
+        return proc.returncode, proc.stdout or "", proc.stderr or ""
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return 1, "", str(exc)
 
 
 def _strip_wechat_dir_suffix(wxid: str) -> str:
@@ -136,7 +139,7 @@ class WeChatMacOSEdgeCollector:
             raise RuntimeError("chatvault-mcp binary not found")
         cmd = [bin_path]
         if self.config.wechat_chatvault_config:
-            cmd.extend(["--config", str(Path(self.config.wechat_chatvault_config).expanduser())])
+            cmd.extend(["-c", str(Path(self.config.wechat_chatvault_config).expanduser())])
         return cmd
 
     def detect_self_identity(self) -> dict[str, str] | None:
@@ -169,7 +172,10 @@ class WeChatMacOSEdgeCollector:
         bin_path = self.resolve_binary() or ("chatvault-mcp" if self._custom_runner else "")
         if not bin_path:
             return {"enabled": self.config.enable_wechat, "supported": True, "ready": False, "reason": "chatvault-mcp not installed"}
-        rc, out, err = self._run([*self._base_cmd(), "info"], 20)
+        try:
+            rc, out, err = self._run([*self._base_cmd(), "info"], 20)
+        except Exception as exc:  # noqa: BLE001
+            return {"enabled": self.config.enable_wechat, "supported": True, "ready": False, "reason": str(exc)[:160]}
         if rc != 0:
             return {"enabled": self.config.enable_wechat, "supported": True, "ready": False, "reason": (err or out)[:160]}
         keys_m = _INFO_KEYS_EXISTS_RE.search(out or "")
@@ -207,146 +213,285 @@ class WeChatMacOSEdgeCollector:
         self_wxid = ident.get("external_id", "")
         raw_self_wxid = ident.get("raw_external_id", "")
 
-        rc_s, out_s, err_s = self._run([*base, "sessions", "--json", "--limit", str(max_sessions)], 45)
-        if rc_s != 0:
-            return {"ok": False, "error": (err_s or out_s)[:200], "batches_enqueued": 0, "messages_enqueued": 0}
-        try:
-            parsed_sessions = _parse_json_stdout(out_s)
-        except json.JSONDecodeError as exc:
-            return {"ok": False, "error": f"Invalid sessions JSON: {exc}", "batches_enqueued": 0, "messages_enqueued": 0}
-
-        sessions_list = parsed_sessions if isinstance(parsed_sessions, list) else (parsed_sessions.get("sessions") or [])
         now_dt = datetime.now(timezone.utc)
         cutoff_epoch = int((now_dt - timedelta(hours=max(1, lookback_hours))).timestamp())
-
         batches_enqueued = 0
         messages_enqueued = 0
         contacts_seen: dict[str, dict[str, Any]] = {}
 
-        for sess in sessions_list:
-            if not isinstance(sess, dict):
-                continue
-            chat_id = str(sess.get("username") or sess.get("session") or sess.get("id") or "").strip()
-            if not chat_id:
-                continue
-            chat_name = str(sess.get("display_name") or sess.get("remark") or sess.get("nickname") or chat_id).strip()
-            is_group = "@chatroom" in chat_id.lower() or bool(sess.get("is_group", False))
-            member_count = int(sess.get("member_count") or 0)
-
-            cursor_key = f"wechat_cursor:{chat_id}"
-            last_ts = int(self.store.get_kv(cursor_key, "0") or "0")
-            effective_since = cutoff_epoch if (is_bootstrap or last_ts <= 0) else max(last_ts, cutoff_epoch)
-
-            if not is_group and not _same_wechat_id(chat_id, self_wxid, raw_self_wxid=raw_self_wxid):
-                contacts_seen[chat_id] = {
-                    "external_id": chat_id,
-                    "display_name": str(sess.get("nickname") or chat_name),
-                    "remark": str(sess.get("remark") or ""),
-                    "aliases": [],
-                    "chats": [],
-                    "small_chats": [],
-                }
-
-            msg_limit = 500 if is_bootstrap else 150
-            rc_m, out_m, _ = self._run(
-                [*base, "messages", chat_id, "--json", "--limit", str(msg_limit)],
-                45,
+        def _normalize_msg(m: dict[str, Any], *, chat_name: str) -> tuple[int, str, dict[str, Any]] | None:
+            ts = _extract_ts(m)
+            text_raw = str(m.get("content") or m.get("text") or m.get("voice_transcript") or "").strip()
+            if not text_raw:
+                return None
+            clean_text, _ = redact_secrets(text_raw)
+            reply_raw = str(m.get("reply_to") or "").strip()[:200]
+            clean_reply = redact_secrets(reply_raw)[0] if reply_raw else ""
+            sender_id = str(m.get("sender_wxid") or m.get("sender_id") or m.get("sender") or "").strip()
+            sender_name = str(m.get("sender_name") or m.get("sender") or sender_id or ("我" if m.get("is_sender") else chat_name)).strip()
+            is_self = bool(
+                m.get("is_sender")
+                or m.get("is_self")
+                or sender_name.casefold() in _SELF_LABELS
+                or _same_wechat_id(sender_id, self_wxid, raw_self_wxid=raw_self_wxid)
             )
-            if rc_m != 0:
-                continue
+            iso_ts = _ts_to_iso(ts)
+            day_label = iso_ts[:10]
+            sid = str(m.get("server_id") or "").strip()
+            lid = str(m.get("local_id") or "").strip()
+            msg_id = f"s:{sid}" if sid and sid != "0" else f"l:{lid}:{ts}"
+            return (
+                ts,
+                day_label,
+                {
+                    "msg_id": msg_id,
+                    "server_id": sid if sid and sid != "0" else "",
+                    "ts": iso_ts,
+                    "sender_id": sender_id,
+                    "sender_name": "我" if is_self else sender_name,
+                    "is_self": is_self,
+                    "is_mention_me": bool(m.get("is_mention_me", False) or m.get("is_at_me", False)),
+                    "reply_to": clean_reply,
+                    "text": clean_text,
+                },
+            )
+
+        # Primary path: real chatvault-mcp `timeline` + `crm` CLI (never jumps cursor across >24h sleep!)
+        global_cursor = int(self.store.get_kv("wechat_timeline_cursor", "0") or "0")
+        timeline_since = cutoff_epoch if (is_bootstrap or global_cursor <= 0) else max(0, global_cursor - 1)
+        rc_t, out_t, _ = self._run(
+            [*base, "timeline", "--since", str(timeline_since), "--order", "asc", "--limit", "1000", "--json"],
+            60,
+        )
+        used_timeline = False
+        if rc_t == 0 and out_t.strip():
             try:
-                parsed_msgs = _parse_json_stdout(out_m)
+                parsed_tl = _parse_json_stdout(out_t)
+                if isinstance(parsed_tl, dict) and isinstance(parsed_tl.get("messages"), list):
+                    used_timeline = True
+                    all_tl_msgs: list[dict[str, Any]] = list(parsed_tl.get("messages") or [])
+                    next_cursor = parsed_tl.get("next_cursor")
+                    has_more = bool(parsed_tl.get("has_more")) and bool(next_cursor)
+                    seen_cursors: set[str] = set()
+                    while has_more and str(next_cursor) not in seen_cursors:
+                        seen_cursors.add(str(next_cursor))
+                        rc_p, out_p, _ = self._run(
+                            [
+                                *base,
+                                "timeline",
+                                "--since",
+                                str(timeline_since),
+                                "--order",
+                                "asc",
+                                "--limit",
+                                "1000",
+                                "--cursor",
+                                str(next_cursor),
+                                "--json",
+                            ],
+                            60,
+                        )
+                        if rc_p != 0:
+                            break
+                        page_obj = _parse_json_stdout(out_p)
+                        if not isinstance(page_obj, dict):
+                            break
+                        all_tl_msgs.extend(page_obj.get("messages") or [])
+                        next_cursor = page_obj.get("next_cursor")
+                        has_more = bool(page_obj.get("has_more")) and bool(next_cursor)
+
+                    by_chat: dict[str, dict[str, Any]] = {}
+                    max_global_ts = global_cursor
+                    for m in all_tl_msgs:
+                        if not isinstance(m, dict):
+                            continue
+                        chat_id = str(m.get("session") or m.get("chat_id") or "").strip()
+                        if not chat_id:
+                            continue
+                        chat_name = str(m.get("session_display_name") or m.get("chat_name") or chat_id).strip()
+                        is_group = "@chatroom" in chat_id.lower() or bool(m.get("is_group", False))
+                        norm = _normalize_msg(m, chat_name=chat_name)
+                        if norm is None:
+                            continue
+                        ts, day_label, msg_obj = norm
+                        if ts > max_global_ts:
+                            max_global_ts = ts
+                        bucket = by_chat.setdefault(
+                            chat_id,
+                            {
+                                "chat_name": chat_name,
+                                "is_group": is_group,
+                                "member_count": int(m.get("member_count") or 0),
+                                "by_day": defaultdict(list),
+                                "max_ts": 0,
+                            },
+                        )
+                        bucket["by_day"][day_label].append(msg_obj)
+                        if ts > bucket["max_ts"]:
+                            bucket["max_ts"] = ts
+
+                    for chat_id, b in by_chat.items():
+                        sorted_days = [{"date_label": d, "messages": b["by_day"][d]} for d in sorted(b["by_day"].keys())]
+                        total_msgs = sum(len(d["messages"]) for d in sorted_days)
+                        sig = hashlib.sha256(
+                            f"wechat|{chat_id}|{sorted_days[-1]['date_label']}|{b['max_ts']}|{total_msgs}".encode("utf-8")
+                        ).hexdigest()[:12]
+                        batch_id = f"wechat:{chat_id}:{sorted_days[-1]['date_label']}:{sig}"
+                        payload = {
+                            "batch_id": batch_id,
+                            "channel": "wechat",
+                            "chat_id": chat_id,
+                            "chat_name": b["chat_name"],
+                            "is_group": b["is_group"],
+                            "member_count": b["member_count"],
+                            "is_bootstrap": is_bootstrap,
+                            "sensitivity": self.config.wechat_sensitivity,
+                            "days": sorted_days,
+                        }
+                        if self.store.enqueue("/v1/ingest/chat_batch", payload, event_key=batch_id):
+                            batches_enqueued += 1
+                            messages_enqueued += total_msgs
+                    if max_global_ts > global_cursor:
+                        self.store.set_kv("wechat_timeline_cursor", str(max_global_ts))
+
+                    # Fetch contacts via real `crm --json`
+                    rc_c, out_c, _ = self._run([*base, "crm", "--json"], 45)
+                    if rc_c == 0 and out_c.strip():
+                        try:
+                            crm_obj = _parse_json_stdout(out_c)
+                            crm_list = crm_obj.get("contacts") if isinstance(crm_obj, dict) else crm_obj
+                            for c in crm_list or []:
+                                if not isinstance(c, dict):
+                                    continue
+                                cid = str(c.get("username") or c.get("wxid") or "").strip()
+                                if not cid or "@chatroom" in cid.lower() or _same_wechat_id(cid, self_wxid, raw_self_wxid=raw_self_wxid):
+                                    continue
+                                contacts_seen[cid] = {
+                                    "external_id": cid,
+                                    "display_name": str(c.get("display_name") or c.get("nick_name") or cid),
+                                    "remark": str(c.get("remark") or ""),
+                                    "aliases": [],
+                                    "chats": [],
+                                    "small_chats": [],
+                                }
+                        except json.JSONDecodeError:
+                            pass
             except json.JSONDecodeError:
-                continue
-            raw_msgs = parsed_msgs if isinstance(parsed_msgs, list) else (parsed_msgs.get("messages") or [])
-            if not raw_msgs:
-                continue
+                used_timeline = False
 
-            by_day: dict[str, list[dict[str, Any]]] = defaultdict(list)
-            max_seen_ts = last_ts
+        if not used_timeline:
+            rc_s, out_s, err_s = self._run([*base, "sessions", "--json", "--limit", str(max_sessions)], 45)
+            if rc_s != 0:
+                return {"ok": False, "error": (err_s or out_s)[:200], "batches_enqueued": 0, "messages_enqueued": 0}
+            try:
+                parsed_sessions = _parse_json_stdout(out_s)
+            except json.JSONDecodeError as exc:
+                return {"ok": False, "error": f"Invalid sessions JSON: {exc}", "batches_enqueued": 0, "messages_enqueued": 0}
 
-            for m in raw_msgs:
-                if not isinstance(m, dict):
+            sessions_list = parsed_sessions if isinstance(parsed_sessions, list) else (parsed_sessions.get("sessions") or [])
+
+            for sess in sessions_list:
+                if not isinstance(sess, dict):
                     continue
-                ts = _extract_ts(m)
-                if ts > 0 and ts <= effective_since:
+                chat_id = str(sess.get("username") or sess.get("session") or sess.get("id") or "").strip()
+                if not chat_id:
                     continue
-                text_raw = str(m.get("content") or m.get("text") or "").strip()
-                if not text_raw:
-                    continue
-                clean_text, _ = redact_secrets(text_raw)
-                sender_id = str(m.get("sender") or m.get("sender_id") or "").strip()
-                sender_name = str(m.get("sender_name") or sender_id or ("我" if m.get("is_sender") else chat_name)).strip()
-                is_self = bool(
-                    m.get("is_sender")
-                    or m.get("is_self")
-                    or sender_name.casefold() in _SELF_LABELS
-                    or _same_wechat_id(sender_id, self_wxid, raw_self_wxid=raw_self_wxid)
-                )
-                iso_ts = _ts_to_iso(ts)
-                day_label = iso_ts[:10]
-                sid = str(m.get("server_id") or "").strip()
-                lid = str(m.get("local_id") or "").strip()
-                msg_id = f"s:{sid}" if sid and sid != "0" else f"l:{lid}:{ts}"
-                by_day[day_label].append(
-                    {
-                        "msg_id": msg_id,
-                        "server_id": sid if sid and sid != "0" else "",
-                        "ts": iso_ts,
-                        "sender_id": sender_id,
-                        "sender_name": "我" if is_self else sender_name,
-                        "is_self": is_self,
-                        "is_mention_me": bool(m.get("is_mention_me", False)),
-                        "reply_to": str(m.get("reply_to") or "").strip()[:200],
-                        "text": clean_text,
+                chat_name = str(sess.get("display_name") or sess.get("remark") or sess.get("nickname") or chat_id).strip()
+                is_group = "@chatroom" in chat_id.lower() or bool(sess.get("is_group", False))
+                member_count = int(sess.get("member_count") or 0)
+
+                cursor_key = f"wechat_cursor:{chat_id}"
+                last_ts = int(self.store.get_kv(cursor_key, "0") or "0")
+                # Never jump cursor forward across >24h sleep/offline gaps!
+                effective_since = cutoff_epoch if (is_bootstrap or last_ts <= 0) else last_ts
+
+                if not is_group and not _same_wechat_id(chat_id, self_wxid, raw_self_wxid=raw_self_wxid):
+                    contacts_seen[chat_id] = {
+                        "external_id": chat_id,
+                        "display_name": str(sess.get("nickname") or chat_name),
+                        "remark": str(sess.get("remark") or ""),
+                        "aliases": [],
+                        "chats": [],
+                        "small_chats": [],
                     }
+
+                msg_limit = 500 if is_bootstrap else 150
+                rc_m, out_m, _ = self._run(
+                    [*base, "messages", chat_id, "--json", "--limit", str(msg_limit)],
+                    45,
                 )
-                if ts > max_seen_ts:
-                    max_seen_ts = ts
+                if rc_m != 0:
+                    continue
+                try:
+                    parsed_msgs = _parse_json_stdout(out_m)
+                except json.JSONDecodeError:
+                    continue
+                raw_msgs = parsed_msgs if isinstance(parsed_msgs, list) else (parsed_msgs.get("messages") or [])
+                if not raw_msgs:
+                    continue
 
-            if not by_day:
-                continue
+                by_day: dict[str, list[dict[str, Any]]] = defaultdict(list)
+                max_seen_ts = last_ts
 
-            sorted_days = [{"date_label": d, "messages": by_day[d]} for d in sorted(by_day.keys())]
-            total_msgs = sum(len(d["messages"]) for d in sorted_days)
-            sig = hashlib.sha256(
-                f"wechat|{chat_id}|{sorted_days[-1]['date_label']}|{max_seen_ts}|{total_msgs}".encode("utf-8")
-            ).hexdigest()[:12]
-            batch_id = f"wechat:{chat_id}:{sorted_days[-1]['date_label']}:{sig}"
+                for m in raw_msgs:
+                    if not isinstance(m, dict):
+                        continue
+                    ts = _extract_ts(m)
+                    if ts > 0 and ts < effective_since:
+                        continue
+                    norm = _normalize_msg(m, chat_name=chat_name)
+                    if norm is None:
+                        continue
+                    _, day_label, msg_obj = norm
+                    by_day[day_label].append(msg_obj)
+                    if ts > max_seen_ts:
+                        max_seen_ts = ts
 
-            payload = {
-                "batch_id": batch_id,
-                "channel": "wechat",
-                "chat_id": chat_id,
-                "chat_name": chat_name,
-                "is_group": is_group,
-                "member_count": member_count,
-                "is_bootstrap": is_bootstrap,
-                "sensitivity": self.config.wechat_sensitivity,
-                "days": sorted_days,
-            }
-            if self.store.enqueue("/v1/ingest/chat_batch", payload, event_key=batch_id):
-                batches_enqueued += 1
-                messages_enqueued += total_msgs
-            if max_seen_ts > last_ts:
-                self.store.set_kv(cursor_key, str(max_seen_ts))
+                if not by_day:
+                    continue
 
-        # Enqueue contact metadata + verified self_identity snapshot
+                sorted_days = [{"date_label": d, "messages": by_day[d]} for d in sorted(by_day.keys())]
+                total_msgs = sum(len(d["messages"]) for d in sorted_days)
+                sig = hashlib.sha256(
+                    f"wechat|{chat_id}|{sorted_days[-1]['date_label']}|{max_seen_ts}|{total_msgs}".encode("utf-8")
+                ).hexdigest()[:12]
+                batch_id = f"wechat:{chat_id}:{sorted_days[-1]['date_label']}:{sig}"
+
+                payload = {
+                    "batch_id": batch_id,
+                    "channel": "wechat",
+                    "chat_id": chat_id,
+                    "chat_name": chat_name,
+                    "is_group": is_group,
+                    "member_count": member_count,
+                    "is_bootstrap": is_bootstrap,
+                    "sensitivity": self.config.wechat_sensitivity,
+                    "days": sorted_days,
+                }
+                if self.store.enqueue("/v1/ingest/chat_batch", payload, event_key=batch_id):
+                    batches_enqueued += 1
+                    messages_enqueued += total_msgs
+                if max_seen_ts > last_ts:
+                    self.store.set_kv(cursor_key, str(max_seen_ts))
+
+        # Enqueue contact metadata + verified self_identity snapshot ONLY when signature changes
         if contacts_seen or self_wxid:
             contact_sig = hashlib.sha256(
                 f"{self_wxid}|{len(contacts_seen)}|{sorted(contacts_seen.keys())[:20]}".encode("utf-8")
             ).hexdigest()[:12]
-            contact_payload: dict[str, Any] = {
-                "channel": "wechat",
-                "contacts": list(contacts_seen.values()),
-            }
-            if self_wxid:
-                contact_payload["self_identity"] = {"external_id": self_wxid, "display_name": ""}
-            self.store.enqueue(
-                "/v1/ingest/contacts",
-                contact_payload,
-                event_key=f"wechat_contacts:{contact_sig}",
-            )
+            if self.store.get_kv("wechat_last_contacts_sig", "") != contact_sig:
+                contact_payload: dict[str, Any] = {
+                    "channel": "wechat",
+                    "contacts": list(contacts_seen.values()),
+                }
+                if self_wxid:
+                    contact_payload["self_identity"] = {"external_id": self_wxid, "display_name": ""}
+                if self.store.enqueue(
+                    "/v1/ingest/contacts",
+                    contact_payload,
+                    event_key=f"wechat_contacts:{contact_sig}",
+                ):
+                    self.store.set_kv("wechat_last_contacts_sig", contact_sig)
 
         return {
             "ok": True,

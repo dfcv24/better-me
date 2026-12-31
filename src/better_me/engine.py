@@ -1125,12 +1125,17 @@ class BetterMeEngine:
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": CHAT_SYSTEM_PROMPT + "\n\n" + context_block},
         ]
+        history_turns: list[dict[str, Any]] = []
         for turn in history:
             role = turn.get("role")
             content = str(turn.get("content", "")).strip()
             if role in ("user", "assistant") and content:
                 safe_turn_content, _ = sanitize_for_model(content, is_local_model=self.config.is_local_model)
-                messages.append({"role": role, "content": safe_turn_content})
+                history_turns.append({"role": role, "content": safe_turn_content})
+        # Ensure history never starts with an orphan assistant turn (Anthropic/Gemini require user-first)
+        while history_turns and history_turns[0]["role"] != "user":
+            history_turns.pop(0)
+        messages.extend(history_turns)
         safe_user_text, _ = sanitize_for_model(text, is_local_model=self.config.is_local_model)
         messages.append({"role": "user", "content": safe_user_text})
 
@@ -1168,6 +1173,8 @@ class BetterMeEngine:
             {
                 "role": "assistant",
                 "channel": channel,
+                "provider": self.config.provider,
+                "model": self.config.model,
                 "content": reply,
                 "steps_used": steps_used,
                 "compactions": compactions,

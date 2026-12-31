@@ -12,7 +12,14 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --native) MODE="native"; shift ;;
     --docker) MODE="docker"; shift ;;
-    --profile) PROFILE="${2:-}"; shift 2 ;;
+    --profile)
+      if [[ $# -lt 2 || -z "${2:-}" ]]; then
+        echo "Missing value for --profile (expected: easytier|tailscale|caddy|cloudflare|frpc)" >&2
+        exit 2
+      fi
+      PROFILE="$2"
+      shift 2
+      ;;
     -h|--help)
       echo "Usage: bash deploy/install-brain.sh [--docker | --native] [--profile easytier|tailscale|caddy|cloudflare|frpc]"
       exit 0
@@ -80,6 +87,10 @@ if [[ -n "$PROFILE" ]]; then
         echo "使用 --profile frpc 前请先复制并配置 deploy/frpc.toml（参考 deploy/frpc.toml.example）。" >&2
         exit 1
       fi
+      ;;
+    *)
+      echo "Unsupported --profile '$PROFILE' (expected: easytier|tailscale|caddy|cloudflare|frpc)" >&2
+      exit 2
       ;;
   esac
   COMPOSE_ARGS+=(--profile "$PROFILE")

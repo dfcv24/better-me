@@ -17,6 +17,7 @@ Design principles:
 from __future__ import annotations
 
 from collections import deque
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -27,7 +28,7 @@ import uuid
 import sqlite3
 from typing import Any
 
-from better_me.guard import check_privacy_for_model, sanitize_for_model
+from better_me.guard import PermissionDeniedError, check_privacy_for_model, sanitize_for_model
 from better_me.index import TimelineIndex, tokenize_for_fts
 from better_me.workspace import Workspace, atomic_write_text, utc_now_iso
 
@@ -400,8 +401,27 @@ class PeopleGraph:
         self.relations_path.parent.mkdir(parents=True, exist_ok=True)
         dedup: dict[tuple[str, str, str], PersonRelation] = {}
         for r in relations:
-            if r.from_id and r.to_id and r.relation_type and r.from_id != r.to_id:
-                dedup[r.edge_key()] = r
+            if not (r.from_id and r.to_id and r.relation_type and r.from_id != r.to_id):
+                continue
+            key = r.edge_key()
+            prev = dedup.get(key)
+            if prev is None:
+                dedup[key] = r
+            else:
+                # Never downgrade a verified edge or drop note/evidence when merging duplicate edges
+                best_conf = "verified" if (prev.confidence == "verified" or r.confidence == "verified") else r.confidence
+                note_parts = [p for p in (prev.note, r.note) if p]
+                ev_parts = [p for p in (prev.evidence, r.evidence) if p]
+                dedup[key] = PersonRelation(
+                    from_id=r.from_id,
+                    to_id=r.to_id,
+                    relation_type=r.relation_type,
+                    note=" | ".join(dict.fromkeys(note_parts)),
+                    evidence=" | ".join(dict.fromkeys(ev_parts)),
+                    confidence=best_conf,
+                    source=prev.source if prev.confidence == "verified" and r.confidence != "verified" else r.source,
+                    updated_at=_pick_newer_iso(prev.updated_at, r.updated_at),
+                )
         ordered = sorted(dedup.values(), key=lambda r: r.edge_key())
         lines = [
             json.dumps(r.to_dict(), ensure_ascii=False, separators=(",", ":"))
@@ -510,7 +530,7 @@ class PeopleGraph:
     def _sync_index_unlocked(self, *, force: bool = False) -> dict[str, int]:
         """Rebuild SQLite graph index under caller's people_graph lock whenever JSONL sources change."""
         fp = self._source_fingerprint()
-        with self._connect_unlocked() as conn:
+        with closing(self._connect_unlocked()) as conn, conn:
             row = conn.execute("SELECT value FROM graph_meta WHERE key = 'fingerprint'").fetchone()
             if not force and row is not None and str(row["value"]) == fp:
                 p_cnt = int(conn.execute("SELECT COUNT(*) FROM people").fetchone()[0])
@@ -685,6 +705,7 @@ class PeopleGraph:
         last_contact_at: str | None = None,
         replace_lists: bool = False,
         match_by_name: bool = True,
+        is_local_model: bool = True,
     ) -> tuple[PersonEntity, bool]:
         """Atomically create or incrementally update a person entity. Returns (entity, created)."""
         inc_ids = _normalize_identities(identities)
@@ -732,6 +753,10 @@ class PeopleGraph:
                 created = True
             else:
                 ent = existing
+                if not is_local_model and str(ent.sensitivity or "normal").strip().lower() == "local_only":
+                    raise PermissionDeniedError(
+                        f"Person {ent.id!r} is marked sensitivity=local_only and cannot be accessed or modified by a cloud model."
+                    )
                 if canonical_name.strip() and _norm_key(canonical_name) != _norm_key(ent.canonical_name):
                     # Preserve previous canonical_name as an alias so historical lookups never break
                     ent.aliases = _dedup_str_list([*ent.aliases, ent.canonical_name])
@@ -861,6 +886,7 @@ class PeopleGraph:
         keep_person_id: str,
         merge_person_id: str,
         reason: str = "",
+        is_local_model: bool = True,
     ) -> dict[str, Any]:
         """Merge two duplicate/cross-channel person entities into one and rewrite all relation edges."""
         keep_id = keep_person_id.strip()
@@ -879,6 +905,11 @@ class PeopleGraph:
 
             keep = entities[keep_id]
             drop = entities[drop_id]
+            if not is_local_model and (
+                str(keep.sensitivity or "").strip().lower() == "local_only"
+                or str(drop.sensitivity or "").strip().lower() == "local_only"
+            ):
+                raise PermissionDeniedError("Cannot merge local_only people from a cloud model.")
 
             # Merge aliases & canonical names
             all_aliases = _dedup_str_list([*keep.aliases, drop.canonical_name, *drop.aliases])
@@ -1017,6 +1048,7 @@ class PeopleGraph:
         right_person_id: str,
         decision: str,
         reason: str = "",
+        is_local_model: bool = True,
     ) -> dict[str, Any]:
         """Resolve an uncertain merge candidate: either merge the two entities or mark permanently rejected."""
         act = (decision or "").strip().lower()
@@ -1040,17 +1072,23 @@ class PeopleGraph:
                 keep_person_id=keep_id,
                 merge_person_id=drop_id,
                 reason=reason.strip() or "用户确认合并",
+                is_local_model=is_local_model,
             )
             return {"ok": True, "decision": "merged", **res}
 
         # decision == "reject": record permanently so reconcile never auto-merges or asks again
         with self.workspace.file_lock("people_graph"):
             entities = self.load_entities()
+            el = entities.get(lid)
+            er = entities.get(rid)
+            if not is_local_model and (
+                (el and str(el.sensitivity or "").strip().lower() == "local_only")
+                or (er and str(er.sensitivity or "").strip().lower() == "local_only")
+            ):
+                raise PermissionDeniedError("Cannot resolve local_only merge candidate from a cloud model.")
             cands = self.load_merge_candidates()
             pid = _pair_id(lid, rid)
             prev = cands.get(pid)
-            el = entities.get(lid)
-            er = entities.get(rid)
             mc = prev or MergeCandidate(
                 pair_id=pid,
                 left_id=lid,
@@ -1327,9 +1365,16 @@ class PeopleGraph:
             if dedup_detected:
                 self._save_merge_candidates_unlocked(cands)
 
-        # Pass 3: Queue ONE concise outbox decision item for pending unasked candidates
+        # Pass 3: Queue ONE concise outbox decision item for pending unasked candidates (never leak local_only entities)
         outbox_id = ""
-        pending_to_ask = [c for c in newly_flagged if c.status == "pending"]
+        cur_entities = self.load_entities()
+        pending_to_ask = [
+            c
+            for c in newly_flagged
+            if c.status == "pending"
+            and str((cur_entities.get(c.left_id).sensitivity if c.left_id in cur_entities else "normal") or "normal").lower() != "local_only"
+            and str((cur_entities.get(c.right_id).sensitivity if c.right_id in cur_entities else "normal") or "normal").lower() != "local_only"
+        ]
         if queue_outbox and pending_to_ask:
             pending_to_ask.sort(key=lambda c: (-c.score, c.pair_id))
             lines: list[str] = []
@@ -1537,7 +1582,7 @@ class PeopleGraph:
         matched_ids: list[str] = []
         match_mode = "exact"
 
-        with self._connect() as conn:
+        with closing(self._connect()) as conn:
             # 1. Exact lookup via person_aliases (id / canonical_name / alias / wxid / open_id)
             rows = conn.execute(
                 "SELECT DISTINCT person_id FROM person_aliases WHERE alias_norm = ? LIMIT 10",
@@ -1672,7 +1717,7 @@ class PeopleGraph:
         self.sync_index()
         max_rows = max(1, min(50, int(limit or 20)))
 
-        with self._connect() as conn:
+        with closing(self._connect()) as conn:
             candidate_ids: set[str] | None = None
 
             # Filter by FTS query if provided
@@ -1784,7 +1829,7 @@ class PeopleGraph:
         if not self.entities_path.is_file() and not self.relations_path.is_file():
             return {"people_count": 0, "relations_count": 0, "circles": {}, "top_active": []}
         self.sync_index()
-        with self._connect() as conn:
+        with closing(self._connect()) as conn:
             rows = conn.execute("SELECT raw_json, interaction_count, last_contact_epoch FROM people").fetchall()
             rel_count = int(conn.execute("SELECT COUNT(*) FROM relations").fetchone()[0])
 
@@ -1903,6 +1948,11 @@ class PeopleGraph:
                         ent.org = str(item["org"]).strip()
                     if not ent.role and item.get("role"):
                         ent.role = str(item["role"]).strip()
+                    # Tighten sensitivity if connector config became stricter (e.g. normal -> local_only)
+                    inc_sens = str(item.get("sensitivity") or "").strip().lower()
+                    sens_rank = {"normal": 0, "private": 1, "local_only": 2}
+                    if inc_sens in sens_rank and sens_rank[inc_sens] > sens_rank.get(str(ent.sensitivity or "normal").lower(), 0):
+                        ent.sensitivity = inc_sens
                     ent.updated_at = now_iso
                     updated += 1
                 else:

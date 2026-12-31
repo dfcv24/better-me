@@ -562,6 +562,9 @@ def install_app_service(
     target_dir.mkdir(parents=True, exist_ok=True)
     domain = _gui_domain()
 
+    # Validate Better Me.app executable exists BEFORE unloading existing working services
+    plist_data = build_app_plist(project_root=project_root, workspace=workspace, app_bundle=app_bundle)
+
     # Unload and remove individual raw-Python LaunchAgents (including deprecated serve)
     for legacy in _LEGACY_SERVICE_NAMES:
         legacy_label = service_label(legacy)
@@ -570,7 +573,6 @@ def install_app_service(
         if legacy_plist.is_file():
             legacy_plist.unlink()
 
-    plist_data = build_app_plist(project_root=project_root, workspace=workspace, app_bundle=app_bundle)
     plist_file = plist_path_for(APP_SERVICE_NAME, target_dir)
     _write_plist(plist_file, plist_data)
 
@@ -669,7 +671,7 @@ def install_services(
             unit_file = systemd_unit_path_for(name, units_dir)
             en = run_cmd(["enable", "--now", unit_name])
             rst = run_cmd(["restart", unit_name])
-            ok = en.returncode == 0 or rst.returncode == 0
+            ok = en.returncode == 0 and rst.returncode == 0
             err = "" if ok else (rst.stderr or rst.stdout or en.stderr or en.stdout).strip()
             item: dict[str, Any] = {
                 "service": name,
@@ -696,6 +698,17 @@ def install_services(
         if app_plist.is_file():
             run_cmd(["bootout", f"{domain}/{service_label(APP_SERVICE_NAME)}"])
             app_plist.unlink(missing_ok=True)
+    # Installing brain removes daemon plist (and vice versa) to prevent dual-instance lock fights
+    if "brain" in names:
+        old_daemon = plist_path_for("daemon", target_dir)
+        if old_daemon.is_file():
+            run_cmd(["bootout", f"{domain}/{service_label('daemon')}"])
+            old_daemon.unlink(missing_ok=True)
+    elif "daemon" in names:
+        old_brain = plist_path_for("brain", target_dir)
+        if old_brain.is_file():
+            run_cmd(["bootout", f"{domain}/{service_label('brain')}"])
+            old_brain.unlink(missing_ok=True)
 
     for name in names:
         plist_data = build_service_plist(

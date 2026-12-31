@@ -6,10 +6,12 @@ quick chat with Brain, and one-click redacted issue report copying.
 
 from __future__ import annotations
 
+import hmac
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import secrets
 import threading
 from typing import Any
 from urllib.parse import urlparse
@@ -122,9 +124,13 @@ function applyLang() {
 }
 function toggleLang() { LANG = LANG === "zh" ? "en" : "zh"; localStorage.setItem("bm_lang", LANG); applyLang(); }
 applyLang();
+const EDGE_CSRF = "__EDGE_CSRF_TOKEN__";
+function esc(s) { return String(s == null ? "" : s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
 let LAST_DOC = null;
 async function api(path, method="GET", body=null) {
-  const res = await fetch(path, { method, headers: body ? {"Content-Type":"application/json"} : {}, body: body ? JSON.stringify(body) : null });
+  const hdrs = { "X-Edge-CSRF": EDGE_CSRF };
+  if (body) hdrs["Content-Type"] = "application/json";
+  const res = await fetch(path, { method, headers: hdrs, body: body ? JSON.stringify(body) : null });
   return { ok: res.ok, data: await res.json().catch(() => ({})) };
 }
 async function refresh() {
@@ -133,13 +139,16 @@ async function refresh() {
   LAST_DOC = r.data.doctor;
   const c = r.data.doctor.checks;
   document.getElementById("devName").value = r.data.config.device_name || "";
+  const brainDot = c.brain.status === "green" ? "green" : "red";
+  const queueDot = ["green","yellow","red"].includes(c.queue.status) ? c.queue.status : "yellow";
+  const wxDot = c.wechat.ready ? "green" : "yellow";
   document.getElementById("doctorBox").innerHTML = `
-    <div><span class="dot ${c.brain.status}"></span><strong>Brain 连接：</strong> ${c.brain.paired ? (c.brain.status==="green" ? `在线 (${c.brain.latency_ms}ms · ${r.data.config.brain_url})` : `离线 (${c.brain.error})`) : "尚未配对"}</div>
-    <div><span class="dot ${c.queue.status}"></span><strong>本地队列：</strong> 待传 ${c.queue.pending} · 死信 ${c.queue.dead_letter} · 活跃会话草稿 ${c.queue.active_drafts}</div>
-    <div><span class="dot green"></span><strong>桌面 Agent：</strong> Antigravity(${c.agent_logs.detected_sessions.antigravity}) / Codex(${c.agent_logs.detected_sessions.codex}) / Claude(${c.agent_logs.detected_sessions.claude_code})</div>
-    <div><span class="dot ${c.wechat.ready?'green':'yellow'}"></span><strong>微信只读：</strong> ${c.wechat.ready ? "就绪 ("+c.wechat.active_wxid+")" : (c.wechat.reason || "未开启")}</div>`;
+    <div><span class="dot ${brainDot}"></span><strong>Brain 连接：</strong> ${c.brain.paired ? (c.brain.status==="green" ? `在线 (${esc(c.brain.latency_ms)}ms · ${esc(r.data.config.brain_url)})` : `离线 (${esc(c.brain.error)})`) : "尚未配对"}</div>
+    <div><span class="dot ${queueDot}"></span><strong>本地队列：</strong> 待传 ${esc(c.queue.pending)} · 死信 ${esc(c.queue.dead_letter)} · 活跃会话草稿 ${esc(c.queue.active_drafts)}</div>
+    <div><span class="dot green"></span><strong>桌面 Agent：</strong> Antigravity(${esc(c.agent_logs.detected_sessions.antigravity)}) / Codex(${esc(c.agent_logs.detected_sessions.codex)}) / Claude(${esc(c.agent_logs.detected_sessions.claude_code)})</div>
+    <div><span class="dot ${wxDot}"></span><strong>微信只读：</strong> ${c.wechat.ready ? "就绪 ("+esc(c.wechat.active_wxid)+")" : esc(c.wechat.reason || "未开启")}</div>`;
   const tbody = document.querySelector("#projTable tbody");
-  tbody.innerHTML = (r.data.config.project_rules || []).map(p => `<tr><td><code>${p.path}</code></td><td>${p.policy}</td><td>${p.git_watch?"开启":"关闭"}</td></tr>`).join("") || "<tr><td colspan=3 style='color:#8b949e'>暂未配置项目规则</td></tr>";
+  tbody.innerHTML = (r.data.config.project_rules || []).map(p => `<tr><td><code>${esc(p.path)}</code></td><td>${esc(p.policy)}</td><td>${p.git_watch?"开启":"关闭"}</td></tr>`).join("") || "<tr><td colspan=3 style='color:#8b949e'>暂未配置项目规则</td></tr>";
 }
 async function doPair() {
   const r = await api("/api/pair", "POST", { uri: document.getElementById("pairUri").value, device_name: document.getElementById("devName").value });
@@ -185,11 +194,24 @@ class EdgeLocalUIServer:
     def __init__(self, runner: EdgeRunner, *, port: int = 8791) -> None:
         self.runner = runner
         self.port = int(port)
+        self._csrf_token = secrets.token_urlsafe(24)
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
     def _build_handler(self) -> type[BaseHTTPRequestHandler]:
         runner = self.runner
+        csrf_token = self._csrf_token
+
+        def _is_loopback_host(host_hdr: str) -> bool:
+            raw = (host_hdr or "").strip().lower()
+            if not raw:
+                return True
+            parsed = urlparse(f"http://{raw}")
+            return (parsed.hostname or "") in ("127.0.0.1", "localhost", "::1")
+
+        def _is_same_origin_loopback(url_hdr: str) -> bool:
+            parsed = urlparse((url_hdr or "").strip())
+            return parsed.scheme == "http" and (parsed.hostname or "").lower() in ("127.0.0.1", "localhost", "::1")
 
         class _Handler(BaseHTTPRequestHandler):
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -203,25 +225,61 @@ class EdgeLocalUIServer:
                 self.end_headers()
                 self.wfile.write(raw)
 
-            def _read_json(self) -> dict[str, Any]:
-                length = int(self.headers.get("Content-Length", "0") or "0")
-                if length <= 0 or length > 1024 * 1024:
-                    return {}
+            def _check_loopback_and_csrf(self, *, is_post: bool) -> bool:
+                if not _is_loopback_host(self.headers.get("Host") or ""):
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "Invalid Host header (DNS rebinding blocked)"})
+                    return False
+                origin = (self.headers.get("Origin") or "").strip()
+                if origin and not _is_same_origin_loopback(origin):
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "Cross-origin request blocked"})
+                    return False
+                referer = (self.headers.get("Referer") or "").strip()
+                if referer and not _is_same_origin_loopback(referer):
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "Cross-origin referer blocked"})
+                    return False
+                if is_post:
+                    ctype = (self.headers.get("Content-Type") or "").strip().lower()
+                    if not ctype.startswith("application/json"):
+                        self._send_json(
+                            HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+                            {"error": "Content-Type must be application/json"},
+                        )
+                        return False
+                    # Browser requests carry Origin or Sec-Fetch-Site -> enforce per-instance CSRF token
+                    if origin or self.headers.get("Sec-Fetch-Site"):
+                        provided = (self.headers.get("X-Edge-CSRF") or "").strip()
+                        if not provided or not hmac.compare_digest(provided, csrf_token):
+                            self._send_json(HTTPStatus.FORBIDDEN, {"error": "Missing or invalid X-Edge-CSRF token"})
+                            return False
+                return True
+
+            def _read_json(self) -> tuple[bool, dict[str, Any]]:
+                try:
+                    length = int(self.headers.get("Content-Length", "0") or "0")
+                except ValueError:
+                    return False, {"error": "Invalid Content-Length header"}
+                if length < 0 or length > 1024 * 1024:
+                    return False, {"error": "Invalid payload size"}
+                if length == 0:
+                    return True, {}
                 raw = self.rfile.read(length)
                 try:
                     data = json.loads(raw.decode("utf-8"))
-                    return data if isinstance(data, dict) else {}
+                    return True, (data if isinstance(data, dict) else {})
                 except (UnicodeDecodeError, json.JSONDecodeError):
-                    return {}
+                    return False, {"error": "Malformed JSON body"}
 
             def do_GET(self) -> None:  # noqa: N802
+                if not self._check_loopback_and_csrf(is_post=False):
+                    return
                 path = urlparse(self.path).path.rstrip("/") or "/"
                 if path == "/":
-                    raw = EDGE_UI_HTML.encode("utf-8")
+                    raw = EDGE_UI_HTML.replace("__EDGE_CSRF_TOKEN__", csrf_token).encode("utf-8")
                     self.send_response(int(HTTPStatus.OK))
                     self.send_header("Content-Type", "text/html; charset=utf-8")
                     self.send_header("Content-Length", str(len(raw)))
                     self.send_header("X-Frame-Options", "DENY")
+                    self.send_header("X-Content-Type-Options", "nosniff")
                     self.end_headers()
                     self.wfile.write(raw)
                     return
@@ -233,8 +291,13 @@ class EdgeLocalUIServer:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
 
             def do_POST(self) -> None:  # noqa: N802
+                if not self._check_loopback_and_csrf(is_post=True):
+                    return
                 path = urlparse(self.path).path.rstrip("/") or "/"
-                body = self._read_json()
+                ok_json, body = self._read_json()
+                if not ok_json:
+                    self._send_json(HTTPStatus.BAD_REQUEST, body)
+                    return
                 if path == "/api/pair":
                     uri = str(body.get("uri") or "").strip()
                     dev_name = str(body.get("device_name") or "").strip()
@@ -242,6 +305,7 @@ class EdgeLocalUIServer:
                         runner.config.device_name = dev_name
                     try:
                         res = runner.client.pair_from_uri(uri, self_identities=runner.detect_self_identities())
+                        runner.ensure_notification_thread()
                         safe = {k: v for k, v in res.items() if k != "device_token"}
                         self._send_json(HTTPStatus.OK, safe)
                     except (BrainClientError, ValueError) as exc:

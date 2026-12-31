@@ -132,7 +132,7 @@ class ReadOnlyEdgeMCPServer:
             return {
                 "content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False, indent=2)}],
             }
-        except (BrainClientError, ValueError) as exc:
+        except (BrainClientError, ValueError, TypeError) as exc:
             return {
                 "isError": True,
                 "content": [{"type": "text", "text": f"Brain query error: {exc}"}],

@@ -267,7 +267,7 @@ class OpenAICompatClient:
                     "parameters": t["parameters"],
                 },
             }
-            for t in tools
+            for t in (tools or [])
         ]
 
         outbound_messages: list[dict[str, Any]] = []
@@ -298,7 +298,12 @@ class OpenAICompatClient:
             payload["tool_choice"] = "auto"
 
         raw = _post_json(url, headers, payload)
-        choice = raw["choices"][0]["message"]
+        choices = raw.get("choices") or []
+        if not choices or not isinstance(choices[0], dict):
+            raise LLMError(f"LLM returned empty or malformed choices from {url}: {str(raw)[:400]}")
+        choice = choices[0].get("message") or {}
+        if not isinstance(choice, dict):
+            choice = {}
         raw_content = choice.get("content") or ""
         content, inline_thinking = extract_inline_thinking(raw_content)
         reasoning_parts = [p for p in (choice.get("reasoning_content") or "", inline_thinking) if p]
@@ -311,11 +316,19 @@ class OpenAICompatClient:
 
         calls: list[ToolCall] = []
         for tc in choice.get("tool_calls") or []:
-            fn = tc.get("function", {})
-            raw_args = fn.get("arguments", "{}")
-            try:
-                args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
-            except json.JSONDecodeError:
+            fn = tc.get("function") or {}
+            raw_args = fn.get("arguments")
+            if raw_args is None or raw_args == "":
+                args: dict[str, Any] = {}
+            elif isinstance(raw_args, dict):
+                args = dict(raw_args)
+            elif isinstance(raw_args, str):
+                try:
+                    parsed_args = json.loads(raw_args)
+                    args = parsed_args if isinstance(parsed_args, dict) else {"_raw": raw_args}
+                except json.JSONDecodeError:
+                    args = {"_raw": raw_args}
+            else:
                 args = {"_raw": raw_args}
             extra_content = tc.get("extra_content") if isinstance(tc.get("extra_content"), dict) else None
             google_extra = extra_content.get("google") if isinstance(extra_content, dict) else None
@@ -426,8 +439,23 @@ class AnthropicClient:
                 "description": t["description"],
                 "input_schema": t["parameters"],
             }
-            for t in tools
+            for t in (tools or [])
         ]
+
+        # Anthropic requires the first message to have role "user" and forbids adjacent assistant turns
+        while anth_messages and anth_messages[0].get("role") != "user":
+            anth_messages.pop(0)
+        merged_anth: list[dict[str, Any]] = []
+        for m in anth_messages:
+            if merged_anth and merged_anth[-1]["role"] == "assistant" and m["role"] == "assistant":
+                prev = merged_anth[-1]["content"]
+                cur = m["content"]
+                prev_blocks = [{"type": "text", "text": prev}] if isinstance(prev, str) else list(prev)
+                cur_blocks = [{"type": "text", "text": cur}] if isinstance(cur, str) else list(cur)
+                merged_anth[-1]["content"] = prev_blocks + cur_blocks
+            else:
+                merged_anth.append(m)
+        anth_messages = merged_anth
 
         payload: dict[str, Any] = {
             "model": self.model,
@@ -579,8 +607,9 @@ class GeminiClient:
         url = f"{self.base_url}/v1beta/models/{self.model}:generateContent?key={self.api_key}"
         raw = _post_json(url, {"Content-Type": "application/json"}, payload)
 
-        cand = (raw.get("candidates") or [{}])[0]
-        parts = cand.get("content", {}).get("parts") or []
+        cand = (raw.get("candidates") or [{}])[0] or {}
+        content_obj = cand.get("content") or {}
+        parts = (content_obj.get("parts") if isinstance(content_obj, dict) else None) or []
         texts: list[str] = []
         thoughts: list[str] = []
         calls: list[ToolCall] = []

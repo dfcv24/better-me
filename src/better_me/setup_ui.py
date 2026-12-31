@@ -11,6 +11,7 @@ Security invariants:
 from __future__ import annotations
 
 from collections import deque
+import errno
 import hashlib
 import hmac
 from http import HTTPStatus
@@ -22,8 +23,9 @@ import secrets
 import socket
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
+import uuid
 
 from better_me.bundle import BundleSecurityError, import_workspace_bundle
 from better_me.config import Config
@@ -104,13 +106,25 @@ def _detect_candidate_brain_urls(port: int, request_host: str = "") -> list[str]
     return urls
 
 
-def update_dotenv_file(env_path: Path, updates: dict[str, str]) -> list[str]:
-    """Atomically upsert allowed keys into `.env` without clobbering comments or untouched entries."""
+_ENV_WRITE_LOCK = threading.Lock()
+
+
+def update_dotenv_file(
+    env_path: Path,
+    updates: dict[str, str],
+    *,
+    sync_environ: bool = False,
+) -> list[str]:
+    """Safely upsert allowed keys into `.env` without clobbering comments or untouched entries.
+
+    Uses atomic rename on normal filesystems, and falls back to in-place write when `.env` is
+    a Docker single-file bind mount (where parent dir may be read-only or os.replace returns EBUSY).
+    """
     filtered: dict[str, str] = {}
     for k, v in updates.items():
         if k not in _ALLOWED_ENV_KEYS:
             continue
-        val = str(v).replace("\r", "").replace("\n", "").strip()
+        val = str(v if v is not None else "").replace("\r", "").replace("\n", "").strip()
         # Blank value on secret keys means "keep existing secret untouched"
         if k in _SECRET_ENV_KEYS and not val:
             continue
@@ -118,28 +132,54 @@ def update_dotenv_file(env_path: Path, updates: dict[str, str]) -> list[str]:
     if not filtered:
         return []
 
-    lines = env_path.read_text(encoding="utf-8").splitlines() if env_path.is_file() else []
-    remaining = dict(filtered)
-    new_lines: list[str] = []
-    for raw in lines:
-        stripped = raw.strip()
-        if stripped and not stripped.startswith("#") and "=" in stripped:
-            key = stripped.split("=", 1)[0].strip()
-            if key in remaining:
-                new_lines.append(f"{key}={remaining.pop(key)}")
-                continue
-        new_lines.append(raw)
-    for k, v in remaining.items():
-        new_lines.append(f"{k}={v}")
+    with _ENV_WRITE_LOCK:
+        lines = env_path.read_text(encoding="utf-8").splitlines() if env_path.is_file() else []
+        remaining = dict(filtered)
+        new_lines: list[str] = []
+        for raw in lines:
+            stripped = raw.strip()
+            if stripped and not stripped.startswith("#") and "=" in stripped:
+                key = stripped.split("=", 1)[0].strip()
+                if key in remaining:
+                    new_lines.append(f"{key}={remaining.pop(key)}")
+                    continue
+            new_lines.append(raw)
+        for k, v in remaining.items():
+            new_lines.append(f"{k}={v}")
 
-    env_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = env_path.with_suffix(".env.tmp")
-    tmp.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
-    try:
-        tmp.chmod(0o600)
-    except OSError:
-        pass
-    os.replace(tmp, env_path)
+        payload_bytes = ("\n".join(new_lines) + "\n").encode("utf-8")
+        try:
+            env_path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+
+        tmp = env_path.parent / f".{env_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+        written_atomic = False
+        try:
+            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(payload_bytes)
+            os.replace(tmp, env_path)
+            written_atomic = True
+        except OSError as exc:
+            if exc.errno not in (errno.EACCES, errno.EPERM, errno.EROFS, errno.EBUSY, errno.EXDEV):
+                raise
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+
+        if not written_atomic:
+            fd = os.open(str(env_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(payload_bytes)
+
+        if sync_environ:
+            for k, v in filtered.items():
+                os.environ[k] = v
+
     return sorted(filtered.keys())
 
 
@@ -172,7 +212,7 @@ class AdminAuthManager:
                 "source": "env",
             }
             self.auth_path.parent.mkdir(parents=True, exist_ok=True)
-            atomic_write_text(self.auth_path, json.dumps(rec, ensure_ascii=False, indent=2))
+            atomic_write_text(self.auth_path, json.dumps(rec, ensure_ascii=False, indent=2), mode=0o600)
             self.setup_token_path.unlink(missing_ok=True)
 
     def is_initialized(self) -> bool:
@@ -184,32 +224,32 @@ class AdminAuthManager:
         except (OSError, json.JSONDecodeError):
             return False
 
+    def _ensure_setup_token_unlocked(self) -> str:
+        if self.is_initialized():
+            return ""
+        if self.setup_token_path.is_file():
+            try:
+                data = json.loads(self.setup_token_path.read_text(encoding="utf-8"))
+                tok = str(data.get("setup_token") or "").strip()
+                if tok:
+                    return tok
+            except (OSError, json.JSONDecodeError):
+                pass
+        tok = f"bms_{secrets.token_urlsafe(24)}"
+        self.setup_token_path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(
+            self.setup_token_path,
+            json.dumps({"setup_token": tok, "created_at": utc_now_iso()}, ensure_ascii=False),
+            mode=0o600,
+        )
+        return tok
+
     def ensure_setup_token(self) -> str:
         """Return existing or newly generated one-time setup_token when Brain is not yet initialized."""
         if self.is_initialized():
             return ""
         with self.workspace.file_lock("admin_auth"):
-            if self.is_initialized():
-                return ""
-            if self.setup_token_path.is_file():
-                try:
-                    data = json.loads(self.setup_token_path.read_text(encoding="utf-8"))
-                    tok = str(data.get("setup_token") or "").strip()
-                    if tok:
-                        return tok
-                except (OSError, json.JSONDecodeError):
-                    pass
-            tok = f"bms_{secrets.token_urlsafe(24)}"
-            self.setup_token_path.parent.mkdir(parents=True, exist_ok=True)
-            atomic_write_text(
-                self.setup_token_path,
-                json.dumps({"setup_token": tok, "created_at": utc_now_iso()}, ensure_ascii=False),
-            )
-            try:
-                self.setup_token_path.chmod(0o600)
-            except OSError:
-                pass
-            return tok
+            return self._ensure_setup_token_unlocked()
 
     def _is_rate_limited(self, client_ip: str) -> bool:
         now = time.time()
@@ -219,6 +259,9 @@ class AdminAuthManager:
                 return False
             while dq and (now - dq[0]) > _LOGIN_WINDOW_SEC:
                 dq.popleft()
+            if not dq:
+                self._ip_failures.pop(client_ip, None)
+                return False
             return len(dq) >= _LOGIN_MAX_FAILURES
 
     def _record_failure(self, client_ip: str) -> None:
@@ -228,12 +271,20 @@ class AdminAuthManager:
             dq.append(now)
             while dq and (now - dq[0]) > _LOGIN_WINDOW_SEC:
                 dq.popleft()
+            if len(self._ip_failures) > 1024:
+                stale = [ip for ip, q in self._ip_failures.items() if not q or (now - q[-1]) > _LOGIN_WINDOW_SEC]
+                for ip in stale:
+                    self._ip_failures.pop(ip, None)
 
     def _issue_session(self) -> tuple[str, str]:
         sid = secrets.token_urlsafe(32)
         csrf = secrets.token_urlsafe(24)
+        now = time.time()
         with self._lock:
-            self._sessions[sid] = {"csrf": csrf, "expires_at": time.time() + _SESSION_TTL_SEC}
+            expired = [k for k, v in self._sessions.items() if float(v.get("expires_at") or 0) <= now]
+            for k in expired:
+                self._sessions.pop(k, None)
+            self._sessions[sid] = {"csrf": csrf, "expires_at": now + _SESSION_TTL_SEC}
         return sid, csrf
 
     def build_set_cookie(self, sid: str, *, secure: bool = False) -> str:
@@ -257,29 +308,25 @@ class AdminAuthManager:
     ) -> tuple[int, dict[str, Any], str]:
         if self._is_rate_limited(client_ip):
             return HTTPStatus.TOO_MANY_REQUESTS, {"error": "Too many failed attempts; retry in 1 minute."}, ""
-        if self.is_initialized():
-            return HTTPStatus.CONFLICT, {"error": "Admin password is already initialized. Please sign in."}, ""
         if len(password or "") < 8:
             return HTTPStatus.BAD_REQUEST, {"error": "Admin password must be at least 8 characters."}, ""
 
-        expected = self.ensure_setup_token()
-        if not expected or not hmac.compare_digest(expected, (setup_token or "").strip()):
-            self._record_failure(client_ip)
-            return HTTPStatus.UNAUTHORIZED, {"error": "Invalid setup_token."}, ""
-
-        salt_hex = secrets.token_hex(16)
-        rec = {
-            "salt": salt_hex,
-            "password_hash": _hash_password(password, salt_hex),
-            "initialized_at": utc_now_iso(),
-            "source": "setup_ui",
-        }
         with self.workspace.file_lock("admin_auth"):
-            atomic_write_text(self.auth_path, json.dumps(rec, ensure_ascii=False, indent=2))
-            try:
-                self.auth_path.chmod(0o600)
-            except OSError:
-                pass
+            if self.is_initialized():
+                return HTTPStatus.CONFLICT, {"error": "Admin password is already initialized. Please sign in."}, ""
+            expected = self._ensure_setup_token_unlocked()
+            if not expected or not hmac.compare_digest(expected, (setup_token or "").strip()):
+                self._record_failure(client_ip)
+                return HTTPStatus.UNAUTHORIZED, {"error": "Invalid setup_token."}, ""
+
+            salt_hex = secrets.token_hex(16)
+            rec = {
+                "salt": salt_hex,
+                "password_hash": _hash_password(password, salt_hex),
+                "initialized_at": utc_now_iso(),
+                "source": "setup_ui",
+            }
+            atomic_write_text(self.auth_path, json.dumps(rec, ensure_ascii=False, indent=2), mode=0o600)
             self.setup_token_path.unlink(missing_ok=True)
 
         sid, csrf = self._issue_session()
@@ -348,12 +395,16 @@ class SetupController:
         *,
         env_file: Path | None = None,
         listen_port: int = 8790,
+        on_config_saved: Callable[[], None] | None = None,
+        on_device_revoked: Callable[[str], None] | None = None,
     ) -> None:
         self.workspace = workspace
         self.config = config
         self.registry = registry
         self.env_file = (env_file or Path(".env")).expanduser().resolve()
         self.listen_port = listen_port
+        self.on_config_saved = on_config_saved
+        self.on_device_revoked = on_device_revoked
         self.auth = AdminAuthManager(workspace)
 
     def current_config(self) -> Config:
@@ -411,23 +462,45 @@ class SetupController:
         if not isinstance(payload, dict):
             return HTTPStatus.BAD_REQUEST, {"error": "Expected JSON object"}
         updates = {str(k): str(v) for k, v in payload.items() if isinstance(k, str)}
-        written = update_dotenv_file(self.env_file, updates)
-        return HTTPStatus.OK, {"ok": True, "updated_keys": written, "note": "Saved to .env; restart Brain if LLM model changed."}
+        written = update_dotenv_file(self.env_file, updates, sync_environ=True)
+        if written and self.on_config_saved is not None:
+            try:
+                self.on_config_saved()
+            except Exception:  # noqa: BLE001
+                pass
+        return HTTPStatus.OK, {"ok": True, "updated_keys": written, "note": "Saved to .env and reloaded."}
 
     def handle_test_llm(self, payload: Any) -> tuple[int, dict[str, Any]]:
         cfg = self.current_config()
         overrides = payload if isinstance(payload, dict) else {}
+        req_base_url = str(overrides.get("BETTER_ME_BASE_URL") or "").strip().rstrip("/")
+        eff_base_url = req_base_url or cfg.base_url
+        if eff_base_url:
+            parsed_base = urlparse(eff_base_url)
+            if parsed_base.scheme not in ("http", "https") or not parsed_base.hostname:
+                return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid BETTER_ME_BASE_URL"}
+        provided_key = str(overrides.get("BETTER_ME_API_KEY") or "").strip()
+        # Never forward the stored server API key to a different overridden base_url (prevents SSRF/key exfiltration)
+        if provided_key:
+            eff_api_key = provided_key
+        elif not req_base_url or req_base_url == (cfg.base_url or "").strip().rstrip("/"):
+            eff_api_key = cfg.api_key
+        else:
+            return HTTPStatus.BAD_REQUEST, {
+                "ok": False,
+                "error": "Provide BETTER_ME_API_KEY explicitly when testing a different BETTER_ME_BASE_URL.",
+            }
         test_cfg = Config(
             provider=str(overrides.get("BETTER_ME_PROVIDER") or cfg.provider),
             model=str(overrides.get("BETTER_ME_MODEL") or cfg.model),
-            api_key=str(overrides.get("BETTER_ME_API_KEY") or cfg.api_key),
-            base_url=str(overrides.get("BETTER_ME_BASE_URL") or cfg.base_url),
+            api_key=eff_api_key,
+            base_url=eff_base_url,
             is_local_model=str(overrides.get("BETTER_ME_IS_LOCAL_MODEL") or str(cfg.is_local_model)).lower() == "true",
             workspace_dir=self.workspace.root,
         )
         try:
             client = create_llm_client(test_cfg)
-            resp = client.chat([{"role": "user", "content": "Reply with OK."}], tools=None)
+            resp = client.chat([{"role": "user", "content": "Reply with OK."}], tools=[])
             return HTTPStatus.OK, {"ok": True, "reply": (resp.content or "OK")[:120]}
         except Exception as exc:  # noqa: BLE001
             return HTTPStatus.BAD_GATEWAY, {"ok": False, "error": str(exc)[:240]}
@@ -435,7 +508,16 @@ class SetupController:
     def handle_create_pair(self, payload: Any) -> tuple[int, dict[str, Any]]:
         body = payload if isinstance(payload, dict) else {}
         brain_url = str(body.get("brain_url") or "").strip()
-        ttl = int(body.get("ttl_seconds") or 300)
+        raw_ttl = body.get("ttl_seconds")
+        if raw_ttl is None or raw_ttl == "":
+            ttl = 300
+        elif isinstance(raw_ttl, bool):
+            return HTTPStatus.BAD_REQUEST, {"error": "Invalid ttl_seconds"}
+        else:
+            try:
+                ttl = int(raw_ttl)
+            except (ValueError, TypeError):
+                return HTTPStatus.BAD_REQUEST, {"error": "Invalid ttl_seconds"}
         info = self.registry.create_pair_code(ttl_seconds=ttl, brain_url=brain_url)
         return HTTPStatus.OK, info
 
@@ -444,6 +526,11 @@ class SetupController:
             return HTTPStatus.BAD_REQUEST, {"error": "Missing device_id"}
         did = str(payload["device_id"]).strip()
         ok = self.registry.revoke_device(did)
+        if ok and self.on_device_revoked is not None:
+            try:
+                self.on_device_revoked(did)
+            except Exception:  # noqa: BLE001
+                pass
         return (HTTPStatus.OK if ok else HTTPStatus.NOT_FOUND), {"device_id": did, "revoked": ok}
 
     def handle_feishu_auth_url(self) -> tuple[int, dict[str, Any]]:
@@ -649,6 +736,7 @@ function applyLang() {
 }
 function toggleLang() { LANG = LANG === "zh" ? "en" : "zh"; localStorage.setItem("bm_lang", LANG); applyLang(); }
 applyLang();
+function esc(s) { return String(s == null ? "" : s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
 let CSRF = "";
 async function api(path, method="GET", body=null) {
   const hdrs = {};
@@ -667,14 +755,34 @@ async function loadState() {
   CSRF = r.data.csrf_token || "";
   if (r.data.candidate_urls && r.data.candidate_urls.length) document.getElementById("brainUrlInput").value = r.data.candidate_urls[0];
   const st = r.data.status || {};
-  document.getElementById("statusPills").innerHTML = `<span class="pill ok">OCR: ${st.ocr_backend}</span> <span class="pill">inbox: ${st.inbox_pending}</span>`;
+  document.getElementById("statusPills").innerHTML = `<span class="pill ok">OCR: ${esc(st.ocr_backend)}</span> <span class="pill">inbox: ${esc(st.inbox_pending)}</span>`;
   const s = r.data.settings || {};
   for (const k of Object.keys(s)) {
     const el = document.getElementById("cfg_" + k);
     if (el && typeof s[k] === "string") el.value = s[k];
   }
   const tbody = document.querySelector("#deviceTable tbody");
-  tbody.innerHTML = (r.data.devices || []).map(d => `<tr><td>${d.device_name}${d.revoked?" (已吊销)":""}</td><td>${d.platform}</td><td><code>${d.device_id}</code></td><td>${(d.last_seen_at||"").slice(0,16)}</td><td>${d.revoked?"":`<button class="danger" onclick="revokeDev('${d.device_id}')">吊销</button>`}</td></tr>`).join("") || "<tr><td colspan=5 style='color:#8b949e'>暂无已配对 Edge 设备</td></tr>";
+  tbody.innerHTML = "";
+  const devs = r.data.devices || [];
+  if (!devs.length) {
+    tbody.innerHTML = "<tr><td colspan=5 style='color:#8b949e'>暂无已配对 Edge 设备</td></tr>";
+  } else {
+    for (const d of devs) {
+      const tr = document.createElement("tr");
+      const tdName = document.createElement("td"); tdName.textContent = (d.device_name || "") + (d.revoked ? " (已吊销)" : "");
+      const tdPlat = document.createElement("td"); tdPlat.textContent = d.platform || "";
+      const tdId = document.createElement("td"); const code = document.createElement("code"); code.textContent = d.device_id || ""; tdId.appendChild(code);
+      const tdSeen = document.createElement("td"); tdSeen.textContent = String(d.last_seen_at || "").slice(0, 16);
+      const tdAct = document.createElement("td");
+      if (!d.revoked) {
+        const btn = document.createElement("button"); btn.className = "danger"; btn.textContent = "吊销";
+        btn.addEventListener("click", () => revokeDev(d.device_id));
+        tdAct.appendChild(btn);
+      }
+      tr.append(tdName, tdPlat, tdId, tdSeen, tdAct);
+      tbody.appendChild(tr);
+    }
+  }
 }
 async function doInit() {
   const r = await api("/setup/api/init", "POST", { setup_token: document.getElementById("setupToken").value, password: document.getElementById("initPassword").value });
@@ -717,9 +825,17 @@ async function testLLM() {
 }
 async function getFeishuUrl() {
   const r = await api("/setup/api/feishu/auth-url", "POST", {});
-  if (r.ok) {
+  if (r.ok && new RegExp("^https?://", "i").test(String(r.data.authorize_url || ""))) {
     document.getElementById("feishuAuthBox").classList.remove("hide");
-    document.getElementById("feishuAuthLink").innerHTML = `<a href="${r.data.authorize_url}" target="_blank" style="color:#58a6ff">点此打开飞书授权页面</a>`;
+    const box = document.getElementById("feishuAuthLink");
+    box.textContent = "";
+    const a = document.createElement("a");
+    a.href = r.data.authorize_url;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    a.style.color = "#58a6ff";
+    a.textContent = "点此打开飞书授权页面";
+    box.appendChild(a);
   } else { document.getElementById("extMsg").textContent = r.data.error || "请先保存飞书配置"; }
 }
 async function completeFeishuOAuth() {

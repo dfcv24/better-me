@@ -762,6 +762,7 @@ class WeChatConnector:
         self_wxid: str,
         mention_tokens: list[str],
         by_server_id: dict[str, dict[str, Any]],
+        allow_strip_self: bool = True,
     ) -> bool:
         if is_self:
             return False
@@ -770,7 +771,7 @@ class WeChatConnector:
         reply_sid = str(msg.get("reply_to_server_id") or "").strip()
         if reply_sid and reply_sid in by_server_id:
             ref = by_server_id[reply_sid]
-            if WeChatConnector._is_self_message(ref, self_wxid):
+            if WeChatConnector._is_self_message(ref, self_wxid, allow_strip_self=allow_strip_self):
                 return True
         text = str(msg.get("content") or "")
         if not text:
@@ -790,12 +791,15 @@ class WeChatConnector:
         msg: dict[str, Any],
         self_wxid: str,
         *,
+        raw_self_wxid: str = "",
         allow_strip_self: bool = True,
     ) -> bool:
         if msg.get("is_sender") is True or msg.get("is_self") is True:
             return True
         s_wxid = str(msg.get("sender_wxid") or "").strip()
-        if self_wxid and s_wxid and _same_wechat_id(s_wxid, self_wxid, allow_strip_self=allow_strip_self):
+        if self_wxid and s_wxid and _same_wechat_id(
+            s_wxid, self_wxid, raw_self_wxid=raw_self_wxid, allow_strip_self=allow_strip_self
+        ):
             return True
         s_name = str(msg.get("sender") or "").strip()
         if s_name.casefold() in _SELF_SENDER_LABELS:
@@ -985,6 +989,7 @@ class WeChatConnector:
                         self_wxid=self_wxid,
                         mention_tokens=mention_tokens,
                         by_server_id=by_sid,
+                        allow_strip_self=allow_strip_self,
                     ):
                         mention_cnt += 1
                         highlight_indices.append(idx)
@@ -1179,12 +1184,15 @@ class WeChatConnector:
         if not q:
             return {"ok": False, "error": "Empty query."}
         max_hits = max(1, min(30, int(limit or 15)))
-        cmd = [*self._base_cmd(), "find", q, "--limit", str(max_hits), "--compact", "--json"]
+        cmd = [*self._base_cmd(), "find", "--limit", str(max_hits), "--compact", "--json"]
         if days > 0:
             since_ts = int((datetime.now(timezone.utc) - timedelta(days=days)).timestamp())
             cmd.extend(["--since", str(since_ts)])
         if session.strip():
             cmd.extend(["--session", session.strip()])
+        if q.startswith("-"):
+            cmd.append("--")
+        cmd.append(q)
 
         rc, out, err = self._run(cmd, 60)
         if rc != 0:
@@ -1240,7 +1248,11 @@ class WeChatConnector:
         resolved_display = target
         # Fuzzy-resolve display name / remark to exact session username when not an obvious wxid/chatroom
         if not (target.startswith("wxid_") or target.endswith(("@chatroom", "@im.chatroom"))):
-            rc_r, out_r, _ = self._run([*self._base_cmd(), "resolve", target, "--limit", "5", "--json"], 30)
+            resolve_cmd = [*self._base_cmd(), "resolve", "--limit", "5", "--json"]
+            if target.startswith("-"):
+                resolve_cmd.append("--")
+            resolve_cmd.append(target)
+            rc_r, out_r, _ = self._run(resolve_cmd, 30)
             if rc_r == 0:
                 try:
                     rdata = _parse_json_stdout(out_r)
@@ -1267,7 +1279,6 @@ class WeChatConnector:
         cmd = [
             *self._base_cmd(),
             "context",
-            resolved_session,
             "--around-time",
             now_iso,
             "--before",
@@ -1276,6 +1287,9 @@ class WeChatConnector:
             "0",
             "--json",
         ]
+        if resolved_session.startswith("-"):
+            cmd.append("--")
+        cmd.append(resolved_session)
         rc, out, err = self._run(cmd, 60)
         if rc != 0:
             raise RuntimeError(f"chatvault-mcp context failed (exit={rc}): {(err or out).strip()[:300]}")
@@ -1286,7 +1300,10 @@ class WeChatConnector:
             raw_msgs = []
 
         cutoff_ts = int(time.time() - hours * 3600) if hours > 0 else 0
-        self_wxid = str(self.load_sync_state().get("self_wxid") or "")
+        sync_st = self.load_sync_state()
+        self_wxid = str(sync_st.get("self_wxid") or "")
+        raw_self_wxid = str(sync_st.get("raw_self_wxid") or "")
+        allow_strip = not bool(sync_st.get("self_wxid_canonical", False))
         filtered = [m for m in raw_msgs if isinstance(m, dict) and (_extract_msg_ts(m) >= cutoff_ts or cutoff_ts == 0)]
         by_sid = {
             str(m.get("server_id")): m
@@ -1294,7 +1311,16 @@ class WeChatConnector:
             if m.get("server_id") and str(m.get("server_id")) != "0"
         }
         lines = [
-            self._format_single_message(m, is_self=self._is_self_message(m, self_wxid), by_server_id=by_sid)
+            self._format_single_message(
+                m,
+                is_self=self._is_self_message(
+                    m,
+                    self_wxid,
+                    raw_self_wxid=raw_self_wxid,
+                    allow_strip_self=allow_strip,
+                ),
+                by_server_id=by_sid,
+            )
             for m in filtered[-max_msgs:]
         ]
         return {

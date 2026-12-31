@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import platform
 import subprocess
 import tempfile
 import threading
 from typing import Any
+import uuid
 
 
 _SWIFT_OCR_SOURCE = r"""
@@ -48,6 +50,7 @@ do {
 }
 """
 
+_VISION_BUILD_LOCK = threading.Lock()
 _RAPID_OCR_LOCK = threading.Lock()
 _RAPID_OCR_ENGINE: Any = None
 _RAPID_OCR_UNAVAILABLE = False
@@ -60,40 +63,54 @@ def _ensure_vision_binary(cache_dir: Path) -> Path | None:
     bin_path = cache_dir / "vision_ocr"
     if bin_path.is_file():
         return bin_path
-    src_path = cache_dir / "vision_ocr.swift"
-    mod_cache = cache_dir / "module_cache"
-    mod_cache.mkdir(parents=True, exist_ok=True)
-    src_path.write_text(_SWIFT_OCR_SOURCE, encoding="utf-8")
-    res = subprocess.run(
-        ["swiftc", "-O", "-module-cache-path", str(mod_cache), str(src_path), "-o", str(bin_path)],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=60,
-    )
-    if res.returncode != 0 or not bin_path.is_file():
-        return None
-    return bin_path
+    with _VISION_BUILD_LOCK:
+        if bin_path.is_file():
+            return bin_path
+        src_path = cache_dir / f"vision_ocr.{os.getpid()}.{uuid.uuid4().hex[:6]}.swift"
+        tmp_bin = cache_dir / f"vision_ocr.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp"
+        mod_cache = cache_dir / "module_cache"
+        mod_cache.mkdir(parents=True, exist_ok=True)
+        try:
+            src_path.write_text(_SWIFT_OCR_SOURCE, encoding="utf-8")
+            res = subprocess.run(
+                ["swiftc", "-O", "-module-cache-path", str(mod_cache), str(src_path), "-o", str(tmp_bin)],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=60,
+            )
+            if res.returncode != 0 or not tmp_bin.is_file():
+                return None
+            os.replace(tmp_bin, bin_path)
+            return bin_path
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        finally:
+            src_path.unlink(missing_ok=True)
+            tmp_bin.unlink(missing_ok=True)
 
 
 def _ocr_with_apple_vision(image_bytes: bytes, *, cache_dir: Path, suffix: str = ".png") -> str:
     bin_path = _ensure_vision_binary(cache_dir)
     if bin_path is None:
         return ""
-    with tempfile.NamedTemporaryFile(suffix=suffix, delete=True) as tmp:
-        tmp.write(image_bytes)
-        tmp.flush()
-        res = subprocess.run(
-            [str(bin_path), tmp.name],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=20,
-        )
-        if res.returncode != 0:
-            return ""
-        lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
-        return " | ".join(lines)[:1500]
+    try:
+        with tempfile.NamedTemporaryFile(suffix=suffix, delete=True) as tmp:
+            tmp.write(image_bytes)
+            tmp.flush()
+            res = subprocess.run(
+                [str(bin_path), tmp.name],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=20,
+            )
+            if res.returncode != 0:
+                return ""
+            lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+            return " | ".join(lines)[:1500]
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
 
 
 def _get_rapid_ocr_engine() -> Any:
@@ -142,9 +159,14 @@ def _ocr_with_rapidocr(image_bytes: bytes, *, suffix: str = ".png") -> str:
 def detect_ocr_backend(*, cache_dir: Path | None = None) -> str:
     """Return active local OCR backend: 'apple_vision' | 'rapidocr' | 'none'."""
     if platform.system() == "Darwin":
-        if cache_dir is not None and _ensure_vision_binary(cache_dir) is not None:
-            return "apple_vision"
-        return "apple_vision"
+        if cache_dir is not None:
+            if _ensure_vision_binary(cache_dir) is not None:
+                return "apple_vision"
+        else:
+            import shutil
+
+            if shutil.which("swiftc"):
+                return "apple_vision"
     if _get_rapid_ocr_engine() is not None:
         return "rapidocr"
     return "none"

@@ -24,9 +24,11 @@ _MAX_COMMITS_PER_TICK = 30
 def _run_git(repo: Path, args: list[str], *, timeout: int = 15) -> tuple[int, str]:
     try:
         res = subprocess.run(
-            ["git", "-C", str(repo), *args],
+            ["git", "-c", "core.quotepath=false", "-C", str(repo), *args],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
             timeout=timeout,
         )

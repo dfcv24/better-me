@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gzip
+import http.client
 import json
 import platform
 import shutil
@@ -75,7 +76,7 @@ def send_desktop_notification(title: str, body: str) -> bool:
             if not notify_bin:
                 return False
             res = subprocess.run(
-                [notify_bin, f"Better Me · {clean_title}", clean_body],
+                [notify_bin, "--", f"Better Me · {clean_title}", clean_body],
                 capture_output=True,
                 text=True,
                 check=False,
@@ -145,6 +146,7 @@ class BrainClient:
         payload: dict[str, Any] | None = None,
         authenticated: bool = True,
         compress: bool = True,
+        timeout_sec: float | None = None,
     ) -> tuple[int, dict[str, Any]]:
         extra: dict[str, str] = {}
         data: bytes | None = None
@@ -162,10 +164,14 @@ class BrainClient:
             headers=self._headers(authenticated=authenticated, extra=extra),
             method=method,
         )
+        eff_timeout = self.timeout_sec if timeout_sec is None else max(2.0, float(timeout_sec))
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
+            with urllib.request.urlopen(req, timeout=eff_timeout) as resp:
                 raw_out = resp.read().decode("utf-8", errors="replace")
-                return resp.status, json.loads(raw_out) if raw_out.strip() else {}
+                if not raw_out.strip():
+                    return resp.status, {}
+                parsed = json.loads(raw_out)
+                return resp.status, parsed if isinstance(parsed, dict) else {"value": parsed}
         except urllib.error.HTTPError as exc:
             body = exc.read().decode("utf-8", errors="replace")
             try:
@@ -173,6 +179,8 @@ class BrainClient:
             except json.JSONDecodeError:
                 parsed = {"error": body[:300]}
             return exc.code, parsed if isinstance(parsed, dict) else {"error": str(parsed)}
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, json.JSONDecodeError) as exc:
+            raise BrainClientError(f"Brain request failed ({method} {url}): {exc}") from exc
 
     def pair(
         self,
@@ -230,7 +238,11 @@ class BrainClient:
             url = f"{self._base_url()}/v1/health"
             status, body = self._request_json("GET", url, authenticated=True)
             latency_ms = round((time.monotonic() - t0) * 1000.0, 1)
-            return status == 200 and body.get("status") == "ok", latency_ms, body
+            if status != 200 or body.get("status") != "ok":
+                return False, latency_ms, body
+            if self.config.is_paired and not body.get("device_id"):
+                return False, latency_ms, {**body, "error": "Device token invalid or revoked; please re-pair."}
+            return True, latency_ms, body
         except Exception as exc:  # noqa: BLE001
             latency_ms = round((time.monotonic() - t0) * 1000.0, 1)
             return False, latency_ms, {"error": str(exc)}
@@ -265,6 +277,7 @@ class BrainClient:
             payload={"text": text, "session_hint": session_hint},
             authenticated=True,
             compress=False,
+            timeout_sec=max(self.timeout_sec, 120.0),
         )
         if status != 200:
             raise BrainClientError(f"Chat failed (HTTP {status}): {body.get('error') or body}")
@@ -407,7 +420,8 @@ class BrainClient:
                 if exc.code in (401, 403):
                     if on_auth_error:
                         on_auth_error(f"HTTP {exc.code}: device token invalid or revoked")
-                    stop_event.wait(min(60.0, backoff * 4))
+                    stop_event.wait(min(300.0, backoff * 4))
+                    backoff = min(75.0, backoff * 2)
                     continue
                 stop_event.wait(backoff)
                 backoff = min(60.0, backoff * 2)

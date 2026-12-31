@@ -307,12 +307,26 @@ def _decode_text_bytes(raw_bytes: bytes) -> str:
     return raw_bytes.decode("utf-8", errors="replace")
 
 
-def _extract_docx_text(raw_bytes: bytes, *, max_chars: int = 12_000) -> str:
+def _read_zip_entry_bounded(zf: zipfile.ZipFile, info: zipfile.ZipInfo | str, max_bytes: int) -> bytes | None:
+    """Read a ZIP member via streaming with a hard byte cap (immune to forged info.file_size zip bombs)."""
+    try:
+        with zf.open(info, "r") as zfh:
+            data = zfh.read(max_bytes + 1)
+            if len(data) > max_bytes:
+                return None
+            return data
+    except (KeyError, RuntimeError, zipfile.BadZipFile, OSError):
+        return None
+
+
+def _extract_docx_text(raw_bytes: bytes, *, max_chars: int = 12_000, max_xml_bytes: int = 4_000_000) -> str:
     try:
         with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
             if "word/document.xml" not in zf.namelist():
                 return ""
-            xml_bytes = zf.read("word/document.xml")
+            xml_bytes = _read_zip_entry_bounded(zf, "word/document.xml", max_xml_bytes)
+            if xml_bytes is None:
+                return ""
     except (zipfile.BadZipFile, KeyError, RuntimeError):
         return ""
     try:
@@ -391,11 +405,11 @@ def extract_attachment_text(
                 entry_ext = Path(info.filename).suffix.lower()
                 if entry_ext not in _TEXT_ATTACHMENT_EXTS and entry_ext != ".docx":
                     continue
-                if info.file_size > max_uncompressed_bytes or (total_uncompressed + info.file_size) > max_uncompressed_bytes:
-                    continue
-                try:
-                    entry_bytes = zf.read(info)
-                except RuntimeError:
+                remaining_budget = max_uncompressed_bytes - total_uncompressed
+                if remaining_budget <= 0:
+                    break
+                entry_bytes = _read_zip_entry_bounded(zf, info, remaining_budget)
+                if entry_bytes is None:
                     continue
                 total_uncompressed += len(entry_bytes)
                 remaining = max(500, max_chars - used_chars)
@@ -490,8 +504,13 @@ def _extract_message_text(msg_type: str, raw_content: str) -> str:
                 lines.append(row_txt)
         return "\n".join(lines).strip() or raw_content[:200]
 
+    if not isinstance(obj, dict):
+        return f"[{msg_type}] {raw_content[:240]}".strip()
+
     if msg_type == "interactive":
-        title = obj.get("title") or obj.get("header", {}).get("title", {}).get("content", "")
+        header = obj.get("header") if isinstance(obj.get("header"), dict) else {}
+        hdr_title = header.get("title") if isinstance(header.get("title"), dict) else {}
+        title = obj.get("title") or hdr_title.get("content", "")
         mtoks = extract_minute_tokens(raw_content)
         suffix = (" " + " ".join(f"https://feishu.cn/minutes/{t}" for t in mtoks)) if mtoks else ""
         return f"[卡片消息] {title or raw_content[:180]}{suffix}".strip()
@@ -646,6 +665,7 @@ class FeishuConnector:
         modified_ts: int,
         content: str,
         extra_meta_lines: list[str] | None = None,
+        save_baseline: bool = True,
     ) -> tuple[str | None, str]:
         """Compare against silent local baseline: emit compact diff on updates, or short index preview on first sight.
 
@@ -653,7 +673,8 @@ class FeishuConnector:
         """
         snippet = re.sub(r"\s+", " ", content).strip()[:240]
         prev = self._load_doc_baseline(doc_token)
-        self._save_doc_baseline(doc_token, content)
+        if save_baseline:
+            self._save_doc_baseline(doc_token, content)
 
         meta_lines = [
             f"- 链接：{doc_url}",
@@ -1641,15 +1662,19 @@ class FeishuConnector:
             # When lookback_hours explicitly requests earlier history before cursor_sec, lower floor to start_ts
             eff_floor_sec = start_ts if (lookback_hours is not None and start_ts < cursor_sec) else cursor_sec
             eff_floor_ms = start_ts * 1000 if (lookback_hours is not None and start_ts < cursor_sec) else cursor_ms
-            lines, max_ts, max_ms, my_msg_cnt, mention_cnt, new_msg_ids = self._format_messages_list(
-                items,
-                token=token,
-                my_open_id=my_open_id,
-                user_names=user_names,
-                cursor_floor=eff_floor_sec,
-                cursor_floor_ms=eff_floor_ms,
-                seen_message_ids=prev_seen,
-            )
+            try:
+                lines, max_ts, max_ms, my_msg_cnt, mention_cnt, new_msg_ids = self._format_messages_list(
+                    items,
+                    token=token,
+                    my_open_id=my_open_id,
+                    user_names=user_names,
+                    cursor_floor=eff_floor_sec,
+                    cursor_floor_ms=eff_floor_ms,
+                    seen_message_ids=prev_seen,
+                )
+            except (RuntimeError, ValueError, TypeError, AttributeError, KeyError) as exc:
+                skipped_errors.append(f"{chat_name}: format error: {exc}")
+                continue
             total_messages += len(lines)
 
             if lines:
@@ -1932,6 +1957,7 @@ class FeishuConnector:
                                     doc_url=doc_url,
                                     modified_ts=modified,
                                     content=content,
+                                    save_baseline=False,
                                 )
                                 indexed_entries[ftoken]["snippet"] = snippet
                                 if md_body is not None:
@@ -1955,6 +1981,7 @@ class FeishuConnector:
                                         synced_files.append(rel)
                                 else:
                                     unchanged_skipped += 1
+                                self._save_doc_baseline(ftoken, content)
                                 doc_watermarks[ftoken] = modified or int(time.time())
                                 processed += 1
                         except RuntimeError as exc:
@@ -2117,6 +2144,7 @@ class FeishuConnector:
                         modified_ts=edit_ts,
                         content=content,
                         extra_meta_lines=[f"- space_id: `{space_id}`"],
+                        save_baseline=False,
                     )
                     if obj_token in indexed_entries:
                         indexed_entries[obj_token]["snippet"] = snippet
@@ -2140,6 +2168,7 @@ class FeishuConnector:
                             synced_files.append(rel)
                     else:
                         unchanged_skipped += 1
+                    self._save_doc_baseline(obj_token, content)
                     wiki_watermarks[obj_token] = edit_ts or int(time.time())
                     docs_synced += 1
             except RuntimeError as exc:
@@ -2217,11 +2246,12 @@ class FeishuConnector:
 
         Returns (transcript_text, retryable_not_ready, error_msg).
         """
+        safe_mtok = urllib.parse.quote(minute_token.strip(), safe="")
         # Preserve unit-test compatibility when only http_fn is mocked (bytes_http_fn untouched)
         if self._http_bytes is _default_http_bytes and self._http is not _default_http_json:
             try:
                 tr_data = self._api_get(
-                    f"/minutes/v1/minutes/{minute_token}/transcript",
+                    f"/minutes/v1/minutes/{safe_mtok}/transcript",
                     token,
                     {"need_speaker": "true", "need_timestamp": "true", "file_format": "txt"},
                 )
@@ -2233,7 +2263,7 @@ class FeishuConnector:
         qs = urllib.parse.urlencode(
             {"need_speaker": "true", "need_timestamp": "true", "file_format": "txt"}
         )
-        url = f"{FEISHU_API_BASE}/minutes/v1/minutes/{minute_token}/transcript?{qs}"
+        url = f"{FEISHU_API_BASE}/minutes/v1/minutes/{safe_mtok}/transcript?{qs}"
         try:
             raw_bytes = self._http_bytes(url, {"Authorization": f"Bearer {token}"})
         except urllib.error.HTTPError as exc:
@@ -2282,9 +2312,11 @@ class FeishuConnector:
     def sync_minute(self, minute_token: str, *, is_bootstrap: bool = False) -> dict[str, Any]:
         """Fetch a specific Feishu Minutes recording metadata & full transcript into inbox/."""
         clean_tok = minute_token.strip()
+        if not clean_tok or not re.fullmatch(r"[A-Za-z0-9_-]{4,128}", clean_tok):
+            raise ValueError(f"Invalid minute_token: {minute_token!r}")
         token = self.get_valid_user_token()
         my_open_id = str(self.load_tokens().get("open_id", "")).strip()
-        meta_data = self._api_get(f"/minutes/v1/minutes/{clean_tok}", token)
+        meta_data = self._api_get(f"/minutes/v1/minutes/{urllib.parse.quote(clean_tok, safe='')}", token)
         minute = meta_data.get("minute") or meta_data
         title = str(minute.get("title") or f"minute-{clean_tok}")
         owner_id = str(minute.get("owner_id", "")).strip()
@@ -2684,18 +2716,25 @@ class FeishuConnector:
                 replied_ids.append(msg_id)
                 replied_set.add(msg_id)
 
+        claimed_incoming: list[dict[str, Any]] = []
         if incoming or max_ts > cursor:
             def _save_dm(st: dict[str, Any]) -> None:
                 st["bot_dm_cursor"] = max(int(st.get("bot_dm_cursor", 0) or 0), max_ts)
                 existing_ids = list(st.get("replied_bot_dm_ids") or [])
-                for mid in replied_ids:
-                    if mid not in existing_ids:
+                existing_set = set(existing_ids)
+                for msg_item in incoming:
+                    mid = str(msg_item.get("message_id") or "")
+                    if mid and mid in existing_set:
+                        continue
+                    claimed_incoming.append(msg_item)
+                    if mid:
                         existing_ids.append(mid)
+                        existing_set.add(mid)
                 st["replied_bot_dm_ids"] = existing_ids[-500:]
 
             self.update_bot_dm_state(_save_dm)
 
-        return incoming
+        return claimed_incoming
 
     def sync_bot_dm(self) -> dict[str, Any]:
         """Pull unread user messages sent to the Better Me Feishu bot into inbox/ (when not handled in real time)."""
@@ -2913,13 +2952,12 @@ class FeishuConnector:
         else:
             obj_token = raw
 
-        if not obj_token:
-            return {"ok": False, "status": "invalid_arguments", "error": f"Could not parse doc token from {raw!r}"}
+        if not obj_token or not re.fullmatch(r"[A-Za-z0-9_-]{4,128}", obj_token):
+            return {"ok": False, "status": "invalid_arguments", "error": f"Invalid doc token: {raw!r}"}
 
-        raw_data = self._api_get(f"/docx/v1/documents/{obj_token}/raw_content", token)
+        raw_data = self._api_get(f"/docx/v1/documents/{urllib.parse.quote(obj_token, safe='')}/raw_content", token)
         content = str(raw_data.get("content", "")).strip()
-        if content:
-            self._save_doc_baseline(obj_token, content)
+        # Do NOT overwrite sync baseline during on-demand read_feishu_doc; background sync owns baseline diffs.
         return {"ok": True, "doc_token": obj_token, "title": title, "content": content[:18000]}
 
     def read_minute_for_pa(self, minute_token_or_url: str) -> dict[str, Any]:
@@ -2927,10 +2965,10 @@ class FeishuConnector:
         raw = minute_token_or_url.strip()
         tokens = extract_minute_tokens(raw)
         mtok = tokens[0] if tokens else raw
-        if not mtok:
-            return {"ok": False, "status": "invalid_arguments", "error": f"Could not parse minute_token from {raw!r}"}
+        if not mtok or not re.fullmatch(r"[A-Za-z0-9_-]{4,128}", mtok):
+            return {"ok": False, "status": "invalid_arguments", "error": f"Invalid minute_token: {raw!r}"}
         token = self.get_valid_user_token()
-        meta_data = self._api_get(f"/minutes/v1/minutes/{mtok}", token)
+        meta_data = self._api_get(f"/minutes/v1/minutes/{urllib.parse.quote(mtok, safe='')}", token)
         minute = meta_data.get("minute") or meta_data
         title = str(minute.get("title") or f"minute-{mtok}")
         transcript_text, retryable, err_msg = self._fetch_minute_transcript(mtok, token)
@@ -3290,17 +3328,26 @@ class FeishuConnector:
         if not self.is_configured():
             raise RuntimeError("FEISHU_APP_ID / FEISHU_APP_SECRET not configured.")
 
-        msg_queue: queue.Queue[dict[str, Any]] = queue.Queue()
+        msg_queue: queue.Queue[dict[str, Any] | None] = queue.Queue()
 
         def _worker() -> None:
             while True:
                 first = msg_queue.get()
+                if first is None:
+                    msg_queue.task_done()
+                    return
                 batch = [first]
+                stop_after = False
                 try:
                     # Coalesce rapid follow-up messages that arrived while Better Me was busy replying
                     while True:
                         try:
-                            batch.append(msg_queue.get_nowait())
+                            nxt = msg_queue.get_nowait()
+                            if nxt is None:
+                                stop_after = True
+                                msg_queue.task_done()
+                                break
+                            batch.append(nxt)
                         except queue.Empty:
                             break
                     merged = dict(batch[-1])
@@ -3311,8 +3358,11 @@ class FeishuConnector:
                 finally:
                     for _ in batch:
                         msg_queue.task_done()
+                if stop_after:
+                    return
 
-        threading.Thread(target=_worker, name="feishu-ws-worker", daemon=True).start()
+        worker_thread = threading.Thread(target=_worker, name="feishu-ws-worker", daemon=True)
+        worker_thread.start()
 
         def _on_p2_message(data: Any) -> None:
             try:
@@ -3347,4 +3397,8 @@ class FeishuConnector:
             event_handler=event_handler,
             log_level=lark.LogLevel.WARNING,
         )
-        ws_client.start()
+        try:
+            ws_client.start()
+        finally:
+            msg_queue.put(None)
+            worker_thread.join(timeout=2.0)

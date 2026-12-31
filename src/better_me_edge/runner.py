@@ -38,6 +38,11 @@ class EdgeRunner:
         self.notifier = notifier
         self.pocket_count: int = 0
         self.last_auth_error: str = ""
+        self._sync_lock = threading.Lock()
+        self._sse_lock = threading.Lock()
+        self._sse_thread: threading.Thread | None = None
+        self._sse_stop: threading.Event | None = None
+        self._auth_err_notified: bool = False
 
     def detect_self_identities(self) -> list[dict[str, str]]:
         identities: list[dict[str, str]] = []
@@ -125,13 +130,14 @@ class EdgeRunner:
         flush_agents: bool = False,
         git_backfill_commits: int = 0,
     ) -> dict[str, Any]:
-        collected = self.collect_once(
-            now_ts=now_ts,
-            flush_agents=flush_agents,
-            git_backfill_commits=git_backfill_commits,
-        )
-        flushed = self.flush_queue(now_ts=now_ts)
-        return {"collected": collected, "flushed": flushed}
+        with self._sync_lock:
+            collected = self.collect_once(
+                now_ts=now_ts,
+                flush_agents=flush_agents,
+                git_backfill_commits=git_backfill_commits,
+            )
+            flushed = self.flush_queue(now_ts=now_ts)
+            return {"collected": collected, "flushed": flushed}
 
     def start_notification_thread(
         self,
@@ -142,36 +148,51 @@ class EdgeRunner:
         if not self.config.is_paired or not self.config.enable_notifications:
             return None
 
-        last_eid = self.store.get_kv("last_sse_event_id", "")
+        with self._sse_lock:
+            if self._sse_thread is not None and self._sse_thread.is_alive():
+                return self._sse_thread
+            self._sse_stop = stop_event
+            self._auth_err_notified = False
+            last_eid = self.store.get_kv("last_sse_event_id", "")
 
-        def _handle_event(eid: str, ename: str, data: dict[str, Any]) -> None:
-            if eid and not eid.startswith("init_"):
-                self.store.set_kv("last_sse_event_id", eid)
-            if ename == "outbox_push":
-                title = str(data.get("title") or "Better Me 提醒")
-                body = str(data.get("body") or "")
-                self.notifier(title, body)
-            elif ename == "pocket_update":
-                self.pocket_count = int(data.get("on_next_chat_count") or 0)
-            if on_event is not None:
-                on_event(eid, ename, data)
+            def _handle_event(eid: str, ename: str, data: dict[str, Any]) -> None:
+                self._auth_err_notified = False
+                if eid and not eid.startswith("init_"):
+                    self.store.set_kv("last_sse_event_id", eid)
+                if ename == "outbox_push":
+                    title = str(data.get("title") or "Better Me 提醒")
+                    body = str(data.get("body") or "")
+                    self.notifier(title, body)
+                elif ename == "pocket_update":
+                    self.pocket_count = int(data.get("on_next_chat_count") or 0)
+                if on_event is not None:
+                    on_event(eid, ename, data)
 
-        def _on_auth_err(msg: str) -> None:
-            self.last_auth_error = msg
-            self.notifier("设备连接已失效", "请在 Better Me Edge 中重新配对 Brain。")
+            def _on_auth_err(msg: str) -> None:
+                self.last_auth_error = msg
+                if not self._auth_err_notified:
+                    self._auth_err_notified = True
+                    self.notifier("设备连接已失效", "请在 Better Me Edge 中重新配对 Brain。")
 
-        t = threading.Thread(
-            target=self.client.stream_events,
-            args=(_handle_event, stop_event),
-            kwargs={"initial_last_event_id": last_eid, "on_auth_error": _on_auth_err},
-            daemon=True,
-            name="edge-sse-stream",
-        )
-        t.start()
-        return t
+            t = threading.Thread(
+                target=self.client.stream_events,
+                args=(_handle_event, stop_event),
+                kwargs={"initial_last_event_id": last_eid, "on_auth_error": _on_auth_err},
+                daemon=True,
+                name="edge-sse-stream",
+            )
+            t.start()
+            self._sse_thread = t
+            return t
+
+    def ensure_notification_thread(self) -> threading.Thread | None:
+        """Start SSE notification thread dynamically after pairing if not already running."""
+        stop = self._sse_stop or threading.Event()
+        return self.start_notification_thread(stop)
 
     def run_forever(self, *, stop_event: threading.Event | None = None) -> None:
         stop = stop_event or threading.Event()
+        self._sse_stop = stop
         sse_thread = self.start_notification_thread(stop)
         interval = max(5, int(self.config.sync_interval_seconds))
         print(
@@ -181,6 +202,8 @@ class EdgeRunner:
         )
         try:
             while not stop.is_set():
+                if self.config.is_paired and (self._sse_thread is None or not self._sse_thread.is_alive()):
+                    sse_thread = self.start_notification_thread(stop)
                 try:
                     res = self.sync_once()
                     fl = res["flushed"]

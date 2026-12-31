@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from collections import deque
 import hashlib
+import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import re
@@ -102,7 +103,7 @@ class FeishuRelayCore:
         }
 
     def check_relay_secret(self, provided: str) -> None:
-        if self.relay_secret and provided.strip() != self.relay_secret:
+        if self.relay_secret and not hmac.compare_digest(provided.strip(), self.relay_secret):
             raise RelayAuthError("Invalid X-Relay-Secret header.")
 
     def get_tenant_token(self) -> str:
@@ -368,7 +369,24 @@ class FeishuRelayCore:
                     return {"ok": True, "open_id": open_id, "events": []}
                 cond.wait(timeout=remaining)
 
-    # ── Self-Only Bot DM & Image Resource Proxy ───────────────────────────
+    def requeue_events(self, open_id: str, events: list[dict[str, Any]]) -> None:
+        """Restore events back to the head of open_id's mailbox if writing the HTTP poll response failed."""
+        if not open_id or not events:
+            return
+        now = time.time()
+        with self._lock:
+            q = self._mailboxes.setdefault(open_id, deque(maxlen=self._max_queue_per_user))
+            for ev in reversed(events):
+                if len(q) < q.maxlen:
+                    q.appendleft((now, ev))
+            cond = self._get_condition(open_id)
+            cond.notify_all()
+
+    def notify_shutdown(self) -> None:
+        """Wake all blocked long-poll threads during server shutdown."""
+        with self._lock:
+            for cond in self._conditions.values():
+                cond.notify_all()
 
     def send_dm(
         self,
@@ -574,7 +592,10 @@ def serve_feishu_relay(
                     qs = parse_qs(parsed.query)
                     timeout = float((qs.get("timeout") or ["25"])[0])
                     res = core.poll_events(self._bearer_token(), timeout_sec=timeout)
-                    self._send_json(res)
+                    try:
+                        self._send_json(res)
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        core.requeue_events(str(res.get("open_id") or ""), list(res.get("events") or []))
                     return
 
                 if parsed.path == "/api/dm/image":
@@ -634,6 +655,7 @@ def serve_feishu_relay(
                 self._send_json({"error": str(exc)}, status=500)
 
     server = ThreadingHTTPServer((host, port), RelayHandler)
+    server.daemon_threads = True
     lan_ip = _detect_lan_ip()
     print(f"[better-me relay] listening on http://{host}:{port} (LAN: http://{lan_ip}:{port})", flush=True)
     print(f"[better-me relay] App ID: {config.feishu_app_id} | stateless mode (zero data stored)", flush=True)
@@ -649,4 +671,5 @@ def serve_feishu_relay(
     except KeyboardInterrupt:
         print("\n[better-me relay] stopped.")
     finally:
+        core.notify_shutdown()
         server.server_close()

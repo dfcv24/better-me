@@ -23,8 +23,8 @@ from better_me.workspace import Workspace
 
 _CHAT_LINE_RE = re.compile(
     r"^\s*-\s*\[(?P<ts>[^\]]+)\]\s*"
-    r"(?P<speaker>\*\*[^*]+\*\*|[^:：\n(（]+?)"
-    r"(?P<reply>\s*[\(（]回复[^\)）]+[\)）])?"
+    r"(?P<speaker>\*\*[^*]+\*\*|[^:：\n]+?)"
+    r"(?P<reply>\s*[\(（]回复[^\n]+?[\)）])?"
     r"\s*[:：]\s*(?P<text>.*)$"
 )
 

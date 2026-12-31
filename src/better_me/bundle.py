@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import io
 import json
+import os
 from pathlib import Path
 import stat
 from typing import Any
+import uuid
 import zipfile
 
 from better_me.workspace import Workspace, utc_now_iso
@@ -21,7 +23,7 @@ _EXPORT_INCLUDE_DIRS = ("memory", "archive", "outputs", "outbox", "inbox", "tele
 _EXPORT_SAFE_STATE_FILES = (
     ".state/feishu_tokens.json",
     ".state/edge_identities.json",
-    ".state/memory_format_version.json",
+    ".state/memory_migration.json",
 )
 
 
@@ -30,13 +32,12 @@ class BundleSecurityError(ValueError):
 
 
 def _is_allowed_bundle_rel(rel_posix: str) -> bool:
-    clean = rel_posix.strip().lstrip("/")
-    if not clean or clean.startswith("/") or "\\" in clean:
+    if not rel_posix or rel_posix != rel_posix.strip() or rel_posix.startswith("/") or "\\" in rel_posix:
         return False
-    parts = Path(clean).parts
+    parts = Path(rel_posix).parts
     if not parts or ".." in parts or "." in parts:
         return False
-    if clean in _EXPORT_INCLUDE_FILES or clean in _EXPORT_SAFE_STATE_FILES:
+    if rel_posix in _EXPORT_INCLUDE_FILES or rel_posix in _EXPORT_SAFE_STATE_FILES:
         return True
     if parts[0] in _EXPORT_INCLUDE_DIRS and len(parts) >= 2:
         return True
@@ -114,6 +115,7 @@ def import_workspace_bundle(
             raise BundleSecurityError(f"Bundle contains too many entries (>{_MAX_BUNDLE_FILES})")
 
         total_size = 0
+        seen_names: set[str] = set()
         validated: list[tuple[zipfile.ZipInfo, Path, str]] = []
         for info in infos:
             if info.is_dir():
@@ -130,11 +132,17 @@ def import_workspace_bundle(
             if not _is_allowed_bundle_rel(fname):
                 raise BundleSecurityError(f"Disallowed or unsafe path in bundle: {fname!r}")
 
+            if fname in seen_names:
+                raise BundleSecurityError(f"Duplicate entry in bundle: {fname!r}")
+            seen_names.add(fname)
+
             target = (ws_root / fname).resolve()
             try:
                 target.relative_to(ws_root)
             except ValueError as exc:
                 raise BundleSecurityError(f"Path traversal detected: {fname!r}") from exc
+            if target.is_dir():
+                raise BundleSecurityError(f"Bundle entry collides with existing directory: {fname!r}")
 
             total_size += max(0, int(info.file_size))
             if total_size > _MAX_BUNDLE_EXPANDED_BYTES:
@@ -144,15 +152,43 @@ def import_workspace_bundle(
         if not validated:
             raise BundleSecurityError("Bundle contains no importable workspace files")
 
+        # Stream-read all entries with real decompressed byte accounting before mutating workspace (defeats forged-header zip bombs)
+        actual_total = 0
+        extracted_blobs: list[tuple[Path, str, bytes]] = []
+        for info, target, rel in validated:
+            chunks: list[bytes] = []
+            with zf.open(info, "r") as zfh:
+                while True:
+                    chunk = zfh.read(65536)
+                    if not chunk:
+                        break
+                    actual_total += len(chunk)
+                    if actual_total > _MAX_BUNDLE_EXPANDED_BYTES:
+                        raise BundleSecurityError("Actual expanded bundle size exceeds safety limit")
+                    chunks.append(chunk)
+            extracted_blobs.append((target, rel, b"".join(chunks)))
+
         workspace.snapshot("pre-bundle-import")
 
         imported: list[str] = []
-        for info, target, rel in validated:
+        for target, rel, data in extracted_blobs:
             target.parent.mkdir(parents=True, exist_ok=True)
-            data = zf.read(info.filename)
-            tmp = target.with_name(f".{target.name}.import_tmp")
-            tmp.write_bytes(data)
-            tmp.replace(target)
+            tmp = target.with_name(f".{target.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.import_tmp")
+            file_mode = 0o600 if rel.startswith(".state/") else 0o644
+            try:
+                fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, file_mode)
+                try:
+                    with os.fdopen(fd, "wb") as fh:
+                        fh.write(data)
+                except Exception:
+                    raise
+                os.replace(tmp, target)
+            finally:
+                if tmp.exists():
+                    try:
+                        tmp.unlink()
+                    except OSError:
+                        pass
             imported.append(rel)
 
     snap = workspace.snapshot(f"import bundle: {len(imported)} file(s)")

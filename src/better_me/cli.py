@@ -110,10 +110,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p_brn.add_argument("--poll-sec", type=int, default=3)
     brn_sub = p_brn.add_subparsers(dest="brain_cmd", required=False)
     p_brn_srv = brn_sub.add_parser("serve", help="Start Better Me Brain foreground service.")
-    p_brn_srv.add_argument("--host", default=None)
-    p_brn_srv.add_argument("--port", type=int, default=None)
-    p_brn_srv.add_argument("--wake-every-min", type=int, default=60)
-    p_brn_srv.add_argument("--poll-sec", type=int, default=3)
+    p_brn_srv.add_argument("--host", default=argparse.SUPPRESS)
+    p_brn_srv.add_argument("--port", type=int, default=argparse.SUPPRESS)
+    p_brn_srv.add_argument("--wake-every-min", type=int, default=argparse.SUPPRESS)
+    p_brn_srv.add_argument("--poll-sec", type=int, default=argparse.SUPPRESS)
     p_brn_pair = brn_sub.add_parser("pair", help="Generate a 5-minute one-time pairing code for a new Edge device.")
     p_brn_pair.add_argument("--ttl", type=int, default=300, help="Pairing code TTL in seconds (default 300).")
     p_brn_pair.add_argument("--url", default="", help="Optional reachable Brain URL to embed in bm://pair?... URI.")
@@ -136,8 +136,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_svc_inst.add_argument("--no-relay", action="store_true", help="Skip installing local Feishu relay service.")
     p_svc_inst.add_argument("--relay-host", default="0.0.0.0")
     p_svc_inst.add_argument("--relay-port", type=int, default=8780)
-    p_svc_inst.add_argument("--brain-host", default="127.0.0.1")
-    p_svc_inst.add_argument("--brain-port", type=int, default=8790)
+    p_svc_inst.add_argument("--brain-host", default=None)
+    p_svc_inst.add_argument("--brain-port", type=int, default=None)
     p_svc_inst.add_argument("--wake-every-min", type=int, default=60)
     p_svc_inst.add_argument("--poll-sec", type=int, default=3)
     p_svc_inst.add_argument("--no-macos-notify", action="store_true")
@@ -510,6 +510,7 @@ def main(argv: list[str] | None = None) -> int:
             enable_brain_api=True,
             brain_host=args.host or config.brain_api_host,
             brain_port=args.port if args.port is not None else config.brain_api_port,
+            env_file=Path(args.env_file) if args.env_file else None,
         )
         return 0
 
@@ -541,8 +542,8 @@ def main(argv: list[str] | None = None) -> int:
                 with_relay=with_relay,
                 relay_host=args.relay_host,
                 relay_port=args.relay_port,
-                brain_host=args.brain_host,
-                brain_port=args.brain_port,
+                brain_host=args.brain_host or config.brain_api_host,
+                brain_port=args.brain_port if args.brain_port is not None else config.brain_api_port,
                 wake_every_min=args.wake_every_min,
                 poll_sec=args.poll_sec,
                 macos_notify=not args.no_macos_notify,

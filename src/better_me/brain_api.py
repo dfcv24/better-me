@@ -8,6 +8,7 @@ and push structured observations here; Brain remains the sole writer to workspac
 from __future__ import annotations
 
 from collections import Counter, deque
+from contextlib import closing
 from datetime import datetime, timezone
 import gzip
 import hashlib
@@ -32,6 +33,7 @@ from better_me.engine import BetterMeEngine
 from better_me.guard import PermissionDeniedError, check_privacy_for_model, safe_resolve
 from better_me.index import TimelineIndex
 from better_me.ingest import ingest_text, parse_frontmatter, record_user_feedback
+from better_me.llm import LLMError
 from better_me.people import PeopleGraph
 from better_me.setup_ui import SETUP_HTML, SetupController
 from better_me.workspace import OutboxItem, Workspace, atomic_write_text, utc_now_iso
@@ -386,6 +388,16 @@ class DeviceRegistry:
             atomic_write_text(self.devices_path, json.dumps(store, ensure_ascii=False, indent=2))
             return True
 
+    def is_device_revoked(self, device_id: str) -> bool:
+        store = self._read_json(self.devices_path, {"brain_id": "", "devices": {}})
+        devices = store.get("devices")
+        if not isinstance(devices, dict):
+            return True
+        rec = devices.get(device_id)
+        if not isinstance(rec, dict):
+            return True
+        return bool(rec.get("revoked"))
+
     def has_recently_active_device(self, *, within_seconds: int) -> bool:
         if within_seconds <= 0:
             return False
@@ -414,26 +426,27 @@ class MessageDedupStore:
         return conn
 
     def _init_db(self) -> None:
-        with self._lock, self._connect() as conn:
-            conn.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS seen_messages (
-                    dedup_key TEXT PRIMARY KEY,
-                    channel TEXT NOT NULL,
-                    chat_id TEXT NOT NULL,
-                    created_at TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS seen_events (
-                    event_id TEXT PRIMARY KEY,
-                    inbox_path TEXT NOT NULL,
-                    created_at TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS pending_policy_samples (
-                    policy_key TEXT PRIMARY KEY,
-                    sampled_at REAL NOT NULL
-                );
-                """
-            )
+        with self._lock, closing(self._connect()) as conn:
+            with conn:
+                conn.executescript(
+                    """
+                    CREATE TABLE IF NOT EXISTS seen_messages (
+                        dedup_key TEXT PRIMARY KEY,
+                        channel TEXT NOT NULL,
+                        chat_id TEXT NOT NULL,
+                        created_at TEXT NOT NULL
+                    );
+                    CREATE TABLE IF NOT EXISTS seen_events (
+                        event_id TEXT PRIMARY KEY,
+                        inbox_path TEXT NOT NULL,
+                        created_at TEXT NOT NULL
+                    );
+                    CREATE TABLE IF NOT EXISTS pending_policy_samples (
+                        policy_key TEXT PRIMARY KEY,
+                        sampled_at REAL NOT NULL
+                    );
+                    """
+                )
 
     @staticmethod
     def message_dedup_key(channel: str, chat_id: str, msg: dict[str, Any]) -> str:
@@ -458,30 +471,32 @@ class MessageDedupStore:
         now_iso = utc_now_iso()
         new_msgs: list[dict[str, Any]] = []
         dup_cnt = 0
-        with self._lock, self._connect() as conn:
-            for msg in messages:
-                dkey = self.message_dedup_key(channel, chat_id, msg)
-                cur = conn.execute(
-                    "INSERT OR IGNORE INTO seen_messages(dedup_key, channel, chat_id, created_at) VALUES (?, ?, ?, ?)",
-                    (dkey, channel, chat_id, now_iso),
-                )
-                if cur.rowcount == 1:
-                    new_msgs.append(msg)
-                else:
-                    dup_cnt += 1
+        with self._lock, closing(self._connect()) as conn:
+            with conn:
+                for msg in messages:
+                    dkey = self.message_dedup_key(channel, chat_id, msg)
+                    cur = conn.execute(
+                        "INSERT OR IGNORE INTO seen_messages(dedup_key, channel, chat_id, created_at) VALUES (?, ?, ?, ?)",
+                        (dkey, channel, chat_id, now_iso),
+                    )
+                    if cur.rowcount == 1:
+                        new_msgs.append(msg)
+                    else:
+                        dup_cnt += 1
         return new_msgs, dup_cnt
 
     def lookup_event(self, event_id: str) -> str | None:
-        with self._lock, self._connect() as conn:
+        with self._lock, closing(self._connect()) as conn:
             row = conn.execute("SELECT inbox_path FROM seen_events WHERE event_id = ?", (event_id,)).fetchone()
             return str(row[0]) if row else None
 
     def record_event(self, event_id: str, inbox_path: str) -> None:
-        with self._lock, self._connect() as conn:
-            conn.execute(
-                "INSERT OR IGNORE INTO seen_events(event_id, inbox_path, created_at) VALUES (?, ?, ?)",
-                (event_id, inbox_path, utc_now_iso()),
-            )
+        with self._lock, closing(self._connect()) as conn:
+            with conn:
+                conn.execute(
+                    "INSERT OR IGNORE INTO seen_events(event_id, inbox_path, created_at) VALUES (?, ?, ?)",
+                    (event_id, inbox_path, utc_now_iso()),
+                )
 
     def is_sample_on_cooldown(
         self,
@@ -492,7 +507,7 @@ class MessageDedupStore:
     ) -> bool:
         pkey = f"{channel}:{chat_id}"
         now_ts = time.time()
-        with self._lock, self._connect() as conn:
+        with self._lock, closing(self._connect()) as conn:
             row = conn.execute(
                 "SELECT sampled_at FROM pending_policy_samples WHERE policy_key = ?",
                 (pkey,),
@@ -503,11 +518,12 @@ class MessageDedupStore:
 
     def mark_sample_sent(self, channel: str, chat_id: str) -> None:
         pkey = f"{channel}:{chat_id}"
-        with self._lock, self._connect() as conn:
-            conn.execute(
-                "INSERT OR REPLACE INTO pending_policy_samples(policy_key, sampled_at) VALUES (?, ?)",
-                (pkey, time.time()),
-            )
+        with self._lock, closing(self._connect()) as conn:
+            with conn:
+                conn.execute(
+                    "INSERT OR REPLACE INTO pending_policy_samples(policy_key, sampled_at) VALUES (?, ?)",
+                    (pkey, time.time()),
+                )
 
 
 class EdgeStreamBroker:
@@ -523,6 +539,19 @@ class EdgeStreamBroker:
     def _next_event_id(self) -> str:
         self._seq += 1
         return f"{int(time.time())}_{self._seq}"
+
+    def current_cursor_id(self) -> str:
+        with self._lock:
+            return f"cursor_{self._seq}"
+
+    @staticmethod
+    def _event_seq(eid: str) -> int | None:
+        if "_" not in eid:
+            return None
+        try:
+            return int(eid.rsplit("_", 1)[1])
+        except ValueError:
+            return None
 
     def active_device_ids(self) -> list[str]:
         with self._lock:
@@ -542,12 +571,20 @@ class EdgeStreamBroker:
                 return q, []
             self._subscribers.setdefault(device_id, set()).add(q)
             if last_event_id:
-                seen_anchor = False
-                for ev in self._history:
-                    if seen_anchor:
-                        replay.append(ev)
-                    elif ev[0] == last_event_id:
-                        seen_anchor = True
+                if last_event_id.startswith("cursor_"):
+                    anchor_seq = self._event_seq(last_event_id)
+                    if anchor_seq is not None:
+                        for ev in self._history:
+                            ev_seq = self._event_seq(ev[0])
+                            if ev_seq is not None and ev_seq > anchor_seq:
+                                replay.append(ev)
+                else:
+                    seen_anchor = False
+                    for ev in self._history:
+                        if seen_anchor:
+                            replay.append(ev)
+                        elif ev[0] == last_event_id:
+                            seen_anchor = True
         return q, replay
 
     def unsubscribe(
@@ -561,6 +598,21 @@ class EdgeStreamBroker:
                 qset.discard(q)
                 if not qset:
                     self._subscribers.pop(device_id, None)
+
+    def disconnect_device(self, device_id: str) -> None:
+        """Immediately terminate all active SSE streams for a revoked device."""
+        with self._lock:
+            qset = self._subscribers.pop(device_id, None) or set()
+            for q in list(qset):
+                while True:
+                    try:
+                        q.get_nowait()
+                    except queue.Empty:
+                        break
+                try:
+                    q.put_nowait(None)
+                except queue.Full:
+                    pass
 
     def publish(
         self,
@@ -598,6 +650,11 @@ class EdgeStreamBroker:
             self._closed = True
             for qset in self._subscribers.values():
                 for q in list(qset):
+                    while True:
+                        try:
+                            q.get_nowait()
+                        except queue.Empty:
+                            break
                     try:
                         q.put_nowait(None)
                     except queue.Full:
@@ -729,6 +786,7 @@ class BrainAPIService:
         config: Config,
         *,
         on_wakeup: Callable[[], None] | None = None,
+        on_config_saved: Callable[[], None] | None = None,
         engine_factory: Callable[[], BetterMeEngine] | None = None,
         router: NotificationRouter | None = None,
         env_file: Path | None = None,
@@ -745,18 +803,31 @@ class BrainAPIService:
             policy=config.notify_policy,
             fallback_minutes=config.edge_fallback_minutes,
         )
+        self._external_on_config_saved = on_config_saved
         self.setup = SetupController(
             workspace,
             config,
             self.registry,
             env_file=env_file,
             listen_port=config.brain_api_port,
+            on_config_saved=self._handle_config_saved,
+            on_device_revoked=self.broker.disconnect_device,
         )
         self.on_wakeup = on_wakeup
         self._engine_factory = engine_factory
         self._chat_engine: BetterMeEngine | None = None
         self._chat_lock = threading.Lock()
         self._last_wake_at: str = ""
+
+    def _handle_config_saved(self) -> None:
+        new_cfg = self.setup.current_config()
+        self.config = new_cfg
+        self.router.policy = new_cfg.notify_policy
+        self.router.fallback_minutes = new_cfg.edge_fallback_minutes
+        with self._chat_lock:
+            self._chat_engine = None
+        if self._external_on_config_saved is not None:
+            self._external_on_config_saved()
 
     def set_last_wake_at(self, iso_ts: str) -> None:
         self._last_wake_at = iso_ts
@@ -1182,9 +1253,13 @@ class BrainAPIService:
 
         before_pocket_ids = {it.id for it in self._list_pocket_items()}
         now_iso = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
-        with self._chat_lock:
-            engine = self._get_chat_engine()
-            res = engine.chat(req["text"], channel=f"edge:{did or 'unknown'}", current_time=now_iso)
+        try:
+            with self._chat_lock:
+                engine = self._get_chat_engine()
+                res = engine.chat(req["text"], channel=f"edge:{did or 'unknown'}", current_time=now_iso)
+        except (LLMError, ValueError, RuntimeError) as exc:
+            safe_err, _ = redact_secrets(str(exc))
+            return HTTPStatus.BAD_GATEWAY, {"error": safe_err[:300]}
         after_pocket_ids = {it.id for it in self._list_pocket_items()}
         consumed = sorted(before_pocket_ids - after_pocket_ids)
         if len(after_pocket_ids) != len(before_pocket_ids):
@@ -1223,6 +1298,8 @@ class BrainAPIService:
             )
         except FileNotFoundError:
             return HTTPStatus.NOT_FOUND, {"error": f"Outbox item not found: {item_id!r}"}
+        except (PermissionDeniedError, ValueError) as exc:
+            return HTTPStatus.BAD_REQUEST, {"error": str(exc)}
 
         self.router.broadcast_resolved(item_id, resolved_by_device=did)
         self.router.broadcast_pocket_count(len(self._list_pocket_items()))
@@ -1263,14 +1340,21 @@ class BrainAPIService:
         safe_hits: list[dict[str, Any]] = []
         for h in hits:
             snippet, _ = redact_secrets(str(h.get("snippet") or ""))
+            start_line = int(h.get("start_line") or h.get("line") or 1)
+            end_line = int(h.get("end_line") or start_line)
+            lr = str(h.get("line_range") or "")
+            if "-" in lr:
+                p1, p2 = lr.split("-", 1)
+                if p1.isdigit() and p2.isdigit():
+                    start_line, end_line = int(p1), int(p2)
             safe_hits.append(
                 {
                     "path": str(h.get("path") or ""),
                     "source": str(h.get("source") or ""),
                     "actor": str(h.get("actor") or ""),
-                    "timestamp": str(h.get("timestamp") or ""),
-                    "start_line": int(h.get("start_line") or 1),
-                    "end_line": int(h.get("end_line") or 1),
+                    "timestamp": str(h.get("timestamp") or h.get("date") or ""),
+                    "start_line": start_line,
+                    "end_line": end_line,
                     "snippet": snippet,
                 }
             )
@@ -1389,7 +1473,9 @@ def _read_bounded_json_body(handler: BaseHTTPRequestHandler) -> tuple[int | None
 
 def _format_sse_frame(event_id: str, event_name: str, data: dict[str, Any]) -> bytes:
     payload = json.dumps(data, ensure_ascii=False)
-    return f"id: {event_id}\nevent: {event_name}\ndata: {payload}\n\n".encode("utf-8")
+    if event_id:
+        return f"id: {event_id}\nevent: {event_name}\ndata: {payload}\n\n".encode("utf-8")
+    return f"event: {event_name}\ndata: {payload}\n\n".encode("utf-8")
 
 
 class BrainAPIServer:
@@ -1465,11 +1551,23 @@ class BrainAPIServer:
             def _require_device(self) -> dict[str, Any] | None:
                 dev = svc.registry.authenticate(self._extract_bearer())
                 if dev is None:
+                    self.close_connection = True
                     self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Invalid or revoked device token"})
                     return None
                 return dev
 
             def do_GET(self) -> None:  # noqa: N802
+                try:
+                    self._handle_get()
+                except Exception as exc:  # noqa: BLE001
+                    self.close_connection = True
+                    safe_err, _ = redact_secrets(str(exc))
+                    try:
+                        self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": safe_err[:240]})
+                    except OSError:
+                        pass
+
+            def _handle_get(self) -> None:
                 path = urlparse(self.path).path.rstrip("/") or "/"
                 if path in ("/", "/setup"):
                     self._send_html(SETUP_HTML)
@@ -1497,17 +1595,20 @@ class BrainAPIServer:
                     did = str(dev["device_id"])
                     svc.registry.touch_device(did)
                     last_eid = (self.headers.get("Last-Event-ID") or "").strip()
+                    cursor_id = svc.broker.current_cursor_id()
                     q, replay = svc.broker.subscribe(did, last_event_id=last_eid)
+                    self.close_connection = True
                     self.send_response(int(HTTPStatus.OK))
                     self.send_header("Content-Type", "text/event-stream; charset=utf-8")
                     self.send_header("Cache-Control", "no-cache")
-                    self.send_header("Connection", "keep-alive")
+                    self.send_header("Connection", "close")
                     self.send_header("X-BetterMe-Protocol", str(PROTOCOL_VERSION))
                     self.end_headers()
                     try:
-                        # Emit initial pocket count + any replayed events since Last-Event-ID
+                        # Emit initial pocket count using a replayable cursor anchor (never clobber an existing Last-Event-ID)
+                        init_eid = "" if last_eid else cursor_id
                         init_frame = _format_sse_frame(
-                            f"init_{int(time.time())}",
+                            init_eid,
                             "pocket_update",
                             {"on_next_chat_count": len(svc._list_pocket_items())},
                         )
@@ -1520,11 +1621,15 @@ class BrainAPIServer:
                             try:
                                 item = q.get(timeout=hb_sec)
                             except queue.Empty:
+                                if svc.registry.is_device_revoked(did):
+                                    break
                                 self.wfile.write(b": ping\n\n")
                                 self.wfile.flush()
                                 svc.registry.touch_device(did)
                                 continue
                             if item is None:
+                                break
+                            if svc.registry.is_device_revoked(did):
                                 break
                             eid, ev_name, ev_data = item
                             self.wfile.write(_format_sse_frame(eid, ev_name, ev_data))
@@ -1538,6 +1643,17 @@ class BrainAPIServer:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown endpoint: {path}"})
 
             def do_POST(self) -> None:  # noqa: N802
+                try:
+                    self._handle_post()
+                except Exception as exc:  # noqa: BLE001
+                    self.close_connection = True
+                    safe_err, _ = redact_secrets(str(exc))
+                    try:
+                        self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": safe_err[:240]})
+                    except OSError:
+                        pass
+
+            def _handle_post(self) -> None:
                 path = urlparse(self.path).path.rstrip("/") or "/"
 
                 # Setup & Pairing Web UI API

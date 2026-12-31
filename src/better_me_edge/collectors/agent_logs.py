@@ -355,7 +355,19 @@ class AgentLogsCollector:
         title_prefix = f"{proj_name}: " if proj_name else ""
         title = f"{title_prefix}{user_title_hint or f'{tool_label} 会话'}"[:120]
         redacted_title, _ = redact_secrets(title)
-        return redacted_md, redacted_title, all_actions[:25]
+        redacted_actions = [redact_secrets(a)[0] for a in all_actions[:25]]
+        return redacted_md, redacted_title, redacted_actions
+
+    def _pick_stricter_project_path(self, current: str, candidate: str) -> str:
+        """Apply strictest-policy-wins (ignore > local_only > normal) across all paths seen in a session."""
+        if not candidate:
+            return current
+        if not current:
+            return candidate
+        rank = {"normal": 0, "local_only": 1, "ignore": 2}
+        cur_rank = rank.get(self.config.resolve_project_policy(current), 0)
+        cand_rank = rank.get(self.config.resolve_project_policy(candidate), 0)
+        return candidate if cand_rank > cur_rank else current
 
     def _should_flush_draft(self, draft: dict[str, Any], *, now_ts: float, flush_all: bool) -> bool:
         if flush_all:
@@ -402,12 +414,13 @@ class AgentLogsCollector:
 
             read_offset = committed_offset
             entries: list[dict[str, Any]] = []
-            project_path = ""
+            proj_kv_key = f"agent_project:{file_path_str}"
+            project_path = self.store.get_kv(proj_kv_key, "")
             last_activity = mtime
             if draft is not None and draft.get("file_id") == fid and int(draft.get("pending_offset") or 0) >= committed_offset:
                 read_offset = int(draft["pending_offset"])
                 entries = list(draft.get("entries") or [])
-                project_path = str(draft.get("project_path") or "")
+                project_path = self._pick_stricter_project_path(project_path, str(draft.get("project_path") or ""))
                 last_activity = float(draft.get("last_activity_ts") or mtime)
 
             if size <= read_offset:
@@ -437,12 +450,15 @@ class AgentLogsCollector:
                         if not isinstance(obj, dict):
                             continue
                         entry, hint = self._parse_line(tool_name, obj)
-                        if hint and not project_path:
-                            project_path = hint
+                        if hint:
+                            project_path = self._pick_stricter_project_path(project_path, hint)
                         if entry is not None:
                             new_entries.append(entry)
             except OSError:
                 continue
+
+            if project_path:
+                self.store.set_kv(proj_kv_key, project_path)
 
             if new_offset > read_offset:
                 if new_entries:

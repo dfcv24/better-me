@@ -756,13 +756,26 @@ class ToolExecutor:
         path = safe_resolve(self.workspace.root, rel_path)
         if not path.is_file():
             raise FileNotFoundError(f"File not found: {rel_path}")
-        raw = path.read_text(encoding="utf-8")
         norm_rel = path.relative_to(self.workspace.root).as_posix()
-        self._seen_hashes[norm_rel] = self.workspace.file_sha256(norm_rel)
+        if not self.config.is_local_model and norm_rel in (
+            "memory/people/entities.jsonl",
+            "memory/people/relations.jsonl",
+            "memory/people/merge_candidates.jsonl",
+        ):
+            return {
+                "ok": False,
+                "status": "privacy_blocked",
+                "content": (
+                    f"[PRIVACY BLOCKED] Direct raw read of {norm_rel!r} is disabled for cloud models "
+                    "to enforce per-person local_only filtering. Use lookup_person / query_network instead."
+                ),
+            }
+        raw = path.read_text(encoding="utf-8")
         meta, _ = parse_frontmatter(raw)
         privacy = check_privacy_for_model(meta, is_local_model=self.config.is_local_model, rel_path=rel_path)
         if not privacy.allowed:
             return {"ok": False, "status": "privacy_blocked", "content": privacy.redacted_notice}
+        self._seen_hashes[norm_rel] = self.workspace.file_sha256(norm_rel)
 
         lines = raw.splitlines()
         total_lines = len(lines)
@@ -853,6 +866,10 @@ class ToolExecutor:
                     ),
                 }
             current = target.read_text(encoding="utf-8")
+            meta, _ = parse_frontmatter(current)
+            privacy = check_privacy_for_model(meta, is_local_model=self.config.is_local_model, rel_path=norm_rel)
+            if not privacy.allowed:
+                return {"ok": False, "status": "privacy_blocked", "content": privacy.redacted_notice}
             occurrences = current.count(old_text)
             if occurrences == 0:
                 return {"ok": False, "status": "target_not_found", "error": "old_text not found in file."}
@@ -1496,7 +1513,15 @@ class ToolExecutor:
             confidence=confidence,
             last_contact_at=last_contact_at,
             replace_lists=replace_lists,
+            is_local_model=self.config.is_local_model,
         )
+        privacy = check_privacy_for_model(
+            {"sensitivity": ent.sensitivity},
+            is_local_model=self.config.is_local_model,
+            rel_path=f"memory/people/{ent.id}",
+        )
+        if not privacy.allowed:
+            return {"ok": False, "status": "privacy_blocked", "content": privacy.redacted_notice}
         return {
             "ok": True,
             "status": "created" if created else "updated",
@@ -1543,6 +1568,7 @@ class ToolExecutor:
             keep_person_id=keep_person_id,
             merge_person_id=merge_person_id,
             reason=reason,
+            is_local_model=self.config.is_local_model,
         )
         return {"ok": True, "status": "merged", **self._sanitize_dict_strings(res)}
 
@@ -1560,6 +1586,7 @@ class ToolExecutor:
             right_person_id=right_person_id,
             decision=decision,
             reason=reason,
+            is_local_model=self.config.is_local_model,
         )
         return self._sanitize_dict_strings(res)
 

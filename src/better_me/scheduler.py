@@ -152,6 +152,15 @@ def deliver_due_outbox(
     notification_router: Any | None = None,
 ) -> list[dict[str, Any]]:
     """Deliver pending outbox items whose scheduled time has arrived via active Edge devices and/or external channels."""
+    # When Brain's NotificationRouter is active and NO Edge is currently connected AND external fallback
+    # is suppressed (edge_only or still within edge_then_fallback grace period), keep items pending so
+    # they are delivered cleanly once an Edge reconnects or the fallback window expires.
+    if notification_router is not None:
+        has_online_edge = bool(notification_router.broker.active_device_ids())
+        can_fallback = bool(notification_router.should_deliver_external(edge_notified_devices=[]))
+        if not has_online_edge and not can_fallback:
+            return []
+
     # Atomically claim due items under outbox lock so concurrent delivery threads never double-send
     with workspace.file_lock("outbox"):
         due = workspace.due_outbox_items(now=now)
@@ -826,6 +835,7 @@ def run_daemon(
     enable_brain_api: bool = False,
     brain_host: str | None = None,
     brain_port: int | None = None,
+    env_file: Path | None = None,
 ) -> None:
     """Platform-agnostic daemon: real-time event processing + 10m sync-and-digest + periodic heartbeat."""
     workspace.init()
@@ -870,6 +880,7 @@ def run_daemon(
     brain_server = None
     brain_service = None
     notification_router = None
+    config_reload_event = threading.Event()
     if enable_brain_api:
         from better_me.brain_api import BrainAPIServer, BrainAPIService
 
@@ -877,6 +888,8 @@ def run_daemon(
             workspace,
             config,
             on_wakeup=realtime_wake_event.set,
+            on_config_saved=lambda: (config_reload_event.set(), realtime_wake_event.set()),
+            env_file=env_file,
         )
         notification_router = brain_service.router
         bind_host = brain_host or config.brain_api_host
@@ -914,7 +927,35 @@ def run_daemon(
         notification_router=notification_router,
     )
 
-    bg_engine = BetterMeEngine(workspace, config)
+    bg_engine: BetterMeEngine | None = None
+    _missing_llm_warned = False
+
+    def _get_bg_engine() -> BetterMeEngine | None:
+        nonlocal bg_engine, config, _missing_llm_warned
+        if config_reload_event.is_set() and brain_service is not None:
+            config_reload_event.clear()
+            config = brain_service.setup.current_config()
+            bg_engine = None
+            _missing_llm_warned = False
+        if bg_engine is not None:
+            return bg_engine
+        try:
+            bg_engine = BetterMeEngine(workspace, config)
+            _missing_llm_warned = False
+            return bg_engine
+        except ValueError as exc:
+            if not enable_brain_api:
+                raise
+            if not _missing_llm_warned:
+                _missing_llm_warned = True
+                print(
+                    f"[better-me brain] LLM not configured yet ({exc}); "
+                    "Setup UI stays online — configure your model & API key in /setup to start background digestion.",
+                    flush=True,
+                )
+            return None
+
+    _get_bg_engine()
     last_wake = time.monotonic()
     last_sync = 0.0
     stalled_inbox_sig: tuple[str, ...] = ()
@@ -933,12 +974,14 @@ def run_daemon(
             now_mono = time.monotonic()
 
             # 0. One-time silent memory format migration when CURRENT_MEMORY_FORMAT_VERSION advances
+            active_engine = _get_bg_engine()
             if (
-                not memory_migrated
+                active_engine is not None
+                and not memory_migrated
                 and (now_mono - last_migration_attempt) >= source_sync_sec
                 and len(workspace.list_inbox()) <= 10
             ):
-                mig_res = maybe_migrate_memory_format(workspace, bg_engine, non_blocking_lock=True)
+                mig_res = maybe_migrate_memory_format(workspace, active_engine, non_blocking_lock=True)
                 if mig_res["action"] in ("noop", "stamped_empty", "stamped_already_done", "migrated"):
                     memory_migrated = True
                     if mig_res["action"] == "migrated":
@@ -955,11 +998,11 @@ def run_daemon(
                 stalled_inbox_sig = ()
                 digest_error_state["next_retry_mono"] = 0.0
 
-            if realtime_wake_event.is_set() or wake_signal_triggered:
+            if (realtime_wake_event.is_set() or wake_signal_triggered) and active_engine is not None:
                 realtime_wake_event.clear()
                 did_wake, stalled_inbox_sig = _drain_pending_digest(
                     workspace,
-                    bg_engine,
+                    active_engine,
                     trigger_inbox="inbox_event",
                     trigger_chat="chat_digest",
                     stalled_inbox_sig=stalled_inbox_sig,
@@ -975,6 +1018,8 @@ def run_daemon(
                     if brain_service is not None:
                         brain_service.set_last_wake_at(utc_now_iso())
                         brain_service.router.broadcast_pocket_count(len(brain_service._list_pocket_items()))
+            elif realtime_wake_event.is_set():
+                realtime_wake_event.clear()
 
             # 2. Timed pull (every 10m) -> sync fresh real-time messages first, then digest (fast-lane preempts bootstrap)
             now_mono = time.monotonic()
@@ -1017,10 +1062,11 @@ def run_daemon(
                         print(f"[{conn.name} sync] error: {exc}", flush=True)
                 last_sync = time.monotonic()
 
-                if time.monotonic() >= float(digest_error_state.get("next_retry_mono", 0.0)):
+                active_engine = _get_bg_engine()
+                if active_engine is not None and time.monotonic() >= float(digest_error_state.get("next_retry_mono", 0.0)):
                     did_wake, stalled_inbox_sig = _drain_pending_digest(
                         workspace,
-                        bg_engine,
+                        active_engine,
                         trigger_inbox="inbox_event",
                         trigger_chat="chat_digest",
                         stalled_inbox_sig=stalled_inbox_sig,
@@ -1033,15 +1079,19 @@ def run_daemon(
                     if did_wake:
                         consecutive_idle_heartbeats = 0
                         last_wake = time.monotonic()
+                        if brain_service is not None:
+                            brain_service.set_last_wake_at(utc_now_iso())
+                            brain_service.router.broadcast_pocket_count(len(brain_service._list_pocket_items()))
 
             # 2.5 Resume remaining pending inbox (e.g. after yielding for sync, or after error retry backoff expires)
             now_mono = time.monotonic()
             pending_sig = tuple(p.name for p in workspace.list_inbox())
             has_pending_inbox = bool(pending_sig) and (pending_sig != stalled_inbox_sig)
-            if has_pending_inbox and now_mono >= float(digest_error_state.get("next_retry_mono", 0.0)):
+            active_engine = _get_bg_engine()
+            if active_engine is not None and has_pending_inbox and now_mono >= float(digest_error_state.get("next_retry_mono", 0.0)):
                 did_wake, stalled_inbox_sig = _drain_pending_digest(
                     workspace,
-                    bg_engine,
+                    active_engine,
                     trigger_inbox="inbox_event",
                     trigger_chat="chat_digest",
                     stalled_inbox_sig=stalled_inbox_sig,
@@ -1065,11 +1115,12 @@ def run_daemon(
                 consecutive_idle=consecutive_idle_heartbeats,
                 max_idle_interval_sec=max_idle_hb_sec,
             )
-            if (now_mono - last_wake) >= effective_hb_sec:
+            active_engine = _get_bg_engine()
+            if active_engine is not None and (now_mono - last_wake) >= effective_hb_sec:
                 now_iso = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
                 print(f"[{now_iso}] waking Better Me (trigger=heartbeat)...", flush=True)
                 try:
-                    res = bg_engine.wake(trigger="heartbeat", current_time=now_iso, non_blocking_lock=True)
+                    res = active_engine.wake(trigger="heartbeat", current_time=now_iso, non_blocking_lock=True)
                     if res.skipped_busy:
                         print("  skipped: another wake is already in progress.", flush=True)
                     else:
@@ -1083,6 +1134,9 @@ def run_daemon(
                             f"remaining_inbox={res.remaining_inbox_count}, commit={res.snapshot.get('commit')}: {res.summary[:160]}",
                             flush=True,
                         )
+                        if brain_service is not None:
+                            brain_service.set_last_wake_at(utc_now_iso())
+                            brain_service.router.broadcast_pocket_count(len(brain_service._list_pocket_items()))
                         if not res.mutated_workspace:
                             consecutive_idle_heartbeats += 1
                         else:

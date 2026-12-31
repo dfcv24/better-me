@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import re
@@ -197,70 +198,71 @@ class TimelineIndex:
         indexed = 0
         removed = 0
 
-        with self.workspace.file_lock("timeline_index"), self._connect_unlocked() as conn:
-            existing: dict[str, tuple[int, int]] = {
-                row["path"]: (int(row["mtime_ns"]), int(row["size"]))
-                for row in conn.execute("SELECT path, mtime_ns, size FROM docs_meta")
-            }
+        with self.workspace.file_lock("timeline_index"), closing(self._connect_unlocked()) as conn:
+            with conn:
+                existing: dict[str, tuple[int, int]] = {
+                    row["path"]: (int(row["mtime_ns"]), int(row["size"]))
+                    for row in conn.execute("SELECT path, mtime_ns, size FROM docs_meta")
+                }
 
-            for old_path in set(existing.keys()) - current_set:
-                conn.execute("DELETE FROM docs_meta WHERE path = ?", (old_path,))
-                conn.execute("DELETE FROM docs_chunks WHERE path = ?", (old_path,))
-                conn.execute("DELETE FROM docs_fts WHERE path = ?", (old_path,))
-                removed += 1
+                for old_path in set(existing.keys()) - current_set:
+                    conn.execute("DELETE FROM docs_meta WHERE path = ?", (old_path,))
+                    conn.execute("DELETE FROM docs_chunks WHERE path = ?", (old_path,))
+                    conn.execute("DELETE FROM docs_fts WHERE path = ?", (old_path,))
+                    removed += 1
 
-            for rel in indexable_files:
-                full = self.workspace.root / rel
-                try:
-                    st = full.stat()
-                except OSError:
-                    continue
-                if st.st_size > _MAX_INDEX_BYTES:
-                    continue
-                prev = existing.get(rel)
-                if prev == (st.st_mtime_ns, st.st_size):
-                    continue
-                try:
-                    raw = full.read_text(encoding="utf-8", errors="replace")
-                except OSError:
-                    continue
+                for rel in indexable_files:
+                    full = self.workspace.root / rel
+                    try:
+                        st = full.stat()
+                    except OSError:
+                        continue
+                    if st.st_size > _MAX_INDEX_BYTES:
+                        continue
+                    prev = existing.get(rel)
+                    if prev == (st.st_mtime_ns, st.st_size):
+                        continue
+                    try:
+                        raw = full.read_text(encoding="utf-8", errors="replace")
+                    except OSError:
+                        continue
 
-                meta, _ = parse_frontmatter(raw)
-                source = str(meta.get("source", rel.split("/", 1)[0]))
-                actor = str(meta.get("actor", "unknown")).strip().lower()
-                sensitivity = str(meta.get("sensitivity", "normal")).strip().lower()
-                ts_epoch = _extract_day_epoch(meta, rel, st.st_mtime)
-                total_lines = len(raw.splitlines()) or 1
-                title_hint = str(meta.get("title", "")).strip()
+                    meta, _ = parse_frontmatter(raw)
+                    source = str(meta.get("source", rel.split("/", 1)[0]))
+                    actor = str(meta.get("actor", "unknown")).strip().lower()
+                    sensitivity = str(meta.get("sensitivity", "normal")).strip().lower()
+                    ts_epoch = _extract_day_epoch(meta, rel, st.st_mtime)
+                    total_lines = len(raw.splitlines()) or 1
+                    title_hint = str(meta.get("title", "")).strip()
 
-                conn.execute(
-                    """
-                    INSERT OR REPLACE INTO docs_meta
-                    (path, mtime_ns, size, source, actor, sensitivity, ts_epoch, total_lines)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (rel, st.st_mtime_ns, st.st_size, source, actor, sensitivity, ts_epoch, total_lines),
-                )
-                conn.execute("DELETE FROM docs_chunks WHERE path = ?", (rel,))
-                conn.execute("DELETE FROM docs_fts WHERE path = ?", (rel,))
-
-                chunks = _chunk_lines(raw)
-                for chunk_idx, (start_line, end_line, chunk_text) in enumerate(chunks):
-                    cur = conn.execute(
-                        """
-                        INSERT INTO docs_chunks (path, start_line, end_line, chunk_text)
-                        VALUES (?, ?, ?, ?)
-                        """,
-                        (rel, start_line, end_line, chunk_text),
-                    )
-                    chunk_id = int(cur.lastrowid)
-                    token_input = f"{rel}\n{title_hint}\n{chunk_text}" if chunk_idx == 0 else chunk_text
-                    tokens = tokenize_for_fts(token_input)
                     conn.execute(
-                        "INSERT INTO docs_fts (chunk_id, path, tokens) VALUES (?, ?, ?)",
-                        (chunk_id, rel, tokens),
+                        """
+                        INSERT OR REPLACE INTO docs_meta
+                        (path, mtime_ns, size, source, actor, sensitivity, ts_epoch, total_lines)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (rel, st.st_mtime_ns, st.st_size, source, actor, sensitivity, ts_epoch, total_lines),
                     )
-                indexed += 1
+                    conn.execute("DELETE FROM docs_chunks WHERE path = ?", (rel,))
+                    conn.execute("DELETE FROM docs_fts WHERE path = ?", (rel,))
+
+                    chunks = _chunk_lines(raw)
+                    for chunk_idx, (start_line, end_line, chunk_text) in enumerate(chunks):
+                        cur = conn.execute(
+                            """
+                            INSERT INTO docs_chunks (path, start_line, end_line, chunk_text)
+                            VALUES (?, ?, ?, ?)
+                            """,
+                            (rel, start_line, end_line, chunk_text),
+                        )
+                        chunk_id = int(cur.lastrowid)
+                        token_input = f"{rel}\n{title_hint}\n{chunk_text}" if chunk_idx == 0 else chunk_text
+                        tokens = tokenize_for_fts(token_input)
+                        conn.execute(
+                            "INSERT INTO docs_fts (chunk_id, path, tokens) VALUES (?, ?, ?)",
+                            (chunk_id, rel, tokens),
+                        )
+                    indexed += 1
 
         return {"indexed": indexed, "removed": removed, "total": len(current_set)}
 
@@ -325,9 +327,11 @@ class TimelineIndex:
             if cutoff_to is not None:
                 sql += " AND m.ts_epoch <= ?"
                 params.append(cutoff_to)
+            if not is_local_model:
+                sql += " AND LOWER(m.sensitivity) != 'local_only'"
             sql += " ORDER BY score ASC, m.ts_epoch DESC LIMIT ?"
             params.append(max_rows * 4)
-            with self._connect() as conn:
+            with closing(self._connect()) as conn:
                 return conn.execute(sql, params).fetchall()
 
         quoted = [f'"{t.replace(chr(34), "")}"' for t in raw_terms[:10] if t]

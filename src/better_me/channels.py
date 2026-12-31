@@ -6,6 +6,7 @@ plugins for users who also want out-of-band mobile notifications or prefer chatt
 
 from __future__ import annotations
 
+import http.client
 import json
 from pathlib import Path
 from typing import Any, Callable
@@ -14,6 +15,7 @@ import urllib.parse
 import urllib.request
 
 from better_me.config import Config
+from better_me.guard import PermissionDeniedError
 from better_me.ingest import record_user_feedback
 from better_me.workspace import OutboxItem, Workspace, atomic_write_text
 
@@ -39,7 +41,7 @@ def _default_http_post(
             return resp.status, resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
         return exc.code, exc.read().decode("utf-8", errors="replace")
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError) as exc:
         return 0, str(exc)
 
 
@@ -219,15 +221,19 @@ class TelegramChannel:
                             action, item_id = parts[1], parts[2]
                             ack_text = "已记录反馈"
                             try:
-                                record_user_feedback(
+                                fb_res = record_user_feedback(
                                     self.workspace,
                                     item_id,
                                     action=action,
                                     note=f"via Telegram button ({action})",
                                 )
                                 ack_text = {"accept": "已确认", "defer": "已暂缓", "dismiss": "已忽略"}.get(action, "已记录")
+                                if fb_res.get("inbox_path"):
+                                    self.workspace.touch_wake_signal()
                             except FileNotFoundError:
                                 ack_text = "该事项已处理或不存在"
+                            except (PermissionDeniedError, ValueError, json.JSONDecodeError, TypeError):
+                                ack_text = "该事项格式无效或已失效"
                             cb_id = str(cb.get("id") or "")
                             if cb_id:
                                 self._post(
@@ -275,6 +281,13 @@ def send_bark_notification(
     return 200 <= status < 300
 
 
+def _truncate_utf8(text: str, max_bytes: int) -> bytes:
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return encoded
+    return encoded[:max_bytes].decode("utf-8", errors="ignore").encode("utf-8")
+
+
 def send_ntfy_notification(
     ntfy_url: str,
     item: OutboxItem,
@@ -288,14 +301,17 @@ def send_ntfy_notification(
         return False
     poster = http_post or _default_http_post
     priority = "4" if item.urgency == "high" else ("3" if item.urgency == "medium" else "2")
+    clean_title = " ".join(str(item.title or "").replace("\r", " ").replace("\n", " ").split())
+    ascii_title = clean_title.encode("ascii", errors="ignore").decode("ascii").strip()
+    header_title = f"Better Me: {ascii_title}"[:120] if ascii_title else "Better Me"
     headers = {
-        "Title": f"Better Me: {item.title}"[:120].encode("ascii", errors="ignore").decode("ascii") or "Better Me",
+        "Title": header_title,
         "Priority": priority,
         "Tags": "brain",
         "Content-Type": "text/plain; charset=utf-8",
     }
     if token.strip():
         headers["Authorization"] = f"Bearer {token.strip()}"
-    body_bytes = f"{item.title}\n\n{item.body}".encode("utf-8")[:4000]
+    body_bytes = _truncate_utf8(f"{item.title}\n\n{item.body}", 4000)
     status, _ = poster(target, body_bytes, headers, 12.0)
     return 200 <= status < 300
