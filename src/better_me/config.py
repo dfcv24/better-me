@@ -1,0 +1,167 @@
+"""Configuration loading from .env and environment variables."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import os
+from pathlib import Path
+
+
+def _load_dotenv(dotenv_path: Path) -> dict[str, str]:
+    values: dict[str, str] = {}
+    if not dotenv_path.is_file():
+        return values
+    for raw_line in dotenv_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        values[key] = val
+    return values
+
+
+def _as_bool(raw: str | None, default: bool = False) -> bool:
+    if raw is None:
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _normalize_thinking(raw: str | None) -> str:
+    val = (raw or "").strip().lower()
+    if val in ("1", "true", "yes", "on", "enabled", "enable"):
+        return "enabled"
+    if val in ("0", "false", "no", "off", "disabled", "disable"):
+        return "disabled"
+    return ""
+
+
+@dataclass(frozen=True)
+class Config:
+    provider: str = "openai_compat"
+    model: str = "gpt-4.1"
+    api_key: str = ""
+    base_url: str = "https://api.openai.com/v1"
+    is_local_model: bool = False
+    workspace_dir: Path = Path("./workspace")
+    context_limit_tokens: int = 1_000_000
+    compact_threshold_tokens: int = 750_000
+    temperature: float = 0.2
+    thinking: str = ""
+    reasoning_effort: str = ""
+    enable_web_fetch: bool = False
+    notify_webhook: str = ""
+    feishu_app_id: str = ""
+    feishu_app_secret: str = ""
+    feishu_relay_url: str = ""
+    feishu_relay_secret: str = ""
+    feishu_redirect_uri: str = "http://127.0.0.1:8765/oauth/feishu/callback"
+    feishu_sync_chats: str = "*"
+    feishu_extra_chat_ids: str = ""
+    feishu_sync_lookback_hours: int = 24
+    idle_heartbeat_max_minutes: int = 240
+    wechat_enabled: bool = False
+    wechat_chatvault_bin: str = ""
+    wechat_chatvault_config: str = ""
+    wechat_sync_lookback_hours: int = 24
+    wechat_exclude_noise: bool = False
+    wechat_sensitivity: str = "normal"
+
+    @classmethod
+    def load(
+        cls,
+        *,
+        env_file: Path | None = None,
+        workspace_override: str | Path | None = None,
+        provider_override: str | None = None,
+        model_override: str | None = None,
+    ) -> "Config":
+        file_env = _load_dotenv(env_file or Path(".env"))
+
+        def get(name: str, default: str = "") -> str:
+            return os.environ.get(name, file_env.get(name, default))
+
+        provider = (provider_override or get("BETTER_ME_PROVIDER", "openai_compat")).strip().lower()
+        model = (model_override or get("BETTER_ME_MODEL", "gpt-4.1")).strip()
+        api_key = (
+            get("BETTER_ME_API_KEY")
+            or os.environ.get("OPENAI_API_KEY", "")
+            or os.environ.get("ANTHROPIC_API_KEY", "")
+            or os.environ.get("GEMINI_API_KEY", "")
+        ).strip()
+
+        default_base = {
+            "openai_compat": "https://api.openai.com/v1",
+            "anthropic": "https://api.anthropic.com",
+            "gemini": "https://generativelanguage.googleapis.com",
+            "mock": "",
+        }.get(provider, "https://api.openai.com/v1")
+
+        base_url = get("BETTER_ME_BASE_URL", default_base).strip().rstrip("/")
+        is_local = _as_bool(
+            get("BETTER_ME_IS_LOCAL_MODEL", "true" if provider == "mock" else "false"),
+            default=(provider == "mock"),
+        )
+        ws_raw = str(workspace_override) if workspace_override is not None else get("BETTER_ME_WORKSPACE", "./workspace")
+        context_limit_tokens = int(get("BETTER_ME_CONTEXT_LIMIT", "1000000") or "1000000")
+        compact_threshold_tokens = int(get("BETTER_ME_COMPACT_THRESHOLD", "750000") or "750000")
+        if compact_threshold_tokens <= 0 or compact_threshold_tokens >= context_limit_tokens:
+            compact_threshold_tokens = max(1000, int(context_limit_tokens * 0.75))
+        temperature = float(get("BETTER_ME_TEMPERATURE", "0.2") or "0.2")
+        thinking = _normalize_thinking(get("BETTER_ME_THINKING", ""))
+        reasoning_effort = get("BETTER_ME_REASONING_EFFORT", "").strip().lower()
+        enable_web_fetch = _as_bool(get("BETTER_ME_ENABLE_WEB_FETCH", "false"))
+        notify_webhook = get("BETTER_ME_NOTIFY_WEBHOOK", "").strip()
+        feishu_app_id = get("FEISHU_APP_ID", "").strip()
+        feishu_app_secret = get("FEISHU_APP_SECRET", "").strip()
+        feishu_relay_url = get("FEISHU_RELAY_URL", "").strip().rstrip("/")
+        feishu_relay_secret = get("FEISHU_RELAY_SECRET", "").strip()
+        feishu_redirect_uri = get(
+            "FEISHU_REDIRECT_URI", "http://127.0.0.1:8765/oauth/feishu/callback"
+        ).strip()
+        feishu_sync_chats = get("FEISHU_SYNC_CHATS", "*").strip()
+        feishu_extra_chat_ids = get("FEISHU_EXTRA_CHAT_IDS", "").strip()
+        feishu_sync_lookback_hours = int(get("FEISHU_SYNC_LOOKBACK_HOURS", "24") or "24")
+        idle_heartbeat_max_minutes = int(get("BETTER_ME_IDLE_HEARTBEAT_MAX_MIN", "240") or "240")
+        wechat_enabled = _as_bool(get("BETTER_ME_WECHAT_ENABLED", "false"))
+        wechat_chatvault_bin = get("BETTER_ME_WECHAT_CHATVAULT_BIN", "").strip()
+        wechat_chatvault_config = get("BETTER_ME_WECHAT_CHATVAULT_CONFIG", "").strip()
+        wechat_sync_lookback_hours = int(get("BETTER_ME_WECHAT_SYNC_LOOKBACK_HOURS", "24") or "24")
+        wechat_exclude_noise = _as_bool(get("BETTER_ME_WECHAT_EXCLUDE_NOISE", "false"))
+        wechat_sensitivity = (get("BETTER_ME_WECHAT_SENSITIVITY", "normal") or "normal").strip().lower()
+        if wechat_sensitivity not in ("normal", "private", "local_only"):
+            wechat_sensitivity = "normal"
+
+        return cls(
+            provider=provider,
+            model=model,
+            api_key=api_key,
+            base_url=base_url,
+            is_local_model=is_local,
+            workspace_dir=Path(ws_raw).expanduser().resolve(),
+            context_limit_tokens=context_limit_tokens,
+            compact_threshold_tokens=compact_threshold_tokens,
+            temperature=temperature,
+            thinking=thinking,
+            reasoning_effort=reasoning_effort,
+            enable_web_fetch=enable_web_fetch,
+            notify_webhook=notify_webhook,
+            feishu_app_id=feishu_app_id,
+            feishu_app_secret=feishu_app_secret,
+            feishu_relay_url=feishu_relay_url,
+            feishu_relay_secret=feishu_relay_secret,
+            feishu_redirect_uri=feishu_redirect_uri,
+            feishu_sync_chats=feishu_sync_chats,
+            feishu_extra_chat_ids=feishu_extra_chat_ids,
+            feishu_sync_lookback_hours=feishu_sync_lookback_hours,
+            idle_heartbeat_max_minutes=idle_heartbeat_max_minutes,
+            wechat_enabled=wechat_enabled,
+            wechat_chatvault_bin=wechat_chatvault_bin,
+            wechat_chatvault_config=wechat_chatvault_config,
+            wechat_sync_lookback_hours=wechat_sync_lookback_hours,
+            wechat_exclude_noise=wechat_exclude_noise,
+            wechat_sensitivity=wechat_sensitivity,
+        )

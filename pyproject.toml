@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "better-me"
+version = "0.1.0"
+description = "Minimalist, local-first Better Me with pure-file memory, Git snapshots, hard permission gates, and autonomous background loops."
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+feishu = ["lark-oapi>=1.4"]
+litellm = ["litellm>=1.50"]
+mcp = ["mcp>=1.2"]
+
+[project.scripts]
+better-me = "better_me.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
