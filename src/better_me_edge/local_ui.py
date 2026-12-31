@@ -49,46 +49,79 @@ EDGE_UI_HTML = """<!DOCTYPE html>
 </head>
 <body>
 <div class="wrap">
-  <h1>Better Me Edge</h1>
-  <div class="sub">随身边缘伴侣（仅本机 127.0.0.1 可访问）· 感官采集、断网缓传、原生通知与只读 MCP</div>
+  <div style="display:flex;align-items:center;justify-content:space-between;">
+    <div>
+      <h1>Better Me Edge</h1>
+      <div class="sub" data-i18n="sub">Lightweight companion (localhost 127.0.0.1 only) · Collectors, offline queue, native push &amp; read-only MCP</div>
+    </div>
+    <button class="sec" style="margin:0;padding:5px 10px;font-size:12px;" onclick="toggleLang()" id="langBtn">中文</button>
+  </div>
 
   <div class="card">
-    <h2>1. 红绿灯状态体检 <button class="sec" style="margin:0;padding:4px 10px;font-size:12px;" onclick="refresh()">刷新</button></h2>
-    <div id="doctorBox" style="font-size:13px;">加载中...</div>
-    <button class="sec" onclick="syncNow()">立即同步一次</button>
-    <button class="sec" onclick="copyDiag()">复制脱敏诊断报告</button>
+    <h2><span data-i18n="s1">1. Health Diagnostics</span> <button class="sec" style="margin:0;padding:4px 10px;font-size:12px;" onclick="refresh()" data-i18n="btn_ref">Refresh</button></h2>
+    <div id="doctorBox" style="font-size:13px;">Loading...</div>
+    <button class="sec" onclick="syncNow()" data-i18n="btn_sync">Sync Now</button>
+    <button class="sec" onclick="copyDiag()" data-i18n="btn_diag">Copy Redacted Diagnostics</button>
     <div id="syncMsg" class="msg"></div>
   </div>
 
   <div class="card">
-    <h2>2. 配对 Better Me Brain</h2>
-    <label>粘贴 Brain Setup 页生成的配对串（<code>bm://pair?...</code>）</label>
+    <h2 data-i18n="s2">2. Pair with Better Me Brain</h2>
+    <label data-i18n="lbl_uri">Paste Pairing URI from Brain Setup (<code>bm://pair?...</code>)</label>
     <input id="pairUri" placeholder="bm://pair?url=http%3A%2F%2F100.64.0.10%3A8790&code=..." />
-    <label>本设备名称（可选）</label>
+    <label data-i18n="lbl_dev">Device Name (optional)</label>
     <input id="devName" placeholder="My MacBook / Office Windows" />
-    <button onclick="doPair()">一键配对</button>
+    <button onclick="doPair()" data-i18n="btn_pair">Pair Device</button>
     <div id="pairMsg" class="msg"></div>
   </div>
 
   <div class="card">
-    <h2>3. 项目隐私白名单与 Git 监控</h2>
+    <h2 data-i18n="s3">3. Project Privacy Rules &amp; Git Watch</h2>
     <div class="row">
-      <div><label>本地项目目录绝对路径</label><input id="projPath" placeholder="/Users/alex/code/my-app" /></div>
-      <div><label>隐私档位</label><select id="projPolicy"><option value="normal">normal（脱敏采集）</option><option value="local_only">local_only（仅本地模型可见）</option><option value="ignore">ignore（完全忽略，永不采集）</option></select></div>
+      <div><label data-i18n="lbl_path">Local Project Directory Path</label><input id="projPath" placeholder="/Users/alex/code/my-app" /></div>
+      <div><label data-i18n="lbl_pol">Privacy Policy</label><select id="projPolicy"><option value="normal">normal (redacted sync)</option><option value="local_only">local_only (local LLM only)</option><option value="ignore">ignore (never collect)</option></select></div>
     </div>
-    <label><input id="projGit" type="checkbox" style="width:auto;margin-right:6px;" /> 同时采集该仓库的 Git Commit 摘要与 docs/*.md 变更（绝不上传源码）</label>
-    <button class="sec" onclick="addProject()">保存项目规则</button>
-    <table id="projTable"><thead><tr><th>目录</th><th>策略</th><th>Git 摘要</th></tr></thead><tbody></tbody></table>
+    <label><input id="projGit" type="checkbox" style="width:auto;margin-right:6px;" /> <span data-i18n="lbl_git">Collect Git commit summaries &amp; docs/*.md diffs (never uploads source code)</span></label>
+    <button class="sec" onclick="addProject()" data-i18n="btn_proj">Save Project Rule</button>
+    <table id="projTable"><thead><tr><th data-i18n="th_dir">Directory</th><th data-i18n="th_pol">Policy</th><th data-i18n="th_git">Git Watch</th></tr></thead><tbody></tbody></table>
   </div>
 
   <div class="card">
-    <h2>4. 向 Brain 快捷对话</h2>
-    <textarea id="chatInput" rows="2" placeholder="直接问你的 Better Me Brain..."></textarea>
-    <button onclick="sendChat()">发送</button>
+    <h2 data-i18n="s4">4. Quick Chat with Brain</h2>
+    <textarea id="chatInput" rows="2" placeholder="Ask your Better Me Brain..."></textarea>
+    <button onclick="sendChat()" data-i18n="btn_send">Send</button>
     <div id="chatReply" class="msg" style="color:var(--text);"></div>
   </div>
 </div>
 <script>
+const I18N = {
+  en: {
+    sub: "Lightweight companion (localhost 127.0.0.1 only) · Collectors, offline queue, native push & read-only MCP",
+    s1: "1. Health Diagnostics", btn_ref: "Refresh", btn_sync: "Sync Now", btn_diag: "Copy Redacted Diagnostics",
+    s2: "2. Pair with Better Me Brain", lbl_uri: "Paste Pairing URI from Brain Setup (bm://pair?...)", lbl_dev: "Device Name (optional)", btn_pair: "Pair Device",
+    s3: "3. Project Privacy Rules & Git Watch", lbl_path: "Local Project Directory Path", lbl_pol: "Privacy Policy",
+    lbl_git: "Collect Git commit summaries & docs/*.md diffs (never uploads source code)", btn_proj: "Save Project Rule",
+    th_dir: "Directory", th_pol: "Policy", th_git: "Git Watch",
+    s4: "4. Quick Chat with Brain", btn_send: "Send"
+  },
+  zh: {
+    sub: "随身边缘伴侣（仅本机 127.0.0.1 可访问）· 感官采集、断网缓传、原生通知与只读 MCP",
+    s1: "1. 红绿灯状态体检", btn_ref: "刷新", btn_sync: "立即同步一次", btn_diag: "复制脱敏诊断报告",
+    s2: "2. 配对 Better Me Brain", lbl_uri: "粘贴 Brain Setup 页生成的配对串（bm://pair?...）", lbl_dev: "本设备名称（可选）", btn_pair: "一键配对",
+    s3: "3. 项目隐私白名单与 Git 监控", lbl_path: "本地项目目录绝对路径", lbl_pol: "隐私档位",
+    lbl_git: "同时采集该仓库的 Git Commit 摘要与 docs/*.md 变更（绝不上传源码）", btn_proj: "保存项目规则",
+    th_dir: "目录", th_pol: "策略", th_git: "Git 摘要",
+    s4: "4. 向 Brain 快捷对话", btn_send: "发送"
+  }
+};
+let LANG = localStorage.getItem("bm_lang") || ((navigator.language || "").toLowerCase().startsWith("zh") ? "zh" : "en");
+function applyLang() {
+  const dict = I18N[LANG] || I18N.en;
+  document.querySelectorAll("[data-i18n]").forEach(el => { const k = el.getAttribute("data-i18n"); if (dict[k]) el.textContent = dict[k]; });
+  document.getElementById("langBtn").textContent = LANG === "zh" ? "English" : "中文";
+}
+function toggleLang() { LANG = LANG === "zh" ? "en" : "zh"; localStorage.setItem("bm_lang", LANG); applyLang(); }
+applyLang();
 let LAST_DOC = null;
 async function api(path, method="GET", body=null) {
   const res = await fetch(path, { method, headers: body ? {"Content-Type":"application/json"} : {}, body: body ? JSON.stringify(body) : null });

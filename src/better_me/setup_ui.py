@@ -519,91 +519,136 @@ SETUP_HTML = """<!DOCTYPE html>
 </head>
 <body>
 <div class="wrap">
-  <h1>Better Me Brain</h1>
-  <div class="sub">单租户个人常驻主脑 · 初始化、多设备配对与可选外部通道配置</div>
+  <div style="display:flex;align-items:center;justify-content:space-between;">
+    <div>
+      <h1>Better Me Brain</h1>
+      <div class="sub" data-i18n="sub">Single-tenant 24/7 personal brain · Setup, multi-device pairing &amp; optional external channels</div>
+    </div>
+    <button class="sec" style="margin:0;padding:5px 10px;font-size:12px;" onclick="toggleLang()" id="langBtn">中文</button>
+  </div>
 
   <div id="initCard" class="card hide">
-    <h2>首次初始化安全认证</h2>
-    <div class="sub">请从 Brain 启动日志（或 <code>docker logs</code>）中复制一次性 <code>setup_token</code>，并设置管理员口令（至少 8 位）。</div>
-    <label>一次性 Setup Token</label>
+    <h2 data-i18n="init_h">First-Time Security Initialization</h2>
+    <div class="sub" data-i18n="init_sub">Copy the one-time <code>setup_token</code> from Brain startup logs (or <code>docker logs</code>) and set an admin password (8+ chars).</div>
+    <label data-i18n="lbl_token">One-time Setup Token</label>
     <input id="setupToken" placeholder="bms_..." autocomplete="off" />
-    <label>设置管理员口令</label>
-    <input id="initPassword" type="password" placeholder="至少 8 位字符" />
-    <button onclick="doInit()">初始化并登录</button>
+    <label data-i18n="lbl_set_pw">Set Admin Password</label>
+    <input id="initPassword" type="password" placeholder="At least 8 characters" />
+    <button onclick="doInit()" data-i18n="btn_init">Initialize &amp; Sign In</button>
     <div id="initMsg" class="msg"></div>
   </div>
 
   <div id="loginCard" class="card hide">
-    <h2>管理员登录</h2>
-    <label>管理员口令</label>
-    <input id="loginPassword" type="password" placeholder="输入管理员口令" />
-    <button onclick="doLogin()">登录</button>
+    <h2 data-i18n="login_h">Admin Sign In</h2>
+    <label data-i18n="lbl_pw">Admin Password</label>
+    <input id="loginPassword" type="password" />
+    <button onclick="doLogin()" data-i18n="btn_login">Sign In</button>
     <div id="loginMsg" class="msg"></div>
   </div>
 
   <div id="mainPanel" class="hide">
     <div class="card">
-      <h2>1. 配对 Better Me Edge 随身设备 <span id="statusPills"></span></h2>
+      <h2><span data-i18n="sec1_h">1. Pair Better Me Edge Devices</span> <span id="statusPills"></span></h2>
       <div class="row">
         <div>
-          <label>Edge 访问本 Brain 的地址（局域网 / Tailscale / EasyTier / HTTPS 域名）</label>
+          <label data-i18n="lbl_url">Reachable Brain URL for Edge (LAN / Tailscale / EasyTier / HTTPS domain)</label>
           <input id="brainUrlInput" placeholder="http://100.64.0.10:8790" />
         </div>
         <div style="display:flex;align-items:flex-end;">
-          <button onclick="createPairCode()">生成 5 分钟一次性配对码</button>
+          <button onclick="createPairCode()" data-i18n="btn_pair">Generate 5-Min One-Time Pair Code</button>
         </div>
       </div>
       <div id="pairResult" class="mono hide"></div>
-      <table id="deviceTable"><thead><tr><th>设备名</th><th>平台</th><th>Device ID</th><th>最近活跃</th><th>操作</th></tr></thead><tbody></tbody></table>
+      <table id="deviceTable"><thead><tr><th data-i18n="th_dev">Device</th><th data-i18n="th_plat">Platform</th><th>Device ID</th><th data-i18n="th_seen">Last Seen</th><th data-i18n="th_act">Action</th></tr></thead><tbody></tbody></table>
     </div>
 
     <div class="card">
-      <h2>2. 大模型与推送路由策略</h2>
+      <h2 data-i18n="sec2_h">2. LLM Provider &amp; Notification Routing</h2>
       <div class="row">
         <div><label>Provider</label><select id="cfg_BETTER_ME_PROVIDER"><option value="openai_compat">openai_compat (OpenAI/DeepSeek/Qwen/Ollama)</option><option value="gemini">gemini</option><option value="anthropic">anthropic</option></select></div>
         <div><label>Model</label><input id="cfg_BETTER_ME_MODEL" /></div>
         <div><label>Base URL</label><input id="cfg_BETTER_ME_BASE_URL" /></div>
-        <div><label>API Key（留空保持已保存密钥不变）</label><input id="cfg_BETTER_ME_API_KEY" type="password" placeholder="留空不覆盖" /></div>
-        <div><label>推送路由策略</label><select id="cfg_BETTER_ME_NOTIFY_POLICY"><option value="edge_then_fallback">edge_then_fallback（默认：活跃走 Edge，离机转外部 App）</option><option value="edge_only">edge_only（纯官方 Edge，不走外部 App）</option><option value="always_external">always_external（始终同步推往外部 App）</option></select></div>
-        <div><label>离机降级等待（分钟）</label><input id="cfg_BETTER_ME_EDGE_FALLBACK_MIN" type="number" min="0" /></div>
+        <div><label data-i18n="lbl_apikey">API Key (leave blank to keep saved secret)</label><input id="cfg_BETTER_ME_API_KEY" type="password" /></div>
+        <div><label data-i18n="lbl_policy">Notification Routing Policy</label><select id="cfg_BETTER_ME_NOTIFY_POLICY"><option value="edge_then_fallback">edge_then_fallback (Edge when online, external app fallback)</option><option value="edge_only">edge_only (Official Edge apps only)</option><option value="always_external">always_external (Always mirror to external apps)</option></select></div>
+        <div><label data-i18n="lbl_fbmin">Off-desk Fallback Delay (minutes)</label><input id="cfg_BETTER_ME_EDGE_FALLBACK_MIN" type="number" min="0" /></div>
       </div>
-      <button onclick="saveSettings()">保存配置</button>
-      <button class="sec" onclick="testLLM()">测试模型连通性</button>
+      <button onclick="saveSettings()" data-i18n="btn_save">Save Settings</button>
+      <button class="sec" onclick="testLLM()" data-i18n="btn_test">Test LLM Connection</button>
       <div id="cfgMsg" class="msg"></div>
     </div>
 
     <div class="card">
-      <h2>3. 可选外部推送 / 对话 App（全部按需启用）</h2>
+      <h2 data-i18n="sec3_h">3. Optional External Push &amp; Chat Apps</h2>
       <div class="row">
-        <div><label>Telegram Bot Token（留空不变）</label><input id="cfg_BETTER_ME_TELEGRAM_BOT_TOKEN" type="password" /></div>
-        <div><label>Telegram 本人 Chat ID</label><input id="cfg_BETTER_ME_TELEGRAM_CHAT_ID" /></div>
-        <div><label>Bark URL（iOS 强提醒，留空不变）</label><input id="cfg_BETTER_ME_BARK_URL" type="password" placeholder="https://api.day.app/your_key" /></div>
+        <div><label>Telegram Bot Token</label><input id="cfg_BETTER_ME_TELEGRAM_BOT_TOKEN" type="password" /></div>
+        <div><label>Telegram Owner Chat ID</label><input id="cfg_BETTER_ME_TELEGRAM_CHAT_ID" /></div>
+        <div><label>Bark URL (iOS)</label><input id="cfg_BETTER_ME_BARK_URL" type="password" placeholder="https://api.day.app/your_key" /></div>
         <div><label>ntfy Topic URL</label><input id="cfg_BETTER_ME_NTFY_URL" placeholder="https://ntfy.sh/your-secret-topic" /></div>
-        <div><label>飞书 App ID</label><input id="cfg_FEISHU_APP_ID" /></div>
-        <div><label>飞书 App Secret（留空不变）</label><input id="cfg_FEISHU_APP_SECRET" type="password" /></div>
-        <div><label>团队飞书 Relay URL（可选）</label><input id="cfg_FEISHU_RELAY_URL" /></div>
-        <div><label>通用 Webhook URL（可选）</label><input id="cfg_BETTER_ME_NOTIFY_WEBHOOK" /></div>
+        <div><label>Feishu / Lark App ID</label><input id="cfg_FEISHU_APP_ID" /></div>
+        <div><label>Feishu / Lark App Secret</label><input id="cfg_FEISHU_APP_SECRET" type="password" /></div>
+        <div><label>Feishu Relay URL (optional)</label><input id="cfg_FEISHU_RELAY_URL" /></div>
+        <div><label>Generic Webhook URL (optional)</label><input id="cfg_BETTER_ME_NOTIFY_WEBHOOK" /></div>
       </div>
-      <button onclick="saveSettings()">保存外部通道</button>
-      <button class="sec" onclick="getFeishuUrl()">获取飞书授权链接（免 SSH）</button>
+      <button onclick="saveSettings()" data-i18n="btn_save_ext">Save External Channels</button>
+      <button class="sec" onclick="getFeishuUrl()" data-i18n="btn_fs_url">Get Feishu OAuth Link (No-SSH)</button>
       <div id="feishuAuthBox" class="hide" style="margin-top:10px;">
         <div id="feishuAuthLink" class="mono"></div>
-        <label>授权完成后，把浏览器跳转后的完整网址（含 <code>?code=...</code>）粘贴到这里：</label>
+        <label data-i18n="lbl_fs_cb">Paste the redirected callback URL (containing <code>?code=...</code>) here:</label>
         <input id="feishuCallbackUrl" placeholder="http://127.0.0.1:8765/oauth/feishu/callback?code=..." />
-        <button class="sec" onclick="completeFeishuOAuth()">完成飞书绑定</button>
+        <button class="sec" onclick="completeFeishuOAuth()" data-i18n="btn_fs_done">Complete Feishu Auth</button>
       </div>
       <div id="extMsg" class="msg"></div>
     </div>
 
     <div class="card">
-      <h2>4. 导入旧单机迁移包（.bm-bundle）</h2>
+      <h2 data-i18n="sec4_h">4. Import Legacy Migration Bundle (.bm-bundle)</h2>
       <input id="bundleFile" type="file" accept=".bm-bundle,.zip" />
-      <button class="sec" onclick="uploadBundle()">上传并安全导入</button>
+      <button class="sec" onclick="uploadBundle()" data-i18n="btn_import">Upload &amp; Import Safely</button>
       <div id="bundleMsg" class="msg"></div>
     </div>
   </div>
 </div>
 <script>
+const I18N = {
+  en: {
+    sub: "Single-tenant 24/7 personal brain · Setup, multi-device pairing & optional external channels",
+    init_h: "First-Time Security Initialization",
+    init_sub: "Copy the one-time setup_token from Brain startup logs (or docker logs) and set an admin password (8+ chars).",
+    lbl_token: "One-time Setup Token", lbl_set_pw: "Set Admin Password", btn_init: "Initialize & Sign In",
+    login_h: "Admin Sign In", lbl_pw: "Admin Password", btn_login: "Sign In",
+    sec1_h: "1. Pair Better Me Edge Devices", lbl_url: "Reachable Brain URL for Edge (LAN / Tailscale / EasyTier / HTTPS)",
+    btn_pair: "Generate 5-Min One-Time Pair Code", th_dev: "Device", th_plat: "Platform", th_seen: "Last Seen", th_act: "Action",
+    sec2_h: "2. LLM Provider & Notification Routing", lbl_apikey: "API Key (leave blank to keep saved secret)",
+    lbl_policy: "Notification Routing Policy", lbl_fbmin: "Off-desk Fallback Delay (minutes)",
+    btn_save: "Save Settings", btn_test: "Test LLM Connection",
+    sec3_h: "3. Optional External Push & Chat Apps", btn_save_ext: "Save External Channels",
+    btn_fs_url: "Get Feishu OAuth Link (No-SSH)", lbl_fs_cb: "Paste redirected callback URL (?code=...) here:", btn_fs_done: "Complete Feishu Auth",
+    sec4_h: "4. Import Legacy Migration Bundle (.bm-bundle)", btn_import: "Upload & Import Safely"
+  },
+  zh: {
+    sub: "单租户个人常驻主脑 · 初始化、多设备配对与可选外部通道配置",
+    init_h: "首次初始化安全认证",
+    init_sub: "请从 Brain 启动日志（或 docker logs）中复制一次性 setup_token，并设置管理员口令（至少 8 位）。",
+    lbl_token: "一次性 Setup Token", lbl_set_pw: "设置管理员口令", btn_init: "初始化并登录",
+    login_h: "管理员登录", lbl_pw: "管理员口令", btn_login: "登录",
+    sec1_h: "1. 配对 Better Me Edge 随身设备", lbl_url: "Edge 访问本 Brain 的地址（局域网 / Tailscale / EasyTier / HTTPS 域名）",
+    btn_pair: "生成 5 分钟一次性配对码", th_dev: "设备名", th_plat: "平台", th_seen: "最近活跃", th_act: "操作",
+    sec2_h: "2. 大模型与推送路由策略", lbl_apikey: "API Key（留空保持已保存密钥不变）",
+    lbl_policy: "推送路由策略", lbl_fbmin: "离机降级等待（分钟）",
+    btn_save: "保存配置", btn_test: "测试模型连通性",
+    sec3_h: "3. 可选外部推送 / 对话 App（全部按需启用）", btn_save_ext: "保存外部通道",
+    btn_fs_url: "获取飞书授权链接（免 SSH）", lbl_fs_cb: "授权完成后，把浏览器跳转后的完整网址（含 ?code=...）粘贴到这里：", btn_fs_done: "完成飞书绑定",
+    sec4_h: "4. 导入旧单机迁移包（.bm-bundle）", btn_import: "上传并安全导入"
+  }
+};
+let LANG = localStorage.getItem("bm_lang") || ((navigator.language || "").toLowerCase().startsWith("zh") ? "zh" : "en");
+function applyLang() {
+  const dict = I18N[LANG] || I18N.en;
+  document.querySelectorAll("[data-i18n]").forEach(el => { const k = el.getAttribute("data-i18n"); if (dict[k]) el.textContent = dict[k]; });
+  document.getElementById("langBtn").textContent = LANG === "zh" ? "English" : "中文";
+}
+function toggleLang() { LANG = LANG === "zh" ? "en" : "zh"; localStorage.setItem("bm_lang", LANG); applyLang(); }
+applyLang();
 let CSRF = "";
 async function api(path, method="GET", body=null) {
   const hdrs = {};

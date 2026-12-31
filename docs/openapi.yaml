@@ -1,0 +1,198 @@
+openapi: 3.1.0
+info:
+  title: Better Me Brain <-> Edge Protocol
+  version: "1.1.0"
+  description: |
+    Language-agnostic HTTP + JSON + SSE contract connecting lightweight Edge companions
+    (macOS, Windows, Linux, Mobile, Hardware Recorders, iOS Shortcuts) to a single-tenant Better Me Brain.
+  license:
+    name: MIT
+    url: https://opensource.org/licenses/MIT
+
+servers:
+  - url: http://127.0.0.1:8790
+    description: Local or private virtual LAN Brain (Tailscale / EasyTier)
+  - url: https://brain.example.com
+    description: Cloud Brain behind TLS (Caddy / Cloudflare Tunnel)
+
+components:
+  securitySchemes:
+    DeviceBearerAuth:
+      type: http
+      scheme: bearer
+      description: Per-device token (`bme_live_...`) issued by `POST /v1/pair` and stored SHA-256 hashed on Brain.
+
+  schemas:
+    PairRequest:
+      type: object
+      required: [pair_code, device_name]
+      properties:
+        pair_code: { type: string, example: "8492-K7X9" }
+        client_fingerprint: { type: string, description: "Persistent device UUID for in-place token rotation on re-pair." }
+        device_name: { type: string, example: "Alex's MacBook Pro" }
+        platform: { type: string, enum: [macos, windows, linux, ios, android, other] }
+        edge_version: { type: string, example: "0.1.0" }
+        capabilities: { type: array, items: { type: string } }
+        self_identities:
+          type: array
+          items:
+            type: object
+            required: [channel, external_id]
+            properties:
+              channel: { type: string, example: wechat }
+              external_id: { type: string, example: wxid_alex }
+              display_name: { type: string }
+              verified_by: { type: string }
+
+    ChatMessage:
+      type: object
+      required: [text]
+      properties:
+        msg_id: { type: string }
+        server_id: { type: string, description: "Global platform message ID used for cross-device dedup." }
+        ts: { type: string, format: date-time }
+        sender_id: { type: string }
+        sender_name: { type: string }
+        is_self: { type: boolean }
+        is_mention_me: { type: boolean }
+        reply_to: { type: string }
+        text: { type: string }
+
+    ChatBatchRequest:
+      type: object
+      required: [channel, chat_id]
+      properties:
+        batch_id: { type: string }
+        channel: { type: string, example: wechat }
+        chat_id: { type: string }
+        chat_name: { type: string }
+        is_group: { type: boolean }
+        member_count: { type: integer }
+        is_bootstrap: { type: boolean }
+        sensitivity: { type: string, enum: [normal, private, local_only], default: normal }
+        date_label: { type: string, example: "2026-12-31" }
+        messages: { type: array, items: { $ref: "#/components/schemas/ChatMessage" } }
+        days:
+          type: array
+          items:
+            type: object
+            required: [date_label, messages]
+            properties:
+              date_label: { type: string }
+              messages: { type: array, items: { $ref: "#/components/schemas/ChatMessage" } }
+
+    ObservationEvent:
+      type: object
+      required: [source, content]
+      properties:
+        event_id: { type: string }
+        kind: { type: string, enum: [agent_session, git_activity, doc_change, transcript_chunk, note, generic] }
+        source: { type: string, example: "agent:antigravity" }
+        actor: { type: string, enum: [user, other, system], default: user }
+        timestamp: { type: string, format: date-time }
+        title: { type: string }
+        sensitivity: { type: string, enum: [normal, private, local_only], default: normal }
+        tags: { type: array, items: { type: string } }
+        metadata: { type: object, additionalProperties: true }
+        content: { type: string }
+
+paths:
+  /v1/pair:
+    post:
+      summary: Exchange a 5-minute one-time pairing code for a per-device Bearer token
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PairRequest" }
+      responses:
+        "200": { description: Paired successfully; returns `device_id` and `device_token` (`bme_live_...`) }
+        "401": { description: Invalid, expired, or burned pairing code }
+        "429": { description: Rate limited after repeated failures }
+
+  /v1/health:
+    get:
+      summary: Probe Brain liveness, protocol version, and (when authenticated) inbox/active Edge status
+      security: [{}, { DeviceBearerAuth: [] }]
+      responses:
+        "200": { description: Brain health status }
+
+  /v1/ingest/chat_batch:
+    post:
+      summary: Ingest structured chat messages (supports gzip Content-Encoding); Brain handles dedup & chat_policy routing
+      security: [{ DeviceBearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ChatBatchRequest" }
+      responses:
+        "200": { description: Accepted or deduplicated }
+        "401": { description: Invalid or revoked device token }
+        "413": { description: Exceeds 10MB wire / 32MB decompressed limit }
+
+  /v1/ingest/events:
+    post:
+      summary: Ingest batch `{"events": [...]}` or minimal single event `{"source": "...", "content": "..."}` (Shortcuts-friendly)
+      security: [{ DeviceBearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - type: object
+                  required: [events]
+                  properties:
+                    events: { type: array, items: { $ref: "#/components/schemas/ObservationEvent" } }
+                - $ref: "#/components/schemas/ObservationEvent"
+      responses:
+        "200": { description: Per-event accepted/duplicate results }
+
+  /v1/ingest/contacts:
+    post:
+      summary: Idempotently merge contact & group-membership metadata into Brain PeopleGraph
+      security: [{ DeviceBearerAuth: [] }]
+      responses:
+        "200": { description: Merge counts }
+
+  /v1/stream:
+    get:
+      summary: Outbound SSE stream delivering `outbox_push`, `outbox_resolved`, and `pocket_update` events (supports `Last-Event-ID`)
+      security: [{ DeviceBearerAuth: [] }]
+      responses:
+        "200":
+          description: text/event-stream
+
+  /v1/chat:
+    post:
+      summary: Quick interactive chat with Brain
+      security: [{ DeviceBearerAuth: [] }]
+      responses:
+        "200": { description: Brain reply & consumed `on_next_chat` pocket item IDs }
+
+  /v1/outbox/{item_id}/feedback:
+    post:
+      summary: Record human feedback (`accept|done|reply|edit|dismiss|defer`) and broadcast dismissal to other Edge devices
+      security: [{ DeviceBearerAuth: [] }]
+      parameters:
+        - name: item_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Feedback recorded }
+
+  /v1/query/search:
+    post:
+      summary: Strictly read-only FTS5 timeline search for Edge MCP (blocks `local_only`, redacts secrets)
+      security: [{ DeviceBearerAuth: [] }]
+      responses:
+        "200": { description: Sanitized search hits }
+
+  /v1/query/context:
+    post:
+      summary: Strictly read-only curated memory, active threads, cold topics, and PeopleGraph lookup for Edge MCP
+      security: [{ DeviceBearerAuth: [] }]
+      responses:
+        "200": { description: Sanitized memory context }

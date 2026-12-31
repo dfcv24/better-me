@@ -5,11 +5,24 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "better-me"
 version = "0.1.0"
-description = "Minimalist, local-first Better Me with pure-file memory, Git snapshots, hard permission gates, and autonomous background loops."
+description = "Single-tenant, pure-file, Git-auditable cognitive extension — 24/7 Brain + lightweight cross-platform Edge companions + read-only MCP."
 readme = "README.md"
 requires-python = ">=3.12"
 license = { text = "MIT" }
+keywords = ["ai-agent", "personal-memory", "mcp", "self-hosted", "local-first", "cognitive-extension"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3.12",
+    "Operating System :: OS Independent",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/dfcv24/better-me"
+Repository = "https://github.com/dfcv24/better-me"
+Issues = "https://github.com/dfcv24/better-me/issues"
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]

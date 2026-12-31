@@ -1,0 +1,35 @@
+name: Bug Report
+description: Report a bug in Better Me Brain, Edge, or deployment scripts
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected Component
+      options:
+        - Better Me Brain (API / Engine / Scheduler)
+        - Better Me Edge (Collectors / Queue / MCP / UI)
+        - Protocol / Security Guard
+        - Deployment (Docker / systemd / launchd / Windows)
+        - Documentation
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Redacted Diagnostics
+      description: Output of `better-me-edge doctor --json` or redacted error logs. Never paste API keys or personal messages!
+      render: json
+  - type: input
+    id: environment
+    attributes:
+      label: OS & Deployment Mode
+      placeholder: "e.g. Brain on Ubuntu 24.04 Docker + Edge on macOS 15 / Windows 11"
