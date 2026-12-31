@@ -389,13 +389,31 @@ class BetterMeEngine:
         )
 
     def _verified_self_fact(self) -> str:
-        """Return deterministic ground-truth self identity facts from all registered connectors."""
+        """Return deterministic ground-truth self identity facts from registered connectors & paired Edge devices."""
         facts: list[str] = []
         for conn in build_connectors(self.workspace, self.config):
             fact = conn.self_identity_fact()
             if fact:
                 facts.append(fact)
+        try:
+            from better_me.brain_api import load_edge_identity_facts
+
+            for edge_fact in load_edge_identity_facts(self.workspace):
+                if edge_fact not in facts:
+                    facts.append(edge_fact)
+        except Exception:  # noqa: BLE001
+            pass
         return "；".join(facts)
+
+    def _filter_available_tools(self, tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Hide local-only WeChat DB tools when running on a Brain host without local chatvault-mcp."""
+        if self.config.wechat_enabled:
+            return tools
+        return [
+            t
+            for t in tools
+            if t.get("name") not in ("search_wechat_messages", "read_wechat_session")
+        ]
 
     def _people_graph_summary(self) -> str:
         """Return an O(1) compact summary of the scalable People Graph for prompt awareness."""
@@ -768,7 +786,9 @@ class BetterMeEngine:
 
         def _execute_worker_with_loop() -> tuple[dict[str, Any], dict[str, Any]]:
             worker_executor = ToolExecutor(self.workspace, self.config, worker_outputs_only=True, worker_runner=None)
-            worker_tools = [t for t in TOOL_DEFINITIONS if t["name"] in WORKER_TOOL_NAMES]
+            worker_tools = self._filter_available_tools(
+                [t for t in TOOL_DEFINITIONS if t["name"] in WORKER_TOOL_NAMES]
+            )
 
             worker_sys = (
                 "你是 Better Me 派出的临时后台执行分身（Ephemeral Worker）。\n"
@@ -970,7 +990,7 @@ class BetterMeEngine:
             )
             loop = self._run_agent_loop(
                 messages=messages,
-                tools=TOOL_DEFINITIONS,
+                tools=self._filter_available_tools(TOOL_DEFINITIONS),
                 executor=run_executor,
                 pin_first_user=True,
                 record_arguments=True,
@@ -1115,7 +1135,9 @@ class BetterMeEngine:
         messages.append({"role": "user", "content": safe_user_text})
 
         # Expose all read/search/update tools except archive_inbox_item (reserved for digest wakeups)
-        chat_tools = [t for t in TOOL_DEFINITIONS if t["name"] != "archive_inbox_item"]
+        chat_tools = self._filter_available_tools(
+            [t for t in TOOL_DEFINITIONS if t["name"] != "archive_inbox_item"]
+        )
         chat_executor = ToolExecutor(
             self.workspace,
             self.config,

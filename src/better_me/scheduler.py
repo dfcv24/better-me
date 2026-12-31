@@ -148,8 +148,9 @@ def deliver_due_outbox(
     now: datetime | None = None,
     macos_notify: bool = False,
     connectors: list[SourceConnector] | None = None,
+    notification_router: Any | None = None,
 ) -> list[dict[str, Any]]:
-    """Deliver pending outbox items whose scheduled time has arrived via all ready connectors."""
+    """Deliver pending outbox items whose scheduled time has arrived via active Edge devices and/or external channels."""
     # Atomically claim due items under outbox lock so concurrent delivery threads never double-send
     with workspace.file_lock("outbox"):
         due = workspace.due_outbox_items(now=now)
@@ -169,6 +170,21 @@ def deliver_due_outbox(
 
     for item in due:
         channels: list[str] = ["local"]
+        edge_notified: list[str] = []
+        if notification_router is not None:
+            try:
+                edge_notified = list(notification_router.deliver_to_edges(item) or [])
+                for did in edge_notified:
+                    channels.append(f"edge:{did}")
+            except Exception:  # noqa: BLE001
+                edge_notified = []
+
+        allow_external = (
+            True
+            if notification_router is None
+            else bool(notification_router.should_deliver_external(edge_notified_devices=edge_notified))
+        )
+
         action_path = _extract_output_path(workspace, item.body)
         if macos_notify and _send_macos_notification(
             item.title,
@@ -177,15 +193,16 @@ def deliver_due_outbox(
             action_path=action_path,
         ):
             channels.append("macos")
-        if config.notify_webhook and _send_webhook(config.notify_webhook, item):
-            channels.append("webhook")
-        for conn in active_connectors:
-            if conn.is_ready():
-                try:
-                    if conn.deliver_outbox_item(item):
-                        channels.append(f"{conn.name}_dm")
-                except Exception:  # noqa: BLE001
-                    pass
+        if allow_external:
+            if config.notify_webhook and _send_webhook(config.notify_webhook, item):
+                channels.append("webhook")
+            for conn in active_connectors:
+                if conn.is_ready():
+                    try:
+                        if conn.deliver_outbox_item(item):
+                            channels.append(f"{conn.name}_dm")
+                    except Exception:  # noqa: BLE001
+                        pass
 
         delivered_records.append(
             {
@@ -753,6 +770,7 @@ def _spawn_outbox_delivery_thread(
     *,
     macos_notify: bool,
     check_interval_sec: int = 15,
+    notification_router: Any | None = None,
 ) -> threading.Thread:
     """Dedicated lightweight thread for timed outbox delivery so long sync/wake cycles never delay notifications."""
     delivery_connectors = build_connectors(workspace, config)
@@ -766,9 +784,15 @@ def _spawn_outbox_delivery_thread(
                         f"[outbox auto-ignored after 24h] ({item.kind}) {item.title}",
                         flush=True,
                     )
+                    if notification_router is not None:
+                        notification_router.broadcast_resolved(item.id, resolved_by_device="auto_expire")
                 workspace.expire_stale_pocket_outbox(max_age_hours=72)
                 delivered = deliver_due_outbox(
-                    workspace, config, macos_notify=macos_notify, connectors=delivery_connectors
+                    workspace,
+                    config,
+                    macos_notify=macos_notify,
+                    connectors=delivery_connectors,
+                    notification_router=notification_router,
                 )
                 for rec in delivered:
                     print(
@@ -791,6 +815,9 @@ def run_daemon(
     wake_interval_minutes: int = 60,
     poll_seconds: int = 3,
     macos_notify: bool = False,
+    enable_brain_api: bool = False,
+    brain_host: str | None = None,
+    brain_port: int | None = None,
 ) -> None:
     """Platform-agnostic daemon: real-time event processing + 10m sync-and-digest + periodic heartbeat."""
     workspace.init()
@@ -832,13 +859,40 @@ def run_daemon(
         flush=True,
     )
 
+    brain_server = None
+    brain_service = None
+    notification_router = None
+    if enable_brain_api:
+        from better_me.brain_api import BrainAPIServer, BrainAPIService
+
+        brain_service = BrainAPIService(
+            workspace,
+            config,
+            on_wakeup=realtime_wake_event.set,
+        )
+        notification_router = brain_service.router
+        bind_host = brain_host or config.brain_api_host
+        bind_port = brain_port if brain_port is not None else config.brain_api_port
+        brain_server = BrainAPIServer(brain_service, host=bind_host, port=bind_port)
+        actual_host, actual_port = brain_server.start()
+        print(
+            f"[better-me brain] Protocol v1 API listening on http://{actual_host}:{actual_port} "
+            f"(notify_policy={config.notify_policy})",
+            flush=True,
+        )
+
     chat_threads = [
         _spawn_connector_chat_thread(conn, workspace, config, stop_event, poll_seconds)
         for conn in realtime_connectors
         if getattr(conn, "supports_interactive_chat", True)
     ]
     outbox_thread = _spawn_outbox_delivery_thread(
-        workspace, config, stop_event, macos_notify=macos_notify, check_interval_sec=15
+        workspace,
+        config,
+        stop_event,
+        macos_notify=macos_notify,
+        check_interval_sec=15,
+        notification_router=notification_router,
     )
 
     bg_engine = BetterMeEngine(workspace, config)
@@ -899,6 +953,9 @@ def run_daemon(
                 if did_wake:
                     consecutive_idle_heartbeats = 0
                     last_wake = time.monotonic()
+                    if brain_service is not None:
+                        brain_service.set_last_wake_at(utc_now_iso())
+                        brain_service.router.broadcast_pocket_count(len(brain_service._list_pocket_items()))
 
             # 2. Timed pull (every 10m) -> sync fresh real-time messages first, then digest (fast-lane preempts bootstrap)
             now_mono = time.monotonic()
@@ -978,6 +1035,9 @@ def run_daemon(
                 if did_wake:
                     consecutive_idle_heartbeats = 0
                     last_wake = time.monotonic()
+                    if brain_service is not None:
+                        brain_service.set_last_wake_at(utc_now_iso())
+                        brain_service.router.broadcast_pocket_count(len(brain_service._list_pocket_items()))
 
             # 3. Periodic idle heartbeat (with exponential backoff: 60m -> 120m -> 240m)
             now_mono = time.monotonic()
@@ -1033,6 +1093,8 @@ def run_daemon(
             t.join(timeout=2)
         print("\n[better-me daemon] stopped.")
     finally:
+        if brain_server is not None:
+            brain_server.stop()
         try:
             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
             lock_fh.close()

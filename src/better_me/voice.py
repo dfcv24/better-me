@@ -229,7 +229,32 @@ def _extract_turns(
     return turns
 
 
+_NON_IM_VOICE_SOURCE_PREFIXES = (
+    "agent:",
+    "git:",
+    "doc:",
+    "audio:",
+    "mobile:",
+    "user_feedback",
+    "system",
+)
+
+
+def _is_im_voice_source(source: str, rel_path: str) -> bool:
+    """Return True if a timeline document comes from genuine human IM rather than coding agents/git/system logs."""
+    s = _norm(source)
+    p = _norm(rel_path)
+    for prefix in _NON_IM_VOICE_SOURCE_PREFIXES:
+        if s.startswith(prefix):
+            return False
+    if "agent-" in p and not ("wechat" in s or "feishu" in s):
+        return False
+    return True
+
+
 def _matches_channel(channel_filter: str, source: str, rel_path: str) -> bool:
+    if not _is_im_voice_source(source, rel_path):
+        return False
     ch = _norm(channel_filter)
     if not ch:
         return True
@@ -663,6 +688,8 @@ def sample_user_messages(
                 continue
             meta, body = parse_frontmatter(raw)
             if str(meta.get("actor") or "").strip().lower() != "user":
+                continue
+            if not _is_im_voice_source(str(meta.get("source") or ""), rel):
                 continue
             privacy = check_privacy_for_model(meta, is_local_model=is_local_model, rel_path=rel)
             if not privacy.allowed:

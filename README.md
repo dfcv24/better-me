@@ -6,6 +6,7 @@
 - 产品定义与设计原则（v0.2）：[docs/01-product-principles.md](docs/01-product-principles.md)
 - 第一阶段架构与工程规范（v0.3）：[docs/02-phase1-architecture.md](docs/02-phase1-architecture.md)
 - 飞书信息源与双向实时对话绑定：[docs/03-feishu-setup.md](docs/03-feishu-setup.md)
+- Brain + Edge 分布式架构与开源部署规范（v0.1）：[docs/04-brain-edge-architecture.md](docs/04-brain-edge-architecture.md)
 
 ## 核心理念与已落地能力
 

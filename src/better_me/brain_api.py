@@ -1,0 +1,1441 @@
+"""Brain <-> Edge Protocol v1 HTTP API, multi-device registry, cross-device dedup, and presence-aware SSE broker.
+
+Zero external web framework dependencies (uses Python stdlib ThreadingHTTPServer).
+Single-tenant & single-writer: all Edge devices authenticate with per-device SHA-256 hashed Bearer tokens
+and push structured observations here; Brain remains the sole writer to workspace/.
+"""
+
+from __future__ import annotations
+
+from collections import Counter, deque
+from datetime import datetime, timezone
+import gzip
+import hashlib
+import hmac
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
+import json
+from pathlib import Path
+import queue
+import secrets
+import sqlite3
+import threading
+import time
+from typing import Any, Callable
+from urllib.parse import urlparse
+
+from better_me import __version__ as BETTER_ME_VERSION
+from better_me.chat_policy import ChatPolicyStore, route_group_messages
+from better_me.config import Config
+from better_me.engine import BetterMeEngine
+from better_me.ingest import ingest_text, record_user_feedback
+from better_me.people import PeopleGraph
+from better_me.workspace import OutboxItem, Workspace, atomic_write_text, utc_now_iso
+from better_me_protocol.schema import (
+    DEVICE_TOKEN_PREFIX,
+    MAX_DECOMPRESSED_BYTES,
+    MAX_REQUEST_BYTES,
+    MIN_EDGE_PROTOCOL,
+    PROTOCOL_VERSION,
+    ProtocolValidationError,
+    build_pairing_uri,
+    normalize_events_request,
+    validate_chat_batch,
+    validate_chat_request,
+    validate_contacts_request,
+    validate_feedback_request,
+    validate_pair_request,
+)
+
+
+_PAIR_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+_PAIR_CODE_DEFAULT_TTL_SEC = 300
+_PAIR_MAX_FAILURES_PER_CODE = 5
+_PAIR_IP_WINDOW_SEC = 60
+_PAIR_IP_MAX_FAILURES = 10
+_PENDING_POLICY_COOLDOWN_SEC = 86_400
+
+
+def _hash_token(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _generate_pair_code() -> str:
+    left = "".join(secrets.choice("0123456789") for _ in range(4))
+    right = "".join(secrets.choice(_PAIR_ALPHABET) for _ in range(4))
+    return f"{left}-{right}"
+
+
+def _generate_device_token() -> str:
+    return f"{DEVICE_TOKEN_PREFIX}{secrets.token_urlsafe(32)}"
+
+
+def _parse_iso_ts(raw: str) -> float:
+    if not raw:
+        return 0.0
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return 0.0
+
+
+def load_edge_identity_facts(workspace: Workspace) -> list[str]:
+    """Load verified self-identity facts reported by paired Edge devices (for system prompt injection)."""
+    path = workspace.root / ".state" / "edge_identities.json"
+    if not path.is_file():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    entries = data.get("identities") if isinstance(data, dict) else None
+    if not isinstance(entries, dict):
+        return []
+    facts: list[str] = []
+    for channel, info in sorted(entries.items()):
+        if not isinstance(info, dict):
+            continue
+        ext_id = str(info.get("external_id") or "").strip()
+        disp = str(info.get("display_name") or "").strip()
+        if not ext_id and not disp:
+            continue
+        ch_label = {"wechat": "微信", "feishu": "飞书"}.get(channel, channel)
+        if disp and ext_id:
+            facts.append(f"{ch_label}本人账号：{disp}（`{ext_id}`，来自 Edge 设备核验）")
+        elif disp:
+            facts.append(f"{ch_label}本人账号：{disp}（来自 Edge 设备核验）")
+        else:
+            facts.append(f"{ch_label}本人账号：`{ext_id}`（来自 Edge 设备核验）")
+    return facts
+
+
+class DeviceRegistry:
+    """File-backed multi-device registry & one-time pairing code manager (stored under workspace/.state/)."""
+
+    def __init__(self, workspace: Workspace) -> None:
+        self.workspace = workspace
+        self._ip_failures: dict[str, deque[float]] = {}
+        self._ip_lock = threading.Lock()
+
+    @property
+    def devices_path(self) -> Path:
+        return self.workspace.root / ".state" / "edge_devices.json"
+
+    @property
+    def pair_codes_path(self) -> Path:
+        return self.workspace.root / ".state" / "edge_pair_codes.json"
+
+    @property
+    def identities_path(self) -> Path:
+        return self.workspace.root / ".state" / "edge_identities.json"
+
+    def _read_json(self, path: Path, default: dict[str, Any]) -> dict[str, Any]:
+        if not path.is_file():
+            return dict(default)
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else dict(default)
+        except (OSError, json.JSONDecodeError):
+            return dict(default)
+
+    def _ensure_brain_id(self, store: dict[str, Any]) -> str:
+        bid = str(store.get("brain_id") or "").strip()
+        if not bid:
+            bid = f"brain_{secrets.token_hex(6)}"
+            store["brain_id"] = bid
+        return bid
+
+    def get_brain_id(self) -> str:
+        with self.workspace.file_lock("edge_devices"):
+            store = self._read_json(self.devices_path, {"brain_id": "", "devices": {}})
+            bid = self._ensure_brain_id(store)
+            if not self.devices_path.is_file():
+                atomic_write_text(self.devices_path, json.dumps(store, ensure_ascii=False, indent=2))
+            return bid
+
+    def create_pair_code(self, *, ttl_seconds: int = _PAIR_CODE_DEFAULT_TTL_SEC, brain_url: str = "") -> dict[str, Any]:
+        """Generate a short-lived one-time pairing code persisted in .state/ so CLI & daemon share it."""
+        ttl = max(30, min(3600, int(ttl_seconds)))
+        now_ts = time.time()
+        expires_ts = now_ts + ttl
+        code = _generate_pair_code()
+        code_hash = _hash_token(code.upper())
+        with self.workspace.file_lock("edge_pair_codes"):
+            data = self._read_json(self.pair_codes_path, {"codes": []})
+            codes = [
+                c
+                for c in (data.get("codes") or [])
+                if isinstance(c, dict) and float(c.get("expires_at") or 0) > now_ts and not c.get("used")
+            ]
+            codes.append(
+                {
+                    "code_hash": code_hash,
+                    "created_at": now_ts,
+                    "expires_at": expires_ts,
+                    "used": False,
+                    "failures": 0,
+                }
+            )
+            data["codes"] = codes[-20:]
+            atomic_write_text(self.pair_codes_path, json.dumps(data, ensure_ascii=False, indent=2))
+        out: dict[str, Any] = {
+            "pair_code": code,
+            "ttl_seconds": ttl,
+            "expires_at": datetime.fromtimestamp(expires_ts, tz=timezone.utc).astimezone().isoformat(timespec="seconds"),
+        }
+        if brain_url.strip():
+            out["pairing_uri"] = build_pairing_uri(brain_url.strip(), code)
+        return out
+
+    def _is_ip_rate_limited(self, client_ip: str) -> bool:
+        now_ts = time.time()
+        with self._ip_lock:
+            dq = self._ip_failures.get(client_ip)
+            if not dq:
+                return False
+            while dq and (now_ts - dq[0]) > _PAIR_IP_WINDOW_SEC:
+                dq.popleft()
+            return len(dq) >= _PAIR_IP_MAX_FAILURES
+
+    def _record_ip_failure(self, client_ip: str) -> None:
+        now_ts = time.time()
+        with self._ip_lock:
+            dq = self._ip_failures.setdefault(client_ip, deque())
+            dq.append(now_ts)
+            while dq and (now_ts - dq[0]) > _PAIR_IP_WINDOW_SEC:
+                dq.popleft()
+
+    def redeem_pair_code(
+        self,
+        pair_req: dict[str, Any],
+        *,
+        client_ip: str = "127.0.0.1",
+    ) -> tuple[int, dict[str, Any]]:
+        """Verify one-time pairing code and issue/rotate a per-device Bearer token."""
+        if self._is_ip_rate_limited(client_ip):
+            return HTTPStatus.TOO_MANY_REQUESTS, {"error": "Too many failed pairing attempts; retry later."}
+
+        submitted_hash = _hash_token(pair_req["pair_code"].strip().upper())
+        now_ts = time.time()
+        matched = False
+
+        with self.workspace.file_lock("edge_pair_codes"):
+            data = self._read_json(self.pair_codes_path, {"codes": []})
+            codes = [c for c in (data.get("codes") or []) if isinstance(c, dict)]
+            active_codes: list[dict[str, Any]] = []
+            for entry in codes:
+                if float(entry.get("expires_at") or 0) <= now_ts or entry.get("used"):
+                    continue
+                if hmac.compare_digest(str(entry.get("code_hash") or ""), submitted_hash):
+                    entry["used"] = True
+                    matched = True
+                    continue
+                active_codes.append(entry)
+
+            if not matched:
+                # Increment failure counters on remaining active codes; burn codes with >=5 failures
+                kept: list[dict[str, Any]] = []
+                for entry in active_codes:
+                    entry["failures"] = int(entry.get("failures") or 0) + 1
+                    if entry["failures"] < _PAIR_MAX_FAILURES_PER_CODE:
+                        kept.append(entry)
+                active_codes = kept
+
+            data["codes"] = active_codes
+            atomic_write_text(self.pair_codes_path, json.dumps(data, ensure_ascii=False, indent=2))
+
+        if not matched:
+            self._record_ip_failure(client_ip)
+            return HTTPStatus.UNAUTHORIZED, {"error": "Invalid, expired, or already used pairing code."}
+
+        raw_token = _generate_device_token()
+        token_hash = _hash_token(raw_token)
+        now_iso = utc_now_iso()
+        client_fp = pair_req.get("client_fingerprint") or ""
+
+        with self.workspace.file_lock("edge_devices"):
+            store = self._read_json(self.devices_path, {"brain_id": "", "devices": {}})
+            brain_id = self._ensure_brain_id(store)
+            devices = store.setdefault("devices", {})
+            if not isinstance(devices, dict):
+                devices = {}
+                store["devices"] = devices
+
+            # Rotate token in-place when same client_fingerprint re-pairs (prevents zombie devices)
+            existing_id = ""
+            if client_fp:
+                for did, rec in devices.items():
+                    if isinstance(rec, dict) and rec.get("client_fingerprint") == client_fp:
+                        existing_id = did
+                        break
+
+            device_id = existing_id or f"dev_{secrets.token_hex(4)}"
+            prior_created = (
+                str(devices[existing_id].get("created_at") or now_iso)
+                if existing_id and isinstance(devices.get(existing_id), dict)
+                else now_iso
+            )
+            devices[device_id] = {
+                "device_id": device_id,
+                "client_fingerprint": client_fp,
+                "device_name": pair_req["device_name"],
+                "platform": pair_req["platform"],
+                "edge_version": pair_req["edge_version"],
+                "capabilities": list(pair_req.get("capabilities") or []),
+                "token_hash": token_hash,
+                "created_at": prior_created,
+                "paired_at": now_iso,
+                "last_seen_at": now_iso,
+                "revoked": False,
+            }
+            atomic_write_text(self.devices_path, json.dumps(store, ensure_ascii=False, indent=2))
+
+        if pair_req.get("self_identities"):
+            self.upsert_self_identities(pair_req["self_identities"], device_id=device_id)
+
+        return HTTPStatus.OK, {
+            "protocol_version": PROTOCOL_VERSION,
+            "device_id": device_id,
+            "device_token": raw_token,
+            "brain_id": brain_id,
+            "accepted_at": now_iso,
+        }
+
+    def upsert_self_identities(self, identities: list[dict[str, str]], *, device_id: str = "") -> None:
+        if not identities:
+            return
+        now_iso = utc_now_iso()
+        with self.workspace.file_lock("edge_identities"):
+            data = self._read_json(self.identities_path, {"identities": {}})
+            table = data.setdefault("identities", {})
+            if not isinstance(table, dict):
+                table = {}
+                data["identities"] = table
+            for item in identities:
+                ch = str(item.get("channel") or "").strip().lower()
+                if not ch:
+                    continue
+                table[ch] = {
+                    "channel": ch,
+                    "external_id": str(item.get("external_id") or "").strip(),
+                    "display_name": str(item.get("display_name") or "").strip(),
+                    "verified_by": str(item.get("verified_by") or "edge").strip(),
+                    "device_id": device_id,
+                    "updated_at": now_iso,
+                }
+            atomic_write_text(self.identities_path, json.dumps(data, ensure_ascii=False, indent=2))
+
+    def authenticate(self, raw_token: str) -> dict[str, Any] | None:
+        tok = (raw_token or "").strip()
+        if not tok:
+            return None
+        candidate_hash = _hash_token(tok)
+        store = self._read_json(self.devices_path, {"brain_id": "", "devices": {}})
+        devices = store.get("devices")
+        if not isinstance(devices, dict):
+            return None
+        for rec in devices.values():
+            if not isinstance(rec, dict) or rec.get("revoked"):
+                continue
+            stored_hash = str(rec.get("token_hash") or "")
+            if stored_hash and hmac.compare_digest(stored_hash, candidate_hash):
+                return dict(rec)
+        return None
+
+    def touch_device(self, device_id: str) -> None:
+        now_iso = utc_now_iso()
+        with self.workspace.file_lock("edge_devices"):
+            store = self._read_json(self.devices_path, {"brain_id": "", "devices": {}})
+            devices = store.get("devices")
+            if isinstance(devices, dict) and isinstance(devices.get(device_id), dict):
+                devices[device_id]["last_seen_at"] = now_iso
+                atomic_write_text(self.devices_path, json.dumps(store, ensure_ascii=False, indent=2))
+
+    def list_devices(self) -> list[dict[str, Any]]:
+        store = self._read_json(self.devices_path, {"brain_id": "", "devices": {}})
+        devices = store.get("devices")
+        if not isinstance(devices, dict):
+            return []
+        out: list[dict[str, Any]] = []
+        for rec in devices.values():
+            if not isinstance(rec, dict):
+                continue
+            safe = {k: v for k, v in rec.items() if k != "token_hash"}
+            out.append(safe)
+        out.sort(key=lambda r: str(r.get("last_seen_at") or ""), reverse=True)
+        return out
+
+    def revoke_device(self, device_id: str) -> bool:
+        with self.workspace.file_lock("edge_devices"):
+            store = self._read_json(self.devices_path, {"brain_id": "", "devices": {}})
+            devices = store.get("devices")
+            if not isinstance(devices, dict) or device_id not in devices:
+                return False
+            devices[device_id]["revoked"] = True
+            devices[device_id]["revoked_at"] = utc_now_iso()
+            atomic_write_text(self.devices_path, json.dumps(store, ensure_ascii=False, indent=2))
+            return True
+
+    def has_recently_active_device(self, *, within_seconds: int) -> bool:
+        if within_seconds <= 0:
+            return False
+        now_ts = time.time()
+        for dev in self.list_devices():
+            if dev.get("revoked"):
+                continue
+            last_ts = _parse_iso_ts(str(dev.get("last_seen_at") or ""))
+            if last_ts > 0 and (now_ts - last_ts) <= within_seconds:
+                return True
+        return False
+
+
+class MessageDedupStore:
+    """SQLite-backed cross-device message dedup, event idempotency, and unassessed-group sample cooldown."""
+
+    def __init__(self, workspace: Workspace) -> None:
+        self.db_path = workspace.root / ".state" / "edge_msg_dedup.db"
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self._init_db()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path), timeout=15)
+        conn.execute("PRAGMA journal_mode=WAL")
+        return conn
+
+    def _init_db(self) -> None:
+        with self._lock, self._connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS seen_messages (
+                    dedup_key TEXT PRIMARY KEY,
+                    channel TEXT NOT NULL,
+                    chat_id TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS seen_events (
+                    event_id TEXT PRIMARY KEY,
+                    inbox_path TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS pending_policy_samples (
+                    policy_key TEXT PRIMARY KEY,
+                    sampled_at REAL NOT NULL
+                );
+                """
+            )
+
+    @staticmethod
+    def message_dedup_key(channel: str, chat_id: str, msg: dict[str, Any]) -> str:
+        """Cross-device stable dedup key: prefer platform server_id; fallback to (ts_minute, sender, content_hash)."""
+        server_id = str(msg.get("server_id") or "").strip()
+        if server_id and server_id != "0":
+            return f"{channel}|{chat_id}|s:{server_id}"
+        ts_minute = str(msg.get("ts") or "")[:16]
+        sender = str(msg.get("sender_id") or msg.get("sender_name") or "").strip().casefold()
+        txt_hash = hashlib.sha256(str(msg.get("text") or "").strip().encode("utf-8")).hexdigest()[:16]
+        return f"{channel}|{chat_id}|f:{ts_minute}|{sender}|{txt_hash}"
+
+    def filter_new_messages(
+        self,
+        channel: str,
+        chat_id: str,
+        messages: list[dict[str, Any]],
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Atomically record unseen messages and return (new_messages, deduplicated_count)."""
+        if not messages:
+            return [], 0
+        now_iso = utc_now_iso()
+        new_msgs: list[dict[str, Any]] = []
+        dup_cnt = 0
+        with self._lock, self._connect() as conn:
+            for msg in messages:
+                dkey = self.message_dedup_key(channel, chat_id, msg)
+                cur = conn.execute(
+                    "INSERT OR IGNORE INTO seen_messages(dedup_key, channel, chat_id, created_at) VALUES (?, ?, ?, ?)",
+                    (dkey, channel, chat_id, now_iso),
+                )
+                if cur.rowcount == 1:
+                    new_msgs.append(msg)
+                else:
+                    dup_cnt += 1
+        return new_msgs, dup_cnt
+
+    def lookup_event(self, event_id: str) -> str | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT inbox_path FROM seen_events WHERE event_id = ?", (event_id,)).fetchone()
+            return str(row[0]) if row else None
+
+    def record_event(self, event_id: str, inbox_path: str) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO seen_events(event_id, inbox_path, created_at) VALUES (?, ?, ?)",
+                (event_id, inbox_path, utc_now_iso()),
+            )
+
+    def is_sample_on_cooldown(
+        self,
+        channel: str,
+        chat_id: str,
+        *,
+        cooldown_sec: int = _PENDING_POLICY_COOLDOWN_SEC,
+    ) -> bool:
+        pkey = f"{channel}:{chat_id}"
+        now_ts = time.time()
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT sampled_at FROM pending_policy_samples WHERE policy_key = ?",
+                (pkey,),
+            ).fetchone()
+            if not row:
+                return False
+            return (now_ts - float(row[0])) < cooldown_sec
+
+    def mark_sample_sent(self, channel: str, chat_id: str) -> None:
+        pkey = f"{channel}:{chat_id}"
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO pending_policy_samples(policy_key, sampled_at) VALUES (?, ?)",
+                (pkey, time.time()),
+            )
+
+
+class EdgeStreamBroker:
+    """In-memory SSE broker for presence-aware Edge notifications, multi-device dismissal, and reconnect replay."""
+
+    def __init__(self, *, history_size: int = 200) -> None:
+        self._lock = threading.Lock()
+        self._subscribers: dict[str, set[queue.Queue[tuple[str, str, dict[str, Any]] | None]]] = {}
+        self._history: deque[tuple[str, str, dict[str, Any]]] = deque(maxlen=max(20, history_size))
+        self._seq = 0
+        self._closed = False
+
+    def _next_event_id(self) -> str:
+        self._seq += 1
+        return f"{int(time.time())}_{self._seq}"
+
+    def active_device_ids(self) -> list[str]:
+        with self._lock:
+            return [did for did, qset in self._subscribers.items() if qset]
+
+    def subscribe(
+        self,
+        device_id: str,
+        *,
+        last_event_id: str = "",
+    ) -> tuple[queue.Queue[tuple[str, str, dict[str, Any]] | None], list[tuple[str, str, dict[str, Any]]]]:
+        q: queue.Queue[tuple[str, str, dict[str, Any]] | None] = queue.Queue(maxsize=128)
+        replay: list[tuple[str, str, dict[str, Any]]] = []
+        with self._lock:
+            if self._closed:
+                q.put(None)
+                return q, []
+            self._subscribers.setdefault(device_id, set()).add(q)
+            if last_event_id:
+                seen_anchor = False
+                for ev in self._history:
+                    if seen_anchor:
+                        replay.append(ev)
+                    elif ev[0] == last_event_id:
+                        seen_anchor = True
+        return q, replay
+
+    def unsubscribe(
+        self,
+        device_id: str,
+        q: queue.Queue[tuple[str, str, dict[str, Any]] | None],
+    ) -> None:
+        with self._lock:
+            qset = self._subscribers.get(device_id)
+            if qset:
+                qset.discard(q)
+                if not qset:
+                    self._subscribers.pop(device_id, None)
+
+    def publish(
+        self,
+        event_name: str,
+        data: dict[str, Any],
+        *,
+        target_device_ids: list[str] | None = None,
+    ) -> list[str]:
+        """Broadcast an SSE event to target (or all online) Edge devices. Returns list of notified device_ids."""
+        notified: list[str] = []
+        with self._lock:
+            if self._closed:
+                return []
+            eid = self._next_event_id()
+            frame = (eid, event_name, dict(data))
+            self._history.append(frame)
+            targets = target_device_ids if target_device_ids is not None else list(self._subscribers.keys())
+            for did in targets:
+                qset = self._subscribers.get(did)
+                if not qset:
+                    continue
+                delivered_dev = False
+                for q in list(qset):
+                    try:
+                        q.put_nowait(frame)
+                        delivered_dev = True
+                    except queue.Full:
+                        pass
+                if delivered_dev:
+                    notified.append(did)
+        return notified
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            for qset in self._subscribers.values():
+                for q in list(qset):
+                    try:
+                        q.put_nowait(None)
+                    except queue.Full:
+                        pass
+            self._subscribers.clear()
+
+
+class NotificationRouter:
+    """Presence-aware notification router: official Edge primary + optional external app fallback."""
+
+    def __init__(
+        self,
+        registry: DeviceRegistry,
+        broker: EdgeStreamBroker,
+        *,
+        policy: str = "edge_then_fallback",
+        fallback_minutes: int = 5,
+    ) -> None:
+        self.registry = registry
+        self.broker = broker
+        self.policy = policy if policy in ("edge_only", "edge_then_fallback", "always_external") else "edge_then_fallback"
+        self.fallback_minutes = max(0, int(fallback_minutes))
+
+    def deliver_to_edges(self, item: OutboxItem) -> list[str]:
+        """Push an outbox item to active online Edge devices via SSE. Returns list of notified device_ids."""
+        payload = {
+            "item_id": item.id,
+            "kind": item.kind,
+            "urgency": item.urgency,
+            "title": item.title,
+            "body": item.body,
+            "related_thread": item.related_thread,
+            "delivered_at": item.delivered_at or utc_now_iso(),
+            "actions": ["accept", "defer", "dismiss"],
+        }
+        return self.broker.publish("outbox_push", payload)
+
+    def broadcast_resolved(self, item_id: str, *, resolved_by_device: str = "") -> list[str]:
+        return self.broker.publish(
+            "outbox_resolved",
+            {"item_id": item_id, "resolved_by_device": resolved_by_device},
+        )
+
+    def broadcast_pocket_count(self, count: int) -> list[str]:
+        return self.broker.publish("pocket_update", {"on_next_chat_count": max(0, int(count))})
+
+    def should_deliver_external(self, *, edge_notified_devices: list[str]) -> bool:
+        """Decide whether external app channels (Feishu/Telegram/Webhook) should also receive this push."""
+        if self.policy == "edge_only":
+            return False
+        if self.policy == "always_external":
+            return True
+        # edge_then_fallback: skip external app if an Edge device received the push or was active recently
+        if edge_notified_devices:
+            return False
+        if self.broker.active_device_ids():
+            return False
+        if self.registry.has_recently_active_device(within_seconds=self.fallback_minutes * 60):
+            return False
+        return True
+
+
+def _render_chat_day_markdown(
+    *,
+    channel: str,
+    chat_id: str,
+    chat_name: str,
+    is_group: bool,
+    member_count: int,
+    date_label: str,
+    messages: list[dict[str, Any]],
+) -> tuple[str, list[str], int, int, list[int], str, str]:
+    """Render structured chat messages into canonical Better Me Markdown (compatible with voice.py & chat_policy.py)."""
+    my_cnt = 0
+    mention_cnt = 0
+    highlight_indices: list[int] = []
+    sender_counts: Counter[str] = Counter()
+    all_lines: list[str] = []
+
+    for idx, m in enumerate(messages):
+        ts_raw = str(m.get("ts") or "")
+        time_short = ts_raw[11:16] if len(ts_raw) >= 16 and ts_raw[10] in ("T", " ") else ts_raw[-8:]
+        is_self = bool(m.get("is_self"))
+        is_mention = bool(m.get("is_mention_me"))
+        speaker_name = str(m.get("sender_name") or m.get("sender_id") or "Unknown").strip()
+        speaker_label = "**我**" if is_self else speaker_name
+        if is_self:
+            my_cnt += 1
+            highlight_indices.append(idx)
+        else:
+            sender_counts[speaker_name] += 1
+            if is_mention:
+                mention_cnt += 1
+                highlight_indices.append(idx)
+        reply_to = str(m.get("reply_to") or "").strip()
+        reply_part = f" (回复 {reply_to[:80]})" if reply_to else ""
+        text_clean = " ".join(str(m.get("text") or "").splitlines()).strip()
+        all_lines.append(f"- [{time_short}] {speaker_label}{reply_part}: {text_clean}")
+
+    total = len(messages)
+    kind_label = "群聊" if is_group else "私聊"
+    member_part = f"，群人数 {member_count}" if is_group and member_count > 0 else ""
+    participation_fact = (
+        f"共 {total} 条消息，本人发言 {my_cnt} 条，被@或回复 {mention_cnt} 次{member_part}"
+    )
+    top_senders = "、".join(f"{name}({cnt})" for name, cnt in sender_counts.most_common(5))
+
+    header = [
+        f"# {channel} {kind_label}：{chat_name}",
+        "",
+        f"- channel: `{channel}`",
+        f"- chat_id: `{chat_id}`",
+        f"- 日期：{date_label}",
+        f"- 客观参与事实：{participation_fact}",
+    ]
+    if top_senders:
+        header.append(f"- 活跃发言人：{top_senders}")
+    header.append("")
+    full_body = "\n".join(header + all_lines)
+    return full_body, all_lines, my_cnt, mention_cnt, highlight_indices, participation_fact, top_senders
+
+
+class BrainAPIService:
+    """Core protocol handler backing the Brain HTTP server (independently testable without sockets)."""
+
+    def __init__(
+        self,
+        workspace: Workspace,
+        config: Config,
+        *,
+        on_wakeup: Callable[[], None] | None = None,
+        engine_factory: Callable[[], BetterMeEngine] | None = None,
+        router: NotificationRouter | None = None,
+    ) -> None:
+        self.workspace = workspace
+        self.config = config
+        self.workspace.init()
+        self.registry = DeviceRegistry(workspace)
+        self.dedup = MessageDedupStore(workspace)
+        self.broker = router.broker if router is not None else EdgeStreamBroker()
+        self.router = router or NotificationRouter(
+            self.registry,
+            self.broker,
+            policy=config.notify_policy,
+            fallback_minutes=config.edge_fallback_minutes,
+        )
+        self.on_wakeup = on_wakeup
+        self._engine_factory = engine_factory
+        self._chat_engine: BetterMeEngine | None = None
+        self._chat_lock = threading.Lock()
+        self._last_wake_at: str = ""
+
+    def set_last_wake_at(self, iso_ts: str) -> None:
+        self._last_wake_at = iso_ts
+
+    def _list_pocket_items(self) -> list[OutboxItem]:
+        return [
+            it
+            for it in self.workspace.list_outbox(status="pending")
+            if getattr(it, "delivery_mode", "push") == "on_next_chat"
+        ]
+
+    def _trigger_wakeup(self) -> bool:
+        self.workspace.touch_wake_signal()
+        if self.on_wakeup is not None:
+            try:
+                self.on_wakeup()
+                return True
+            except Exception:  # noqa: BLE001
+                return False
+        return True
+
+    def _get_chat_engine(self) -> BetterMeEngine:
+        if self._chat_engine is None:
+            if self._engine_factory is not None:
+                self._chat_engine = self._engine_factory()
+            else:
+                self._chat_engine = BetterMeEngine(self.workspace, self.config)
+        return self._chat_engine
+
+    def handle_pair(self, raw_payload: Any, *, client_ip: str = "127.0.0.1") -> tuple[int, dict[str, Any]]:
+        try:
+            req = validate_pair_request(raw_payload)
+        except ProtocolValidationError as exc:
+            return HTTPStatus.BAD_REQUEST, {"error": str(exc)}
+        return self.registry.redeem_pair_code(req, client_ip=client_ip)
+
+    def handle_health(self, device: dict[str, Any] | None) -> tuple[int, dict[str, Any]]:
+        base: dict[str, Any] = {
+            "status": "ok",
+            "protocol_version": PROTOCOL_VERSION,
+            "min_edge_protocol": MIN_EDGE_PROTOCOL,
+            "brain_version": BETTER_ME_VERSION,
+            "server_time": utc_now_iso(),
+        }
+        if device is not None:
+            did = str(device.get("device_id") or "")
+            if did:
+                self.registry.touch_device(did)
+            base.update(
+                {
+                    "device_id": did,
+                    "brain_id": self.registry.get_brain_id(),
+                    "inbox_pending": len(self.workspace.list_inbox()),
+                    "on_next_chat_count": len(self._list_pocket_items()),
+                    "active_edge_devices": self.broker.active_device_ids(),
+                    "last_wake_at": self._last_wake_at,
+                }
+            )
+        return HTTPStatus.OK, base
+
+    def handle_ingest_chat_batch(
+        self,
+        raw_payload: Any,
+        *,
+        device: dict[str, Any],
+    ) -> tuple[int, dict[str, Any]]:
+        try:
+            batch = validate_chat_batch(raw_payload)
+        except ProtocolValidationError as exc:
+            return HTTPStatus.BAD_REQUEST, {"error": str(exc)}
+
+        did = str(device.get("device_id") or "")
+        if did:
+            self.registry.touch_device(did)
+
+        channel = batch["channel"]
+        chat_id = batch["chat_id"]
+        chat_name = batch["chat_name"]
+        is_group = batch["is_group"]
+        member_count = batch["member_count"]
+        is_bootstrap = batch["is_bootstrap"]
+        sensitivity = batch["sensitivity"]
+
+        # Deduplicate messages per day across all Edge devices
+        filtered_days: list[dict[str, Any]] = []
+        total_ingested = 0
+        total_dedup = 0
+        for day_entry in batch["days"]:
+            new_msgs, dup_cnt = self.dedup.filter_new_messages(channel, chat_id, day_entry["messages"])
+            total_dedup += dup_cnt
+            if new_msgs:
+                total_ingested += len(new_msgs)
+                filtered_days.append({"date_label": day_entry["date_label"], "messages": new_msgs})
+
+        if not filtered_days:
+            return HTTPStatus.OK, {
+                "batch_id": batch["batch_id"],
+                "status": "duplicate",
+                "routing_mode": "duplicate",
+                "ingested_messages": 0,
+                "deduplicated_messages": total_dedup,
+                "wake_triggered": False,
+            }
+
+        extra_tags = ["edge", f"device:{did}"] if did else ["edge"]
+        if is_bootstrap:
+            extra_tags.append("bootstrap")
+
+        source_label = f"{channel}:{'group' if is_group else 'p2p'}"
+        store = ChatPolicyStore(self.workspace)
+        routing_mode = "inbox"
+        wake_needed = False
+
+        if not is_group:
+            # Direct / P2P chat always enters inbox/ (realtime fast-lane or bootstrap lane)
+            for day_entry in filtered_days:
+                d_label = day_entry["date_label"]
+                msgs = day_entry["messages"]
+                full_body, _, my_cnt, _, _, _, _ = _render_chat_day_markdown(
+                    channel=channel,
+                    chat_id=chat_id,
+                    chat_name=chat_name,
+                    is_group=False,
+                    member_count=0,
+                    date_label=d_label,
+                    messages=msgs,
+                )
+                actor = "user" if my_cnt > 0 else "other"
+                _, created = ingest_text(
+                    self.workspace,
+                    full_body,
+                    source=source_label,
+                    actor=actor,
+                    title=f"{channel}-p2p-{chat_name}-{d_label}",
+                    timestamp=msgs[-1]["ts"],
+                    sensitivity=sensitivity,
+                    tags=[*extra_tags, "p2p"],
+                )
+                if created:
+                    wake_needed = True
+            routing_mode = "inbox"
+        else:
+            pol = store.get(channel, chat_id)
+            total_batch_msgs = sum(len(d["messages"]) for d in filtered_days)
+            total_batch_days = len(filtered_days)
+
+            # Unassessed large/multi-day group bootstrap: prevent repeated sampling across sequential chunks
+            if pol is None and (total_batch_days > 1 or is_bootstrap):
+                on_cooldown = self.dedup.is_sample_on_cooldown(channel, chat_id)
+                if on_cooldown:
+                    # Already sent an exploration sample while awaiting LLM set_chat_policy -> direct archive (0 tokens)
+                    for day_entry in filtered_days:
+                        d_label = day_entry["date_label"]
+                        msgs = day_entry["messages"]
+                        full_body, _, my_cnt, _, _, _, _ = _render_chat_day_markdown(
+                            channel=channel,
+                            chat_id=chat_id,
+                            chat_name=chat_name,
+                            is_group=True,
+                            member_count=member_count,
+                            date_label=d_label,
+                            messages=msgs,
+                        )
+                        ingest_text(
+                            self.workspace,
+                            full_body,
+                            source=source_label,
+                            actor="user" if my_cnt > 0 else "other",
+                            title=f"{channel}-group-{chat_name}-{d_label}",
+                            timestamp=msgs[-1]["ts"],
+                            sensitivity=sensitivity,
+                            tags=[*extra_tags, "group", "sample_cooldown_archive"],
+                            direct_archive=True,
+                        )
+                    routing_mode = "archive_direct"
+                else:
+                    # Archive earlier days directly, collect highlights, and route newest day via route_group_messages
+                    extra_archive_paths: list[str] = []
+                    earlier_highlights: list[str] = []
+                    for earlier in filtered_days[:-1]:
+                        d_label = earlier["date_label"]
+                        msgs = earlier["messages"]
+                        full_body, all_lines, my_cnt, _, hl_idx, _, _ = _render_chat_day_markdown(
+                            channel=channel,
+                            chat_id=chat_id,
+                            chat_name=chat_name,
+                            is_group=True,
+                            member_count=member_count,
+                            date_label=d_label,
+                            messages=msgs,
+                        )
+                        arch_rel, _ = ingest_text(
+                            self.workspace,
+                            full_body,
+                            source=source_label,
+                            actor="user" if my_cnt > 0 else "other",
+                            title=f"{channel}-group-{chat_name}-{d_label}",
+                            timestamp=msgs[-1]["ts"],
+                            sensitivity=sensitivity,
+                            tags=[*extra_tags, "group"],
+                            direct_archive=True,
+                        )
+                        extra_archive_paths.append(arch_rel)
+                        for hi in hl_idx:
+                            if 0 <= hi < len(all_lines):
+                                earlier_highlights.append(f"[{d_label}] {all_lines[hi]}")
+
+                    newest = filtered_days[-1]
+                    d_label = newest["date_label"]
+                    msgs = newest["messages"]
+                    full_body, all_lines, my_cnt, mention_cnt, hl_idx, part_fact, top_senders = _render_chat_day_markdown(
+                        channel=channel,
+                        chat_id=chat_id,
+                        chat_name=chat_name,
+                        is_group=True,
+                        member_count=member_count,
+                        date_label=d_label,
+                        messages=msgs,
+                    )
+                    res = route_group_messages(
+                        workspace=self.workspace,
+                        store=store,
+                        channel=channel,
+                        chat_id=chat_id,
+                        chat_name=chat_name,
+                        date_label=d_label,
+                        participation_fact=part_fact,
+                        full_body=full_body,
+                        all_lines=all_lines,
+                        my_cnt=my_cnt,
+                        mention_cnt=mention_cnt,
+                        highlight_indices=hl_idx,
+                        top_senders=top_senders,
+                        source=source_label,
+                        actor="user" if my_cnt > 0 else "other",
+                        title=f"{channel}-group-{chat_name}-{d_label}",
+                        sample_title=f"{channel}-group-sample-{chat_name}-{d_label}",
+                        timestamp=msgs[-1]["ts"],
+                        sensitivity=sensitivity,
+                        force_sample=(total_batch_msgs > 40 or total_batch_days > 1),
+                        earlier_highlight_lines=earlier_highlights,
+                        extra_archive_paths=extra_archive_paths,
+                        total_batch_msgs=total_batch_msgs,
+                        total_batch_days=total_batch_days,
+                        extra_tags=[*extra_tags, "group"],
+                    )
+                    routing_mode = str(res.get("mode") or "inbox")
+                    if routing_mode == "sample":
+                        self.dedup.mark_sample_sent(channel, chat_id)
+                    if res.get("created_inbox"):
+                        wake_needed = True
+            else:
+                for day_entry in filtered_days:
+                    d_label = day_entry["date_label"]
+                    msgs = day_entry["messages"]
+                    full_body, all_lines, my_cnt, mention_cnt, hl_idx, part_fact, top_senders = _render_chat_day_markdown(
+                        channel=channel,
+                        chat_id=chat_id,
+                        chat_name=chat_name,
+                        is_group=True,
+                        member_count=member_count,
+                        date_label=d_label,
+                        messages=msgs,
+                    )
+                    res = route_group_messages(
+                        workspace=self.workspace,
+                        store=store,
+                        channel=channel,
+                        chat_id=chat_id,
+                        chat_name=chat_name,
+                        date_label=d_label,
+                        participation_fact=part_fact,
+                        full_body=full_body,
+                        all_lines=all_lines,
+                        my_cnt=my_cnt,
+                        mention_cnt=mention_cnt,
+                        highlight_indices=hl_idx,
+                        top_senders=top_senders,
+                        source=source_label,
+                        actor="user" if my_cnt > 0 else "other",
+                        title=f"{channel}-group-{chat_name}-{d_label}",
+                        sample_title=f"{channel}-group-sample-{chat_name}-{d_label}",
+                        timestamp=msgs[-1]["ts"],
+                        sensitivity=sensitivity,
+                        extra_tags=[*extra_tags, "group"],
+                    )
+                    routing_mode = str(res.get("mode") or routing_mode)
+                    if routing_mode == "sample":
+                        self.dedup.mark_sample_sent(channel, chat_id)
+                    if res.get("created_inbox"):
+                        wake_needed = True
+
+        wake_triggered = self._trigger_wakeup() if wake_needed else False
+        return HTTPStatus.OK, {
+            "batch_id": batch["batch_id"],
+            "status": "accepted",
+            "routing_mode": routing_mode,
+            "ingested_messages": total_ingested,
+            "deduplicated_messages": total_dedup,
+            "wake_triggered": wake_triggered,
+        }
+
+    def handle_ingest_events(
+        self,
+        raw_payload: Any,
+        *,
+        device: dict[str, Any],
+    ) -> tuple[int, dict[str, Any]]:
+        try:
+            events = normalize_events_request(raw_payload)
+        except ProtocolValidationError as exc:
+            return HTTPStatus.BAD_REQUEST, {"error": str(exc)}
+
+        did = str(device.get("device_id") or "")
+        if did:
+            self.registry.touch_device(did)
+
+        results: list[dict[str, Any]] = []
+        any_created = False
+        for evt in events:
+            eid = evt["event_id"]
+            existing = self.dedup.lookup_event(eid)
+            if existing is not None:
+                results.append({"event_id": eid, "status": "duplicate", "inbox_path": existing})
+                continue
+
+            tags = list(evt.get("tags") or [])
+            if evt.get("kind") and evt["kind"] not in tags:
+                tags.append(evt["kind"])
+            if did:
+                tags.append(f"device:{did}")
+
+            body = evt["content"]
+            meta = evt.get("metadata") or {}
+            if meta:
+                meta_lines = [f"- {k}: {json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else v}" for k, v in list(meta.items())[:12]]
+                if meta_lines and not body.lstrip().startswith("## "):
+                    body = "## 元数据\n" + "\n".join(meta_lines) + "\n\n" + body
+
+            rel_path, created = ingest_text(
+                self.workspace,
+                body,
+                source=evt["source"],
+                actor=evt["actor"],
+                title=evt["title"],
+                timestamp=evt["timestamp"],
+                sensitivity=evt["sensitivity"],
+                tags=tags,
+                deduplicate=True,
+            )
+            self.dedup.record_event(eid, rel_path)
+            if created:
+                any_created = True
+                results.append({"event_id": eid, "status": "accepted", "inbox_path": rel_path})
+            else:
+                results.append({"event_id": eid, "status": "duplicate", "inbox_path": rel_path})
+
+        wake_triggered = self._trigger_wakeup() if any_created else False
+        return HTTPStatus.OK, {"results": results, "wake_triggered": wake_triggered}
+
+    def handle_ingest_contacts(
+        self,
+        raw_payload: Any,
+        *,
+        device: dict[str, Any],
+    ) -> tuple[int, dict[str, Any]]:
+        try:
+            req = validate_contacts_request(raw_payload)
+        except ProtocolValidationError as exc:
+            return HTTPStatus.BAD_REQUEST, {"error": str(exc)}
+
+        did = str(device.get("device_id") or "")
+        if did:
+            self.registry.touch_device(did)
+
+        if req.get("self_identity"):
+            self.registry.upsert_self_identities([req["self_identity"]], device_id=did)
+
+        channel = req["channel"]
+        id_key = {"wechat": "wechat_id", "feishu": "feishu_open_id"}.get(channel, "other")
+        adapted: list[dict[str, Any]] = []
+        for c in req["contacts"]:
+            aliases = list(c.get("aliases") or [])
+            if c.get("remark") and c["remark"] != c["display_name"]:
+                aliases.append(c["display_name"])
+                primary_name = c["remark"]
+            else:
+                primary_name = c["display_name"]
+            adapted.append(
+                {
+                    "id_key": id_key,
+                    "external_id": c["external_id"],
+                    "display_name": primary_name,
+                    "aliases": aliases,
+                    "chats": c.get("chats") or [],
+                    "small_chats": c.get("small_chats") or [],
+                }
+            )
+
+        graph = PeopleGraph(self.workspace)
+        stats = graph.import_connector_contacts(adapted, channel=channel)
+        return HTTPStatus.OK, {
+            "merged": int(stats.get("created", 0)) + int(stats.get("updated", 0)),
+            "created": int(stats.get("created", 0)),
+            "updated": int(stats.get("updated", 0)),
+            "skipped": int(stats.get("skipped", 0)),
+        }
+
+    def handle_chat(
+        self,
+        raw_payload: Any,
+        *,
+        device: dict[str, Any],
+    ) -> tuple[int, dict[str, Any]]:
+        try:
+            req = validate_chat_request(raw_payload)
+        except ProtocolValidationError as exc:
+            return HTTPStatus.BAD_REQUEST, {"error": str(exc)}
+
+        did = str(device.get("device_id") or "")
+        if did:
+            self.registry.touch_device(did)
+
+        before_pocket_ids = {it.id for it in self._list_pocket_items()}
+        now_iso = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+        with self._chat_lock:
+            engine = self._get_chat_engine()
+            res = engine.chat(req["text"], channel=f"edge:{did or 'unknown'}", current_time=now_iso)
+        after_pocket_ids = {it.id for it in self._list_pocket_items()}
+        consumed = sorted(before_pocket_ids - after_pocket_ids)
+        if len(after_pocket_ids) != len(before_pocket_ids):
+            self.router.broadcast_pocket_count(len(after_pocket_ids))
+
+        return HTTPStatus.OK, {
+            "reply": (res.reply or "").strip(),
+            "steps_used": res.steps_used,
+            "consumed_pocket_ids": consumed,
+            "replied_at": utc_now_iso(),
+        }
+
+    def handle_outbox_feedback(
+        self,
+        item_id: str,
+        raw_payload: Any,
+        *,
+        device: dict[str, Any],
+    ) -> tuple[int, dict[str, Any]]:
+        try:
+            req = validate_feedback_request(raw_payload)
+        except ProtocolValidationError as exc:
+            return HTTPStatus.BAD_REQUEST, {"error": str(exc)}
+
+        did = str(device.get("device_id") or "")
+        if did:
+            self.registry.touch_device(did)
+
+        try:
+            res = record_user_feedback(
+                self.workspace,
+                item_id,
+                action=req["action"],
+                note=req["note"],
+                deliver_after=req["deliver_after"],
+            )
+        except FileNotFoundError:
+            return HTTPStatus.NOT_FOUND, {"error": f"Outbox item not found: {item_id!r}"}
+
+        self.router.broadcast_resolved(item_id, resolved_by_device=did)
+        self.router.broadcast_pocket_count(len(self._list_pocket_items()))
+        if res.get("inbox_path"):
+            self._trigger_wakeup()
+        return HTTPStatus.OK, {
+            "item_id": item_id,
+            "status": res["item"]["status"],
+            "updated": True,
+        }
+
+
+def _read_bounded_json_body(handler: BaseHTTPRequestHandler) -> tuple[int | None, Any]:
+    """Read request body enforcing MAX_REQUEST_BYTES & MAX_DECOMPRESSED_BYTES (gzip bomb safe)."""
+    try:
+        length = int(handler.headers.get("Content-Length", "0"))
+    except ValueError:
+        return HTTPStatus.BAD_REQUEST, {"error": "Invalid Content-Length header"}
+    if length <= 0:
+        return HTTPStatus.BAD_REQUEST, {"error": "Empty request body"}
+    if length > MAX_REQUEST_BYTES:
+        return HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": f"Payload exceeds {MAX_REQUEST_BYTES} bytes"}
+
+    raw_bytes = handler.rfile.read(length)
+    enc = (handler.headers.get("Content-Encoding") or "").strip().lower()
+    if enc == "gzip":
+        try:
+            with gzip.GzipFile(fileobj=io.BytesIO(raw_bytes)) as gz:
+                expanded = gz.read(MAX_DECOMPRESSED_BYTES + 1)
+            if len(expanded) > MAX_DECOMPRESSED_BYTES:
+                return HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "Decompressed payload exceeds safety limit"}
+            raw_bytes = expanded
+        except OSError:
+            return HTTPStatus.BAD_REQUEST, {"error": "Malformed gzip payload"}
+
+    try:
+        return None, json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return HTTPStatus.BAD_REQUEST, {"error": "Malformed UTF-8 JSON body"}
+
+
+def _format_sse_frame(event_id: str, event_name: str, data: dict[str, Any]) -> bytes:
+    payload = json.dumps(data, ensure_ascii=False)
+    return f"id: {event_id}\nevent: {event_name}\ndata: {payload}\n\n".encode("utf-8")
+
+
+class BrainAPIServer:
+    """Threaded stdlib HTTP server exposing Brain <-> Edge Protocol v1."""
+
+    def __init__(
+        self,
+        service: BrainAPIService,
+        *,
+        host: str = "127.0.0.1",
+        port: int = 8790,
+        sse_heartbeat_sec: float = 25.0,
+    ) -> None:
+        self.service = service
+        self.host = host
+        self.port = port
+        self.sse_heartbeat_sec = max(0.1, float(sse_heartbeat_sec))
+        self._httpd: ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+
+    def _build_handler_cls(self) -> type[BaseHTTPRequestHandler]:
+        svc = self.service
+        hb_sec = self.sse_heartbeat_sec
+
+        class _Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+            def _send_json(self, status: int, body: dict[str, Any]) -> None:
+                raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+                self.send_response(int(status))
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("X-BetterMe-Protocol", str(PROTOCOL_VERSION))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def _extract_bearer(self) -> str:
+                auth = (self.headers.get("Authorization") or "").strip()
+                if auth.lower().startswith("bearer "):
+                    return auth[7:].strip()
+                return ""
+
+            def _require_device(self) -> dict[str, Any] | None:
+                dev = svc.registry.authenticate(self._extract_bearer())
+                if dev is None:
+                    self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Invalid or revoked device token"})
+                    return None
+                return dev
+
+            def do_GET(self) -> None:  # noqa: N802
+                path = urlparse(self.path).path.rstrip("/") or "/"
+                if path == "/v1/health":
+                    dev = svc.registry.authenticate(self._extract_bearer())
+                    status, body = svc.handle_health(dev)
+                    self._send_json(status, body)
+                    return
+
+                if path == "/v1/stream":
+                    dev = self._require_device()
+                    if dev is None:
+                        return
+                    did = str(dev["device_id"])
+                    svc.registry.touch_device(did)
+                    last_eid = (self.headers.get("Last-Event-ID") or "").strip()
+                    q, replay = svc.broker.subscribe(did, last_event_id=last_eid)
+                    self.send_response(int(HTTPStatus.OK))
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "keep-alive")
+                    self.send_header("X-BetterMe-Protocol", str(PROTOCOL_VERSION))
+                    self.end_headers()
+                    try:
+                        # Emit initial pocket count + any replayed events since Last-Event-ID
+                        init_frame = _format_sse_frame(
+                            f"init_{int(time.time())}",
+                            "pocket_update",
+                            {"on_next_chat_count": len(svc._list_pocket_items())},
+                        )
+                        self.wfile.write(init_frame)
+                        for eid, ev_name, ev_data in replay:
+                            self.wfile.write(_format_sse_frame(eid, ev_name, ev_data))
+                        self.wfile.flush()
+
+                        while True:
+                            try:
+                                item = q.get(timeout=hb_sec)
+                            except queue.Empty:
+                                self.wfile.write(b": ping\n\n")
+                                self.wfile.flush()
+                                svc.registry.touch_device(did)
+                                continue
+                            if item is None:
+                                break
+                            eid, ev_name, ev_data = item
+                            self.wfile.write(_format_sse_frame(eid, ev_name, ev_data))
+                            self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        pass
+                    finally:
+                        svc.broker.unsubscribe(did, q)
+                    return
+
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown endpoint: {path}"})
+
+            def do_POST(self) -> None:  # noqa: N802
+                path = urlparse(self.path).path.rstrip("/") or "/"
+
+                if path == "/v1/pair":
+                    err_status, payload = _read_bounded_json_body(self)
+                    if err_status is not None:
+                        self._send_json(err_status, payload)
+                        return
+                    client_ip = self.client_address[0] if self.client_address else "127.0.0.1"
+                    status, body = svc.handle_pair(payload, client_ip=client_ip)
+                    self._send_json(status, body)
+                    return
+
+                dev = self._require_device()
+                if dev is None:
+                    return
+
+                err_status, payload = _read_bounded_json_body(self)
+                if err_status is not None:
+                    self._send_json(err_status, payload)
+                    return
+
+                if path == "/v1/ingest/chat_batch":
+                    status, body = svc.handle_ingest_chat_batch(payload, device=dev)
+                    self._send_json(status, body)
+                    return
+
+                if path == "/v1/ingest/events":
+                    status, body = svc.handle_ingest_events(payload, device=dev)
+                    self._send_json(status, body)
+                    return
+
+                if path == "/v1/ingest/contacts":
+                    status, body = svc.handle_ingest_contacts(payload, device=dev)
+                    self._send_json(status, body)
+                    return
+
+                if path == "/v1/chat":
+                    status, body = svc.handle_chat(payload, device=dev)
+                    self._send_json(status, body)
+                    return
+
+                if path.startswith("/v1/outbox/") and path.endswith("/feedback"):
+                    parts = path.split("/")
+                    if len(parts) == 5 and parts[3]:
+                        status, body = svc.handle_outbox_feedback(parts[3], payload, device=dev)
+                        self._send_json(status, body)
+                        return
+
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown endpoint: {path}"})
+
+        return _Handler
+
+    def start(self) -> tuple[str, int]:
+        """Bind and start the HTTP server in a background daemon thread. Returns (host, bound_port)."""
+        if self._httpd is not None:
+            addr = self._httpd.server_address
+            return str(addr[0]), int(addr[1])
+        httpd = ThreadingHTTPServer((self.host, self.port), self._build_handler_cls())
+        httpd.daemon_threads = True
+        self._httpd = httpd
+        t = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.25}, daemon=True, name="brain-api")
+        t.start()
+        self._thread = t
+        addr = httpd.server_address
+        return str(addr[0]), int(addr[1])
+
+    def stop(self) -> None:
+        self.service.broker.close()
+        if self._httpd is not None:
+            try:
+                self._httpd.shutdown()
+                self._httpd.server_close()
+            except OSError:
+                pass
+            self._httpd = None
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+            self._thread = None

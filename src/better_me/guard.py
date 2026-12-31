@@ -14,41 +14,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 
-# Patterns for credentials/secrets that must NEVER be sent raw to a cloud LLM.
-# Intentionally avoids Feishu IDs (cli_, oc_, ou_, om_).
-_SECRET_PATTERNS: list[tuple[re.Pattern[str], str]] = [
-    # DB / cache connection URLs with embedded credentials
-    (re.compile(r"\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|amqp)://[^\s\"'<>`]+", re.I), "[REDACTED_CONN_URI]"),
-    # Common API key prefixes (OpenAI / DeepSeek / Anthropic / Google / xAI / GitHub / AWS / Stripe / Slack)
-    (re.compile(r"\bsk-(?:proj-|ant-api\d+-|live-|test-)?[A-Za-z0-9_-]{16,}\b"), "[REDACTED_API_KEY]"),
-    (re.compile(r"\b(?:AIza[0-9A-Za-z_-]{20,}|xai-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{16,})\b"), "[REDACTED_API_KEY]"),
-    # Authorization Bearer tokens
-    (re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{20,}\b"), "Bearer [REDACTED_TOKEN]"),
-    # URL query string secrets (e.g. ?key=AQ.xxx / ?api_key=... / ?access_token=...)
-    (
-        re.compile(r"(?i)([?&](?:api[_-]?key|apikey|access[_-]?token|token|secret|key)=)([A-Za-z0-9._~+/=-]{16,})"),
-        r"\1[REDACTED_SECRET]",
-    ),
-    # Explicit key/secret/password assignments (ENV or JSON style)
-    (
-        re.compile(
-            r"(?i)(\b(?:api[_-]?key|app[_-]?secret|client[_-]?secret|secret[_-]?key|access[_-]?token|refresh[_-]?token|db[_-]?password|password|passwd|private[_-]?key)\b\s*[\"']?\s*[:=]\s*[\"']?)([^\s\"',;}{]{8,})"
-        ),
-        r"\1[REDACTED_SECRET]",
-    ),
-]
-
-
-def redact_secrets(text: str) -> tuple[str, int]:
-    """Deterministically mask API keys, tokens, passwords, and DB URIs. Returns (cleaned, redaction_count)."""
-    if not text:
-        return text, 0
-    cleaned = text
-    total = 0
-    for pattern, repl in _SECRET_PATTERNS:
-        cleaned, count = pattern.subn(repl, cleaned)
-        total += count
-    return cleaned, total
+from better_me_protocol.redact import _SECRET_PATTERNS, redact_secrets
 
 
 def sanitize_for_model(text: str, *, is_local_model: bool) -> tuple[str, int]:

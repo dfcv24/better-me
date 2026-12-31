@@ -1,4 +1,4 @@
-"""Zero-dependency local macOS Apple Vision OCR for reading screenshots offline."""
+"""Cross-platform local offline OCR for screenshots (macOS Apple Vision + Linux RapidOCR ONNX)."""
 
 from __future__ import annotations
 
@@ -6,6 +6,8 @@ from pathlib import Path
 import platform
 import subprocess
 import tempfile
+import threading
+from typing import Any
 
 
 _SWIFT_OCR_SOURCE = r"""
@@ -46,6 +48,10 @@ do {
 }
 """
 
+_RAPID_OCR_LOCK = threading.Lock()
+_RAPID_OCR_ENGINE: Any = None
+_RAPID_OCR_UNAVAILABLE = False
+
 
 def _ensure_vision_binary(cache_dir: Path) -> Path | None:
     if platform.system() != "Darwin":
@@ -70,10 +76,7 @@ def _ensure_vision_binary(cache_dir: Path) -> Path | None:
     return bin_path
 
 
-def ocr_image_bytes(image_bytes: bytes, *, cache_dir: Path, suffix: str = ".png") -> str:
-    """Run local Apple Vision OCR on raw image bytes. Returns extracted text or empty string."""
-    if not image_bytes:
-        return ""
+def _ocr_with_apple_vision(image_bytes: bytes, *, cache_dir: Path, suffix: str = ".png") -> str:
     bin_path = _ensure_vision_binary(cache_dir)
     if bin_path is None:
         return ""
@@ -91,3 +94,68 @@ def ocr_image_bytes(image_bytes: bytes, *, cache_dir: Path, suffix: str = ".png"
             return ""
         lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
         return " | ".join(lines)[:1500]
+
+
+def _get_rapid_ocr_engine() -> Any:
+    global _RAPID_OCR_ENGINE, _RAPID_OCR_UNAVAILABLE
+    if _RAPID_OCR_UNAVAILABLE:
+        return None
+    if _RAPID_OCR_ENGINE is not None:
+        return _RAPID_OCR_ENGINE
+    with _RAPID_OCR_LOCK:
+        if _RAPID_OCR_UNAVAILABLE:
+            return None
+        if _RAPID_OCR_ENGINE is not None:
+            return _RAPID_OCR_ENGINE
+        try:
+            from rapidocr_onnxruntime import RapidOCR  # type: ignore[import-not-found]
+
+            _RAPID_OCR_ENGINE = RapidOCR()
+            return _RAPID_OCR_ENGINE
+        except Exception:  # noqa: BLE001
+            _RAPID_OCR_UNAVAILABLE = True
+            return None
+
+
+def _ocr_with_rapidocr(image_bytes: bytes, *, suffix: str = ".png") -> str:
+    engine = _get_rapid_ocr_engine()
+    if engine is None:
+        return ""
+    try:
+        with tempfile.NamedTemporaryFile(suffix=suffix, delete=True) as tmp:
+            tmp.write(image_bytes)
+            tmp.flush()
+            result, _elapse = engine(tmp.name)
+    except Exception:  # noqa: BLE001
+        return ""
+    if not result:
+        return ""
+    lines: list[str] = []
+    for item in result:
+        if isinstance(item, (list, tuple)) and len(item) >= 2:
+            txt = str(item[1] or "").strip()
+            if txt:
+                lines.append(txt)
+    return " | ".join(lines)[:1500]
+
+
+def detect_ocr_backend(*, cache_dir: Path | None = None) -> str:
+    """Return active local OCR backend: 'apple_vision' | 'rapidocr' | 'none'."""
+    if platform.system() == "Darwin":
+        if cache_dir is not None and _ensure_vision_binary(cache_dir) is not None:
+            return "apple_vision"
+        return "apple_vision"
+    if _get_rapid_ocr_engine() is not None:
+        return "rapidocr"
+    return "none"
+
+
+def ocr_image_bytes(image_bytes: bytes, *, cache_dir: Path, suffix: str = ".png") -> str:
+    """Run local offline OCR on raw image bytes (Apple Vision on macOS, RapidOCR ONNX on Linux/Docker)."""
+    if not image_bytes:
+        return ""
+    if platform.system() == "Darwin":
+        out = _ocr_with_apple_vision(image_bytes, cache_dir=cache_dir, suffix=suffix)
+        if out:
+            return out
+    return _ocr_with_rapidocr(image_bytes, suffix=suffix)

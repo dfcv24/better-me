@@ -1,4 +1,4 @@
-"""macOS launchd LaunchAgent manager so Better Me runs as a single OS-level background service across all conversations."""
+"""OS-level background service manager (macOS launchd & Linux systemd --user)."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ from pathlib import Path
 import platform
 import plistlib
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -19,11 +20,12 @@ from better_me.config import Config
 from better_me.workspace import Workspace
 
 
-SERVICE_ORDER = ("relay", "daemon")
+SERVICE_ORDER = ("relay", "daemon", "brain")
 APP_SERVICE_NAME = "app"
-ALL_SERVICE_NAMES = ("app", "relay", "daemon")
-_LEGACY_SERVICE_NAMES = ("relay", "serve", "daemon")
+ALL_SERVICE_NAMES = ("app", "brain", "relay", "daemon")
+_LEGACY_SERVICE_NAMES = ("relay", "serve", "daemon", "brain")
 LABEL_PREFIX = "com.better-me."
+SYSTEMD_PREFIX = "better-me-"
 DEFAULT_APP_BUNDLE = Path("/Applications/Better Me.app")
 
 
@@ -31,13 +33,28 @@ def service_label(name: str) -> str:
     return f"{LABEL_PREFIX}{name}"
 
 
+def systemd_unit_name(name: str) -> str:
+    return f"{SYSTEMD_PREFIX}{name}.service"
+
+
 def default_agents_dir() -> Path:
     return Path.home() / "Library" / "LaunchAgents"
+
+
+def default_systemd_dir() -> Path:
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base = Path(xdg).expanduser() if xdg else (Path.home() / ".config")
+    return base / "systemd" / "user"
 
 
 def plist_path_for(name: str, agents_dir: Path | None = None) -> Path:
     base = agents_dir or default_agents_dir()
     return base / f"{service_label(name)}.plist"
+
+
+def systemd_unit_path_for(name: str, units_dir: Path | None = None) -> Path:
+    base = units_dir or default_systemd_dir()
+    return base / systemd_unit_name(name)
 
 
 def logs_dir_for(workspace: Workspace) -> Path:
@@ -95,11 +112,49 @@ def _program_arguments(
     uv_path: str | None,
     relay_host: str = "0.0.0.0",
     relay_port: int = 8780,
+    brain_host: str = "127.0.0.1",
+    brain_port: int = 8790,
     wake_every_min: int = 60,
     poll_sec: int = 3,
     macos_notify: bool = True,
     use_lark_oapi: bool = False,
 ) -> list[str]:
+    if name == "brain":
+        if use_lark_oapi and uv_path:
+            args = [
+                uv_path,
+                "run",
+                "--with",
+                "lark-oapi",
+                "--python",
+                "3.12",
+                "better-me",
+                "brain",
+                "--host",
+                brain_host,
+                "--port",
+                str(brain_port),
+                "--wake-every-min",
+                str(wake_every_min),
+                "--poll-sec",
+                str(poll_sec),
+            ]
+        else:
+            args = [
+                python_exe,
+                "-m",
+                "better_me.cli",
+                "brain",
+                "--host",
+                brain_host,
+                "--port",
+                str(brain_port),
+                "--wake-every-min",
+                str(wake_every_min),
+                "--poll-sec",
+                str(poll_sec),
+            ]
+        return args
     if name == "daemon":
         if use_lark_oapi and uv_path:
             args = [
@@ -169,6 +224,8 @@ def build_service_plist(
     uv_path: str | None = None,
     relay_host: str = "0.0.0.0",
     relay_port: int = 8780,
+    brain_host: str = "127.0.0.1",
+    brain_port: int = 8790,
     wake_every_min: int = 60,
     poll_sec: int = 3,
     macos_notify: bool = True,
@@ -186,6 +243,8 @@ def build_service_plist(
             uv_path=uv,
             relay_host=relay_host,
             relay_port=relay_port,
+            brain_host=brain_host,
+            brain_port=brain_port,
             wake_every_min=wake_every_min,
             poll_sec=poll_sec,
             macos_notify=macos_notify,
@@ -199,6 +258,110 @@ def build_service_plist(
         "StandardOutPath": str(log_file),
         "StandardErrorPath": str(log_file),
     }
+
+
+def build_systemd_unit(
+    name: str,
+    *,
+    project_root: Path,
+    workspace: Workspace,
+    python_exe: str | None = None,
+    uv_path: str | None = None,
+    relay_host: str = "0.0.0.0",
+    relay_port: int = 8780,
+    brain_host: str = "127.0.0.1",
+    brain_port: int = 8790,
+    wake_every_min: int = 60,
+    poll_sec: int = 3,
+    use_lark_oapi: bool = False,
+) -> str:
+    """Build a Linux systemd --user service unit string for one Better Me background service."""
+    py = python_exe or sys.executable
+    uv = uv_path if uv_path is not None else shutil.which("uv")
+    log_file = logs_dir_for(workspace) / f"{name}.log"
+    args = _program_arguments(
+        name,
+        python_exe=py,
+        uv_path=uv,
+        relay_host=relay_host,
+        relay_port=relay_port,
+        brain_host=brain_host,
+        brain_port=brain_port,
+        wake_every_min=wake_every_min,
+        poll_sec=poll_sec,
+        macos_notify=False,
+        use_lark_oapi=use_lark_oapi,
+    )
+    exec_start = " ".join(shlex.quote(a) for a in args)
+    env = _build_env(project_root, py, uv)
+    env_lines = [f'Environment="{k}={v}"' for k, v in env.items()]
+    lines = [
+        "[Unit]",
+        f"Description=Better Me ({name}) Background Service",
+        "After=network-online.target",
+        "Wants=network-online.target",
+        "",
+        "[Service]",
+        "Type=simple",
+        f"WorkingDirectory={project_root.resolve()}",
+        *env_lines,
+        f"ExecStart={exec_start}",
+        "Restart=always",
+        "RestartSec=5",
+        f"StandardOutput=append:{log_file}",
+        f"StandardError=append:{log_file}",
+        "",
+        "[Install]",
+        "WantedBy=default.target",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def _run_systemctl(args: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True, check=False)
+
+
+def parse_systemctl_show(stdout: str) -> dict[str, Any]:
+    """Extract running state and PID from `systemctl --user show --property=ActiveState,MainPID` output."""
+    state = "stopped"
+    pid: int | None = None
+    for line in (stdout or "").splitlines():
+        if "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        v = v.strip()
+        if k == "ActiveState" and v:
+            state = v
+        elif k == "MainPID" and v.isdigit():
+            val = int(v)
+            if val > 0:
+                pid = val
+    running = state == "active" or (pid is not None and state not in ("inactive", "failed", "dead"))
+    return {"running": running, "pid": pid, "state": state}
+
+
+def _check_systemd_linger_hint() -> str:
+    user = os.environ.get("USER", "").strip()
+    if not user:
+        return ""
+    try:
+        res = subprocess.run(
+            ["loginctl", "show-user", user, "--property=Linger"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+        if res.returncode == 0 and "Linger=no" in (res.stdout or ""):
+            return (
+                f"提示：当前用户 {user} 尚未开启 systemd linger，注销 SSH 后服务可能会暂停。"
+                f"建议执行一次：`sudo loginctl enable-linger {user}` 实现 7×24 开机自启。"
+            )
+    except OSError:
+        pass
+    return ""
 
 
 def build_app_plist(
@@ -337,23 +500,46 @@ def _bootstrap_and_start(
 
 def _require_macos() -> None:
     if platform.system() != "Darwin":
-        raise RuntimeError("`better-me service` currently supports macOS (launchd) only.")
+        raise RuntimeError("`better-me service install --app` supports macOS (launchd) only.")
 
 
-def _resolve_targets(target: str, *, include_relay: bool = False, installed_only: bool = False, agents_dir: Path | None = None) -> list[str]:
+def _current_service_backend() -> str:
+    sys_name = platform.system()
+    if sys_name == "Darwin":
+        return "launchd"
+    if sys_name == "Linux":
+        return "systemd"
+    raise RuntimeError(f"`better-me service` supports macOS (launchd) and Linux (systemd --user); unsupported OS: {sys_name}")
+
+
+def _resolve_targets(
+    target: str,
+    *,
+    include_relay: bool = False,
+    installed_only: bool = False,
+    agents_dir: Path | None = None,
+    backend: str = "launchd",
+) -> list[str]:
     if target and target != "all":
         if target not in ALL_SERVICE_NAMES:
-            raise ValueError(f"Unknown service target {target!r}. Expected: all | app | daemon | relay.")
+            raise ValueError(f"Unknown service target {target!r}. Expected: all | app | brain | daemon | relay.")
+        if backend == "systemd" and target == APP_SERVICE_NAME:
+            raise ValueError("Target 'app' is macOS-only; on Linux use 'brain', 'daemon', or 'relay'.")
         return [target]
     if installed_only:
         found: list[str] = []
+        if backend == "systemd":
+            for n in SERVICE_ORDER:
+                if systemd_unit_path_for(n, agents_dir).is_file():
+                    found.append(n)
+            return found or ["brain"]
         if plist_path_for(APP_SERVICE_NAME, agents_dir).is_file():
             found.append(APP_SERVICE_NAME)
         for n in SERVICE_ORDER:
             if plist_path_for(n, agents_dir).is_file():
                 found.append(n)
         return found or ["daemon"]
-    names = ["daemon"]
+    names = ["brain"] if backend == "systemd" else ["daemon"]
     if include_relay:
         names.insert(0, "relay")
     return names
@@ -422,31 +608,93 @@ def install_services(
     with_relay: bool | None = None,
     relay_host: str = "0.0.0.0",
     relay_port: int = 8780,
+    brain_host: str = "127.0.0.1",
+    brain_port: int = 8790,
     wake_every_min: int = 60,
     poll_sec: int = 3,
     macos_notify: bool = True,
     agents_dir: Path | None = None,
-    runner=_run_launchctl,
+    runner=None,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> list[dict[str, Any]]:
-    """Write LaunchAgent plists and bootstrap + start them in macOS launchd."""
-    _require_macos()
+    """Write OS service manifests (macOS launchd plists or Linux systemd --user units) and start them."""
+    backend = _current_service_backend()
     workspace.init()
     logs_dir_for(workspace).mkdir(parents=True, exist_ok=True)
-    target_dir = agents_dir or default_agents_dir()
-    target_dir.mkdir(parents=True, exist_ok=True)
-
     include_relay = should_include_relay(config) if with_relay is None else with_relay
     direct_feishu_ws = bool(config.feishu_app_id and config.feishu_app_secret and not config.feishu_relay_url)
-    names = _resolve_targets(target, include_relay=include_relay)
-    domain = _gui_domain()
-    results: list[dict[str, Any]] = []
+    names = _resolve_targets(target, include_relay=include_relay, backend=backend)
 
-    # Switching back to raw daemon/all must unload and remove any existing Better Me.app host plist to avoid dual-daemon conflicts
-    if target in ("all", "daemon"):
+    if backend == "systemd":
+        run_cmd = runner or _run_systemctl
+        units_dir = agents_dir or default_systemd_dir()
+        units_dir.mkdir(parents=True, exist_ok=True)
+        linger_hint = _check_systemd_linger_hint()
+        results: list[dict[str, Any]] = []
+        # Installing brain removes daemon unit (and vice versa) to prevent dual-instance lock fights
+        if "brain" in names:
+            old_daemon = systemd_unit_path_for("daemon", units_dir)
+            if old_daemon.is_file():
+                run_cmd(["disable", "--now", systemd_unit_name("daemon")])
+                old_daemon.unlink(missing_ok=True)
+        elif "daemon" in names:
+            old_brain = systemd_unit_path_for("brain", units_dir)
+            if old_brain.is_file():
+                run_cmd(["disable", "--now", systemd_unit_name("brain")])
+                old_brain.unlink(missing_ok=True)
+
+        for name in names:
+            unit_text = build_systemd_unit(
+                name,
+                project_root=project_root,
+                workspace=workspace,
+                relay_host=relay_host,
+                relay_port=relay_port,
+                brain_host=brain_host,
+                brain_port=brain_port,
+                wake_every_min=wake_every_min,
+                poll_sec=poll_sec,
+                use_lark_oapi=(name in ("daemon", "brain") and direct_feishu_ws),
+            )
+            unit_file = systemd_unit_path_for(name, units_dir)
+            unit_file.write_text(unit_text, encoding="utf-8")
+            try:
+                unit_file.chmod(0o644)
+            except OSError:
+                pass
+
+        run_cmd(["daemon-reload"])
+        for name in names:
+            unit_name = systemd_unit_name(name)
+            unit_file = systemd_unit_path_for(name, units_dir)
+            en = run_cmd(["enable", "--now", unit_name])
+            rst = run_cmd(["restart", unit_name])
+            ok = en.returncode == 0 or rst.returncode == 0
+            err = "" if ok else (rst.stderr or rst.stdout or en.stderr or en.stdout).strip()
+            item: dict[str, Any] = {
+                "service": name,
+                "label": unit_name,
+                "unit": str(unit_file),
+                "log": str(logs_dir_for(workspace) / f"{name}.log"),
+                "ok": ok,
+                "error": err,
+            }
+            if linger_hint:
+                item["hint"] = linger_hint
+            results.append(item)
+        return results
+
+    run_cmd = runner or _run_launchctl
+    target_dir = agents_dir or default_agents_dir()
+    target_dir.mkdir(parents=True, exist_ok=True)
+    domain = _gui_domain()
+    results = []
+
+    # Switching back to raw daemon/brain/all must unload and remove any existing Better Me.app host plist to avoid dual-daemon conflicts
+    if target in ("all", "daemon", "brain"):
         app_plist = plist_path_for(APP_SERVICE_NAME, target_dir)
         if app_plist.is_file():
-            runner(["bootout", f"{domain}/{service_label(APP_SERVICE_NAME)}"])
+            run_cmd(["bootout", f"{domain}/{service_label(APP_SERVICE_NAME)}"])
             app_plist.unlink(missing_ok=True)
 
     for name in names:
@@ -456,17 +704,19 @@ def install_services(
             workspace=workspace,
             relay_host=relay_host,
             relay_port=relay_port,
+            brain_host=brain_host,
+            brain_port=brain_port,
             wake_every_min=wake_every_min,
             poll_sec=poll_sec,
             macos_notify=macos_notify,
-            use_lark_oapi=(name == "daemon" and direct_feishu_ws),
+            use_lark_oapi=(name in ("daemon", "brain") and direct_feishu_ws),
         )
         plist_file = plist_path_for(name, target_dir)
         _write_plist(plist_file, plist_data)
 
         label = service_label(name)
-        ok, err, hint = _bootstrap_and_start(domain, label, plist_file, runner=runner, sleep_fn=sleep_fn)
-        item: dict[str, Any] = {
+        ok, err, hint = _bootstrap_and_start(domain, label, plist_file, runner=run_cmd, sleep_fn=sleep_fn)
+        item = {
             "service": name,
             "label": label,
             "plist": str(plist_file),
@@ -484,14 +734,31 @@ def restart_services(
     *,
     target: str = "all",
     agents_dir: Path | None = None,
-    runner=_run_launchctl,
+    runner=None,
 ) -> list[dict[str, Any]]:
-    """Gracefully restart installed Better Me launchd services (bootstrapping if currently unloaded)."""
-    _require_macos()
+    """Gracefully restart installed Better Me background services (launchd or systemd --user)."""
+    backend = _current_service_backend()
+    if backend == "systemd":
+        run_cmd = runner or _run_systemctl
+        units_dir = agents_dir or default_systemd_dir()
+        names = _resolve_targets(target, installed_only=True, agents_dir=units_dir, backend="systemd")
+        results: list[dict[str, Any]] = []
+        for name in names:
+            unit_file = systemd_unit_path_for(name, units_dir)
+            unit_name = systemd_unit_name(name)
+            if not unit_file.is_file():
+                results.append({"service": name, "label": unit_name, "ok": False, "error": "Not installed (run `better-me service install` first)."})
+                continue
+            res = run_cmd(["restart", unit_name])
+            ok = res.returncode == 0
+            results.append({"service": name, "label": unit_name, "ok": ok, "error": "" if ok else (res.stderr or res.stdout).strip()})
+        return results
+
+    run_cmd = runner or _run_launchctl
     target_dir = agents_dir or default_agents_dir()
-    names = _resolve_targets(target, installed_only=True, agents_dir=target_dir)
+    names = _resolve_targets(target, installed_only=True, agents_dir=target_dir, backend="launchd")
     domain = _gui_domain()
-    results: list[dict[str, Any]] = []
+    results = []
 
     for name in names:
         plist_file = plist_path_for(name, target_dir)
@@ -499,11 +766,11 @@ def restart_services(
         if not plist_file.is_file():
             results.append({"service": name, "label": label, "ok": False, "error": "Not installed (run `better-me service install` first)."})
             continue
-        kick = runner(["kickstart", "-k", f"{domain}/{label}"])
+        kick = run_cmd(["kickstart", "-k", f"{domain}/{label}"])
         if kick.returncode != 0:
-            runner(["enable", f"{domain}/{label}"])
-            boot = runner(["bootstrap", domain, str(plist_file)])
-            kick = runner(["kickstart", "-k", f"{domain}/{label}"])
+            run_cmd(["enable", f"{domain}/{label}"])
+            boot = run_cmd(["bootstrap", domain, str(plist_file)])
+            kick = run_cmd(["kickstart", "-k", f"{domain}/{label}"])
             ok = boot.returncode == 0 or kick.returncode == 0
             err = "" if ok else (boot.stderr or boot.stdout or kick.stderr or kick.stdout).strip()
         else:
@@ -517,13 +784,30 @@ def start_services(
     *,
     target: str = "all",
     agents_dir: Path | None = None,
-    runner=_run_launchctl,
+    runner=None,
 ) -> list[dict[str, Any]]:
-    _require_macos()
+    backend = _current_service_backend()
+    if backend == "systemd":
+        run_cmd = runner or _run_systemctl
+        units_dir = agents_dir or default_systemd_dir()
+        names = _resolve_targets(target, installed_only=True, agents_dir=units_dir, backend="systemd")
+        results: list[dict[str, Any]] = []
+        for name in names:
+            unit_file = systemd_unit_path_for(name, units_dir)
+            unit_name = systemd_unit_name(name)
+            if not unit_file.is_file():
+                results.append({"service": name, "label": unit_name, "ok": False, "error": "Not installed."})
+                continue
+            res = run_cmd(["start", unit_name])
+            ok = res.returncode == 0
+            results.append({"service": name, "label": unit_name, "ok": ok, "error": "" if ok else (res.stderr or res.stdout).strip()})
+        return results
+
+    run_cmd = runner or _run_launchctl
     target_dir = agents_dir or default_agents_dir()
-    names = _resolve_targets(target, installed_only=True, agents_dir=target_dir)
+    names = _resolve_targets(target, installed_only=True, agents_dir=target_dir, backend="launchd")
     domain = _gui_domain()
-    results: list[dict[str, Any]] = []
+    results = []
 
     for name in names:
         plist_file = plist_path_for(name, target_dir)
@@ -531,9 +815,9 @@ def start_services(
         if not plist_file.is_file():
             results.append({"service": name, "label": label, "ok": False, "error": "Not installed."})
             continue
-        runner(["enable", f"{domain}/{label}"])
-        boot = runner(["bootstrap", domain, str(plist_file)])
-        kick = runner(["kickstart", f"{domain}/{label}"])
+        run_cmd(["enable", f"{domain}/{label}"])
+        boot = run_cmd(["bootstrap", domain, str(plist_file)])
+        kick = run_cmd(["kickstart", f"{domain}/{label}"])
         ok = boot.returncode == 0 or kick.returncode == 0
         results.append({"service": name, "label": label, "ok": ok, "error": "" if ok else (boot.stderr or boot.stdout or kick.stderr or kick.stdout).strip()})
     return results
@@ -543,17 +827,29 @@ def stop_services(
     *,
     target: str = "all",
     agents_dir: Path | None = None,
-    runner=_run_launchctl,
+    runner=None,
 ) -> list[dict[str, Any]]:
-    _require_macos()
+    backend = _current_service_backend()
+    if backend == "systemd":
+        run_cmd = runner or _run_systemctl
+        units_dir = agents_dir or default_systemd_dir()
+        names = _resolve_targets(target, installed_only=True, agents_dir=units_dir, backend="systemd")
+        results: list[dict[str, Any]] = []
+        for name in names:
+            unit_name = systemd_unit_name(name)
+            res = run_cmd(["stop", unit_name])
+            results.append({"service": name, "label": unit_name, "ok": True, "note": (res.stderr or "").strip()})
+        return results
+
+    run_cmd = runner or _run_launchctl
     target_dir = agents_dir or default_agents_dir()
-    names = _resolve_targets(target, installed_only=True, agents_dir=target_dir)
+    names = _resolve_targets(target, installed_only=True, agents_dir=target_dir, backend="launchd")
     domain = _gui_domain()
-    results: list[dict[str, Any]] = []
+    results = []
 
     for name in names:
         label = service_label(name)
-        res = runner(["bootout", f"{domain}/{label}"])
+        res = run_cmd(["bootout", f"{domain}/{label}"])
         # bootout returns non-zero if already stopped; treat as cleanly stopped
         results.append({"service": name, "label": label, "ok": True, "note": (res.stderr or "").strip()})
     return results
@@ -563,18 +859,36 @@ def uninstall_services(
     *,
     target: str = "all",
     agents_dir: Path | None = None,
-    runner=_run_launchctl,
+    runner=None,
 ) -> list[dict[str, Any]]:
-    _require_macos()
+    backend = _current_service_backend()
+    if backend == "systemd":
+        run_cmd = runner or _run_systemctl
+        units_dir = agents_dir or default_systemd_dir()
+        names = _resolve_targets(target, installed_only=True, agents_dir=units_dir, backend="systemd")
+        results: list[dict[str, Any]] = []
+        for name in names:
+            unit_name = systemd_unit_name(name)
+            unit_file = systemd_unit_path_for(name, units_dir)
+            run_cmd(["disable", "--now", unit_name])
+            removed = False
+            if unit_file.is_file():
+                unit_file.unlink()
+                removed = True
+            results.append({"service": name, "label": unit_name, "removed": removed, "ok": True})
+        run_cmd(["daemon-reload"])
+        return results
+
+    run_cmd = runner or _run_launchctl
     target_dir = agents_dir or default_agents_dir()
-    names = _resolve_targets(target, installed_only=True, agents_dir=target_dir)
+    names = _resolve_targets(target, installed_only=True, agents_dir=target_dir, backend="launchd")
     domain = _gui_domain()
-    results: list[dict[str, Any]] = []
+    results = []
 
     for name in names:
         label = service_label(name)
         plist_file = plist_path_for(name, target_dir)
-        runner(["bootout", f"{domain}/{label}"])
+        run_cmd(["bootout", f"{domain}/{label}"])
         removed = False
         if plist_file.is_file():
             plist_file.unlink()
@@ -588,9 +902,45 @@ def services_status(
     *,
     target: str = "all",
     agents_dir: Path | None = None,
-    runner=_run_launchctl,
+    runner=None,
 ) -> list[dict[str, Any]]:
-    _require_macos()
+    backend = _current_service_backend()
+    if backend == "systemd":
+        run_cmd = runner or _run_systemctl
+        units_dir = agents_dir or default_systemd_dir()
+        if target == "all":
+            installed_names = [n for n in SERVICE_ORDER if systemd_unit_path_for(n, units_dir).is_file()]
+            names = installed_names or ["brain", "relay"]
+        else:
+            names = _resolve_targets(target, backend="systemd")
+        statuses: list[dict[str, Any]] = []
+        for name in names:
+            unit_name = systemd_unit_name(name)
+            unit_file = systemd_unit_path_for(name, units_dir)
+            installed = unit_file.is_file()
+            log_file = logs_dir_for(workspace) / f"{name}.log"
+            info = {"running": False, "pid": None, "state": "uninstalled"}
+            if installed:
+                res = run_cmd(["show", unit_name, "--property=ActiveState,MainPID"])
+                if res.returncode == 0:
+                    info = parse_systemctl_show(res.stdout)
+                else:
+                    info = {"running": False, "pid": None, "state": "stopped"}
+            statuses.append(
+                {
+                    "service": name,
+                    "label": unit_name,
+                    "installed": installed,
+                    "running": info["running"],
+                    "pid": info["pid"],
+                    "state": info["state"],
+                    "unit": str(unit_file),
+                    "log": str(log_file),
+                }
+            )
+        return statuses
+
+    run_cmd = runner or _run_launchctl
     target_dir = agents_dir or default_agents_dir()
     if target == "all":
         app_installed = plist_path_for(APP_SERVICE_NAME, target_dir).is_file()
@@ -598,11 +948,11 @@ def services_status(
         if app_installed:
             names = [APP_SERVICE_NAME, *raw_installed]
         else:
-            names = list(SERVICE_ORDER)
+            names = list(raw_installed or ("relay", "daemon"))
     else:
-        names = _resolve_targets(target)
+        names = _resolve_targets(target, backend="launchd")
     domain = _gui_domain()
-    statuses: list[dict[str, Any]] = []
+    statuses = []
 
     for name in names:
         label = service_label(name)
@@ -611,7 +961,7 @@ def services_status(
         log_file = logs_dir_for(workspace) / f"{name}.log"
         info = {"running": False, "pid": None, "state": "uninstalled"}
         if installed:
-            res = runner(["print", f"{domain}/{label}"])
+            res = run_cmd(["print", f"{domain}/{label}"])
             if res.returncode == 0:
                 info = parse_launchctl_print(res.stdout)
             else:

@@ -69,6 +69,10 @@ class Config:
     wechat_sync_lookback_hours: int = 24
     wechat_exclude_noise: bool = False
     wechat_sensitivity: str = "normal"
+    brain_api_host: str = "127.0.0.1"
+    brain_api_port: int = 8790
+    notify_policy: str = "edge_then_fallback"
+    edge_fallback_minutes: int = 5
 
     @classmethod
     def load(
@@ -134,6 +138,12 @@ class Config:
         wechat_sensitivity = (get("BETTER_ME_WECHAT_SENSITIVITY", "normal") or "normal").strip().lower()
         if wechat_sensitivity not in ("normal", "private", "local_only"):
             wechat_sensitivity = "normal"
+        brain_api_host = (get("BETTER_ME_BRAIN_HOST", "127.0.0.1") or "127.0.0.1").strip()
+        brain_api_port = int(get("BETTER_ME_BRAIN_PORT", "8790") or "8790")
+        notify_policy = (get("BETTER_ME_NOTIFY_POLICY", "edge_then_fallback") or "edge_then_fallback").strip().lower()
+        if notify_policy not in ("edge_only", "edge_then_fallback", "always_external"):
+            notify_policy = "edge_then_fallback"
+        edge_fallback_minutes = max(0, int(get("BETTER_ME_EDGE_FALLBACK_MIN", "5") or "5"))
 
         return cls(
             provider=provider,
@@ -164,4 +174,8 @@ class Config:
             wechat_sync_lookback_hours=wechat_sync_lookback_hours,
             wechat_exclude_noise=wechat_exclude_noise,
             wechat_sensitivity=wechat_sensitivity,
+            brain_api_host=brain_api_host,
+            brain_api_port=brain_api_port,
+            notify_policy=notify_policy,
+            edge_fallback_minutes=edge_fallback_minutes,
         )

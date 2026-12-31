@@ -96,35 +96,55 @@ def _build_parser() -> argparse.ArgumentParser:
     p_dae.add_argument("--poll-sec", type=int, default=3)
     p_dae.add_argument("--macos-notify", action="store_true")
 
+    p_brn = sub.add_parser("brain", help="Run Better Me Brain (daemon + Protocol v1 Edge API) or manage paired Edge devices.")
+    p_brn.add_argument("--host", default=None, help="Brain API bind host (default from BETTER_ME_BRAIN_HOST or 127.0.0.1).")
+    p_brn.add_argument("--port", type=int, default=None, help="Brain API bind port (default from BETTER_ME_BRAIN_PORT or 8790).")
+    p_brn.add_argument("--wake-every-min", type=int, default=60)
+    p_brn.add_argument("--poll-sec", type=int, default=3)
+    brn_sub = p_brn.add_subparsers(dest="brain_cmd", required=False)
+    p_brn_srv = brn_sub.add_parser("serve", help="Start Better Me Brain foreground service.")
+    p_brn_srv.add_argument("--host", default=None)
+    p_brn_srv.add_argument("--port", type=int, default=None)
+    p_brn_srv.add_argument("--wake-every-min", type=int, default=60)
+    p_brn_srv.add_argument("--poll-sec", type=int, default=3)
+    p_brn_pair = brn_sub.add_parser("pair", help="Generate a 5-minute one-time pairing code for a new Edge device.")
+    p_brn_pair.add_argument("--ttl", type=int, default=300, help="Pairing code TTL in seconds (default 300).")
+    p_brn_pair.add_argument("--url", default="", help="Optional reachable Brain URL to embed in bm://pair?... URI.")
+    brn_sub.add_parser("devices", help="List paired Edge devices and their last heartbeat times.")
+    p_brn_rev = brn_sub.add_parser("revoke", help="Revoke a paired Edge device token by device_id.")
+    p_brn_rev.add_argument("device_id", help="Target device_id to revoke.")
+
     p_rly = sub.add_parser("relay", help="Start stateless Feishu Relay gateway (OAuth broker + single WS router).")
     p_rly.add_argument("--host", default="0.0.0.0", help="Bind host (default 0.0.0.0 for LAN access).")
     p_rly.add_argument("--port", type=int, default=8780, help="Bind port (default 8780).")
     p_rly.add_argument("--no-ws", action="store_true", help="Disable Feishu WebSocket listener (OAuth/DM proxy only).")
 
-    p_svc = sub.add_parser("service", help="Manage OS-level macOS launchd background services (app/daemon/relay).")
+    p_svc = sub.add_parser("service", help="Manage OS-level background services (macOS launchd / Linux systemd --user).")
     svc_sub = p_svc.add_subparsers(dest="service_cmd", required=True)
-    p_svc_inst = svc_sub.add_parser("install", help="Install & start LaunchAgents in ~/Library/LaunchAgents/.")
-    p_svc_inst.add_argument("target", nargs="?", default="all", choices=["all", "app", "daemon", "relay"])
-    p_svc_inst.add_argument("--app", action="store_true", help="Host via native Better Me.app menu bar bundle (single TCC identity).")
+    p_svc_inst = svc_sub.add_parser("install", help="Install & start OS-level Better Me background services.")
+    p_svc_inst.add_argument("target", nargs="?", default="all", choices=["all", "app", "brain", "daemon", "relay"])
+    p_svc_inst.add_argument("--app", action="store_true", help="Host via native Better Me.app menu bar bundle (macOS only).")
     p_svc_inst.add_argument("--app-bundle", default=str(DEFAULT_APP_BUNDLE), help="Path to Better Me.app bundle.")
     p_svc_inst.add_argument("--with-relay", action="store_true", default=None, help="Also install local Feishu relay service.")
     p_svc_inst.add_argument("--no-relay", action="store_true", help="Skip installing local Feishu relay service.")
     p_svc_inst.add_argument("--relay-host", default="0.0.0.0")
     p_svc_inst.add_argument("--relay-port", type=int, default=8780)
+    p_svc_inst.add_argument("--brain-host", default="127.0.0.1")
+    p_svc_inst.add_argument("--brain-port", type=int, default=8790)
     p_svc_inst.add_argument("--wake-every-min", type=int, default=60)
     p_svc_inst.add_argument("--poll-sec", type=int, default=3)
     p_svc_inst.add_argument("--no-macos-notify", action="store_true")
 
     for act in ("start", "stop", "restart", "uninstall"):
-        p_act = svc_sub.add_parser(act, help=f"{act.capitalize()} managed Better Me launchd service(s).")
-        p_act.add_argument("target", nargs="?", default="all", choices=["all", "app", "daemon", "relay"])
+        p_act = svc_sub.add_parser(act, help=f"{act.capitalize()} managed Better Me background service(s).")
+        p_act.add_argument("target", nargs="?", default="all", choices=["all", "app", "brain", "daemon", "relay"])
 
     p_svc_st = svc_sub.add_parser("status", help="Show status and PIDs of managed Better Me services.")
-    p_svc_st.add_argument("target", nargs="?", default="all", choices=["all", "app", "daemon", "relay"])
+    p_svc_st.add_argument("target", nargs="?", default="all", choices=["all", "app", "brain", "daemon", "relay"])
     p_svc_st.add_argument("--json", action="store_true", dest="as_json")
 
     p_svc_log = svc_sub.add_parser("logs", help="Show recent unified log output for managed services.")
-    p_svc_log.add_argument("target", nargs="?", default="all", choices=["all", "app", "daemon", "relay"])
+    p_svc_log.add_argument("target", nargs="?", default="all", choices=["all", "app", "brain", "daemon", "relay"])
     p_svc_log.add_argument("--lines", type=int, default=40)
 
     p_fs = sub.add_parser("feishu", help="Feishu connector commands (status, auth, auth-url, sync, notify-test, minutes).")
@@ -440,6 +460,38 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
+    if args.command == "brain":
+        from better_me.brain_api import DeviceRegistry
+
+        workspace.init()
+        bcmd = getattr(args, "brain_cmd", None)
+        if bcmd == "pair":
+            reg = DeviceRegistry(workspace)
+            brain_url = args.url.strip() or f"http://{config.brain_api_host}:{config.brain_api_port}"
+            info = reg.create_pair_code(ttl_seconds=args.ttl, brain_url=brain_url)
+            print(json.dumps(info, ensure_ascii=False, indent=2))
+            return 0
+        if bcmd == "devices":
+            reg = DeviceRegistry(workspace)
+            print(json.dumps(reg.list_devices(), ensure_ascii=False, indent=2))
+            return 0
+        if bcmd == "revoke":
+            reg = DeviceRegistry(workspace)
+            ok = reg.revoke_device(args.device_id)
+            print(json.dumps({"device_id": args.device_id, "revoked": ok}, ensure_ascii=False))
+            return 0 if ok else 1
+        run_daemon(
+            workspace,
+            config,
+            wake_interval_minutes=args.wake_every_min,
+            poll_seconds=args.poll_sec,
+            macos_notify=False,
+            enable_brain_api=True,
+            brain_host=args.host or config.brain_api_host,
+            brain_port=args.port if args.port is not None else config.brain_api_port,
+        )
+        return 0
+
     if args.command == "relay":
         serve_feishu_relay(config, host=args.host, port=args.port, enable_ws=not args.no_ws)
         return 0
@@ -468,6 +520,8 @@ def main(argv: list[str] | None = None) -> int:
                 with_relay=with_relay,
                 relay_host=args.relay_host,
                 relay_port=args.relay_port,
+                brain_host=args.brain_host,
+                brain_port=args.brain_port,
                 wake_every_min=args.wake_every_min,
                 poll_sec=args.poll_sec,
                 macos_notify=not args.no_macos_notify,
