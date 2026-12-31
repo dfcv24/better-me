@@ -11,6 +11,15 @@ permissions:
   packages: write
 
 jobs:
+  prepare-release:
+    if: startsWith(github.ref, 'refs/tags/')
+    name: Create GitHub Release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+
   brain-docker:
     name: Publish Multi-Arch Brain Docker Image
     runs-on: ubuntu-latest
@@ -41,7 +50,9 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
 
   edge-macos:
-    name: Build BetterMe-Edge-macos.dmg
+    name: Build & Publish BetterMe-Edge-macos.dmg
+    needs: [prepare-release]
+    if: always() && (needs.prepare-release.result == 'success' || needs.prepare-release.result == 'skipped')
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -52,14 +63,16 @@ jobs:
         run: |
           python3 macos/build_edge_app.py --dmg --output-dir dist
           ls -lh dist/BetterMe-Edge-macos.dmg
-      - uses: actions/upload-artifact@v4
+      - name: Attach macOS DMG to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
         with:
-          name: BetterMe-Edge-macos
-          path: dist/BetterMe-Edge-macos.dmg
-          compression-level: 0
+          files: dist/BetterMe-Edge-macos.dmg
 
   edge-windows:
-    name: Build BetterMe-Edge-windows-x64.zip
+    name: Build & Publish BetterMe-Edge-windows-x64.zip
+    needs: [prepare-release]
+    if: always() && (needs.prepare-release.result == 'success' || needs.prepare-release.result == 'skipped')
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -81,14 +94,16 @@ jobs:
           Copy-Item dist\better-me-edge.exe dist-win\
           Copy-Item windows\install-edge.ps1 dist-win\
           Compress-Archive -Force -Path dist-win\* -DestinationPath dist\BetterMe-Edge-windows-x64.zip
-      - uses: actions/upload-artifact@v4
+      - name: Attach Windows ZIP to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
         with:
-          name: BetterMe-Edge-windows
-          path: dist/BetterMe-Edge-windows-x64.zip
-          compression-level: 0
+          files: dist/BetterMe-Edge-windows-x64.zip
 
   edge-android:
-    name: Build BetterMe-Edge-android.apk
+    name: Build & Publish BetterMe-Edge-android.apk
+    needs: [prepare-release]
+    if: always() && (needs.prepare-release.result == 'success' || needs.prepare-release.result == 'skipped')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -105,32 +120,8 @@ jobs:
           gradle :app:assembleRelease --no-daemon
           cp app/build/outputs/apk/release/app-release.apk BetterMe-Edge-android.apk
           ls -lh BetterMe-Edge-android.apk
-      - uses: actions/upload-artifact@v4
+      - name: Attach Android APK to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
         with:
-          name: BetterMe-Edge-android
-          path: android/BetterMe-Edge-android.apk
-          compression-level: 0
-
-  publish-release:
-    if: startsWith(github.ref, 'refs/tags/')
-    needs: [brain-docker, edge-macos, edge-windows, edge-android]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: BetterMe-Edge-macos
-          path: release-assets
-      - uses: actions/download-artifact@v4
-        with:
-          name: BetterMe-Edge-windows
-          path: release-assets
-      - uses: actions/download-artifact@v4
-        with:
-          name: BetterMe-Edge-android
-          path: release-assets
-      - name: Verify release assets
-        run: ls -lh release-assets
-      - uses: softprops/action-gh-release@v2
-        with:
-          files: release-assets/*
-          generate_release_notes: true
+          files: android/BetterMe-Edge-android.apk
