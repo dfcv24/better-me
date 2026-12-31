@@ -48,47 +48,63 @@ Better Me is **not** another bloated "AI assistant with 100 hardcoded skills" or
 
 ---
 
-## Quick Start (Zero Hand-Editing `.env`)
+## Quick Start (3 Steps · Zero Hand-Editing Config)
 
-Zero heavy third-party runtime dependencies. Works with **OpenAI-compatible APIs** (OpenAI, DeepSeek, Qwen, OpenRouter, Ollama, vLLM), **Anthropic**, and **Gemini**.
+Zero heavy runtime dependencies. Works with **OpenAI-compatible APIs** (OpenAI, DeepSeek, Qwen, OpenRouter, Ollama, vLLM), **Anthropic**, and **Gemini**.
 
-### 1. Deploy Your Private Brain (Ubuntu / Mac mini / Cloud VM)
+### Step 1 · Start Your Private Brain
 
 ```bash
 git clone https://github.com/dfcv24/better-me.git && cd better-me
 ```
 
-Then pick the single command matching your host — the script starts Brain and **prints a one-time `bm://pair?...` URI directly in your terminal** (no separate browser initialization required):
+Choose the one command that matches where your Brain runs:
 
-| Your Host Environment | One-Command Install |
-|---|---|
-| **No domain / Home Ubuntu / Unfiled Cloud VM (Recommended)** | `EASYTIER_NETWORK_NAME=mybm EASYTIER_NETWORK_SECRET=StrongPass bash deploy/install-brain.sh --profile easytier` *(or `--profile tailscale`)* |
-| **Cloud VM with your own domain (Auto HTTPS)** | `BRAIN_DOMAIN=brain.example.com bash deploy/install-brain.sh --profile caddy` |
-| **Cloud VM with NO domain (Free `sslip.io` Auto HTTPS)** | `bash deploy/install-brain.sh --auto-https` *(requires open ports 80/443)* |
-| **Home LAN / Local Testing** | `BRAIN_BIND_IP=0.0.0.0 bash deploy/install-brain.sh` *(or `--native` for Mac mini `launchd` / Ubuntu `systemd`)* |
+- **Cloud VM (Auto HTTPS)**
+  ```bash
+  # With your own domain:
+  BRAIN_DOMAIN=brain.example.com bash deploy/install-brain.sh --profile caddy
 
-> *(Optional)* Prefer a visual Web UI for editing LLM keys, external push channels, or managing paired devices? Open `<your-brain-url>/setup` anytime (protected by a one-time `setup_token` printed in `docker logs better-me-brain`).
+  # Or without a domain (free sslip.io HTTPS; open ports 80/443):
+  bash deploy/install-brain.sh --auto-https
+  ```
+- **Home Host / NAS / Local Machine (No Public IP Required)**
+  ```bash
+  # Private P2P mesh (EasyTier — works behind NAT, no domain needed):
+  EASYTIER_NETWORK_NAME=mybm EASYTIER_NETWORK_SECRET=StrongPass bash deploy/install-brain.sh --profile easytier
 
-### 2. Connect Your Mac or Windows Edge Companion
+  # Or trusted home LAN only:
+  BRAIN_BIND_IP=0.0.0.0 bash deploy/install-brain.sh
+  ```
 
-```bash
-# Start lightweight Edge companion + localhost control UI (http://127.0.0.1:8791)
-# Paste your bm://pair?... URI in the browser — zero config file editing:
-PYTHONPATH=src python3 -m better_me_edge.cli ui
+> Using existing Nginx, `frp`, Tailscale, Cloudflare Tunnel, native Mac mini `launchd` / Ubuntu `systemd`, or headless CLI pairing? See **[Advanced Deployment Guide](docs/advanced-deploy.md)**.
 
-# Or via CLI:
-better-me-edge pair "bm://pair?url=http%3A%2F%2F100.64.0.10%3A8790&code=..."
-better-me-edge project add ~/code/my-app --policy normal --git-watch
-better-me-edge doctor
+### Step 2 · Finish the 3-Step Web Wizard
+
+The installer prints a one-click setup link with your one-time token pre-filled:
+
+```text
+👉 https://<your-brain-url>/setup?token=bms_...
 ```
 
-> **Windows 10/11**: Run `powershell -ExecutionPolicy Bypass -File windows\install-edge.ps1` to install and register auto-start on login.  
-> **macOS standalone app**: Run `python3 macos/build_edge_app.py --dmg` (or grab prebuilt `.dmg` / `.zip` from GitHub Releases).  
-> **Android Edge APK**: Install `BetterMe-Edge-android.apk` from GitHub Releases (native Kotlin app with Foreground Service SSE push notifications, notification-bar Approve/Dismiss buttons, quick chat, offline note queue, and Android Share Intent — zero Google FCM required).
+Open it in your browser to finish setup in under a minute:
+1. **Set Admin Password** (the one-time token is auto-filled and immediately burned)
+2. **Connect Your LLM** (API key is saved locally to `.env` and never echoed back)
+3. **Scan or Copy Pairing Code** (offline QR code + 1-click `bm://pair?...` URI)
 
-### 3. Feed Your Memory Back into Coding Agents via Read-Only MCP
+### Step 3 · Install Better Me Edge & Pair
 
-Add to Antigravity, Claude Code, Codex, or Cursor MCP configuration:
+Download the installer for your device from **[GitHub Releases](https://github.com/dfcv24/better-me/releases)**:
+
+- **macOS (`BetterMe-Edge-macos.dmg`)** — Drag to Applications, launch, paste the `bm://pair?...` URI.
+- **Windows (`BetterMe-Edge-windows-x64.zip`)** — Unzip and run (or `powershell -ExecutionPolicy Bypass -File windows\install-edge.ps1`).
+- **Android (`BetterMe-Edge-android.apk`)** — Install APK, scan the QR code (or paste URI) for native SSE push notifications, quick chat, offline notes, and Share Intent — zero Google FCM required.
+- **From source (CLI / local UI)**:
+  ```bash
+  PYTHONPATH=src python3 -m better_me_edge.cli ui   # opens http://127.0.0.1:8791
+  ```
+
+*(Optional)* **Feed your long-term memory back into coding agents** (Antigravity, Claude Code, Codex, Cursor) via read-only stdio MCP:
 
 ```json
 {
@@ -125,7 +141,8 @@ Available strictly read-only tools:
 
 - **Product First Principles**: [docs/01-product-principles.md](docs/01-product-principles.md)
 - **Phase 1 Core Architecture**: [docs/02-phase1-architecture.md](docs/02-phase1-architecture.md)
-- **Brain + Edge Distributed Architecture & Deployment**: [docs/04-brain-edge-architecture.md](docs/04-brain-edge-architecture.md)
+- **Brain + Edge Distributed Architecture**: [docs/04-brain-edge-architecture.md](docs/04-brain-edge-architecture.md)
+- **Advanced Deployment (Nginx, frp, Tailscale, Cloudflare, Native, Backups)**: [docs/advanced-deploy.md](docs/advanced-deploy.md)
 - **Protocol v1 OpenAPI Specification**: [docs/openapi.yaml](docs/openapi.yaml)
 - **Feishu / Lark Setup Guide**: [docs/03-feishu-setup.md](docs/03-feishu-setup.md)
 - **Security Policy**: [SECURITY.md](SECURITY.md) · **Contributing**: [CONTRIBUTING.md](CONTRIBUTING.md) · **License**: [MIT](LICENSE)

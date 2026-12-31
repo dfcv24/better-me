@@ -937,6 +937,12 @@ def run_daemon(
         )
         setup_tok = brain_service.setup.auth.ensure_setup_token()
         if setup_tok:
+            display_host = "127.0.0.1" if actual_host in ("0.0.0.0", "::", "") else actual_host
+            print(
+                f"[better-me brain] FIRST-TIME SETUP URL (token pre-filled): "
+                f"http://{display_host}:{actual_port}/setup?token={setup_tok}",
+                flush=True,
+            )
             print(
                 f"[better-me brain] FIRST-TIME SETUP TOKEN (one-time): {setup_tok}",
                 flush=True,

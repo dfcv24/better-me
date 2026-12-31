@@ -18,6 +18,7 @@ from better_me.bundle import BundleSecurityError, export_workspace_bundle, impor
 from better_me.channels import TelegramChannel, send_bark_notification, send_ntfy_notification
 from better_me.config import Config
 from better_me.ingest import ingest_text
+from better_me import qr
 from better_me.workspace import Workspace
 
 
@@ -162,11 +163,18 @@ class TestSetupWebUIAndSecurity(unittest.TestCase):
         self._tmp.cleanup()
 
     def test_setup_init_csrf_secret_masking_and_headless_feishu_exchange(self) -> None:
-        # 1. HTML served with security headers
+        # 1. HTML served with security headers, 3-step wizard, ?token= scrubber & offline SVG QR
         st, body, hdrs = _req(f"{self.base_url}/setup")
         self.assertEqual(st, 200)
         self.assertEqual(hdrs.get("x-frame-options"), "DENY")
-        self.assertIn("Better Me Brain", body.get("html", ""))
+        html = body.get("html", "")
+        self.assertIn("Better Me Brain", html)
+        self.assertIn("wizardStepper", html)
+        self.assertIn("wizardStep2", html)
+        self.assertIn("wizardStep3", html)
+        self.assertIn("history.replaceState", html)
+        self.assertIn("http://www.w3.org/2000/svg", html)
+        self.assertNotIn("qrserver.com", html)
 
         # 2. Unauthenticated state shows uninitialized
         st_s, state0, _ = _req(f"{self.base_url}/setup/api/state")
@@ -245,7 +253,7 @@ class TestSetupWebUIAndSecurity(unittest.TestCase):
         self.assertTrue(state1["settings"]["has_api_key"])
         self.assertNotIn("sk-super-secret-value-123456", json.dumps(state1))
 
-        # 7. Generate pair code through Setup API
+        # 7. Generate pair code through Setup API (includes offline SVG QR path)
         st_p, p_body, _ = _req(
             f"{self.base_url}/setup/api/pair-code",
             method="POST",
@@ -254,6 +262,9 @@ class TestSetupWebUIAndSecurity(unittest.TestCase):
         )
         self.assertEqual(st_p, 200)
         self.assertIn("bm://pair?", p_body["pairing_uri"])
+        self.assertIsInstance(p_body.get("qr_size"), int)
+        self.assertGreater(p_body["qr_size"], 25)
+        self.assertTrue(str(p_body.get("qr_path") or "").startswith("M"))
 
         # 8. Headless no-SSH Feishu OAuth URL paste exchange
         with patch("better_me.setup_ui.FeishuConnector.exchange_code", return_value={"user_name": "Alex", "open_id": "ou_123"}) as mock_ex:
@@ -319,6 +330,121 @@ class TestWorkspaceBundleSecurity(unittest.TestCase):
             zf.writestr(zi, "/etc/passwd")
         with self.assertRaises(BundleSecurityError):
             import_workspace_bundle(ws, buf3.getvalue())
+
+
+class TestOfflineQREncoder(unittest.TestCase):
+    def _decode_and_verify_iso_qr(self, matrix: list[list[bool]]) -> str:
+        """Independently read format bits, unmask, extract codewords, verify RS ECC, and decode Byte payload."""
+        n = len(matrix)
+        self.assertEqual((n - 17) % 4, 0)
+        version = (n - 17) // 4
+
+        # Verify dark module and finder corners
+        self.assertTrue(matrix[n - 8][8])
+        for fr, fc in ((0, 0), (0, n - 7), (n - 7, 0)):
+            for i in range(7):
+                self.assertTrue(matrix[fr][fc + i])
+                self.assertTrue(matrix[fr + 6][fc + i])
+                self.assertTrue(matrix[fr + i][fc])
+                self.assertTrue(matrix[fr + i][fc + 6])
+
+        # Verify both format info copies match and recover mask
+        c1 = (
+            [matrix[i][8] for i in range(6)]
+            + [matrix[7][8], matrix[8][8], matrix[8][7]]
+            + [matrix[8][14 - i] for i in range(9, 15)]
+        )
+        c2 = [matrix[8][n - 1 - i] for i in range(8)] + [matrix[n - 15 + i][8] for i in range(8, 15)]
+        self.assertEqual(c1, c2)
+        fmt_val = sum((1 << i) for i, bit in enumerate(c1) if bit)
+        unmasked_fmt = fmt_val ^ 0x5412
+        data5 = unmasked_fmt >> 10
+        ecc_bits = data5 >> 3
+        mask = data5 & 0b111
+        self.assertEqual(ecc_bits, 0b01)  # ECC Level L
+        self.assertEqual(fmt_val, qr._bch_format_bits(ecc_bits, mask))
+
+        # Reconstruct function mask and read interleaved data+ECC bits
+        _, is_func = qr._draw_function_patterns(version)
+        spec = next(s for s in qr._VERSION_L_SPECS if s[0] == version)
+        _, ecc_len, blocks = spec
+        total_cw = sum(cnt * (k + ecc_len) for cnt, k in blocks)
+
+        bits: list[int] = []
+        upward = True
+        col = n - 1
+        while col >= 1 and len(bits) < total_cw * 8:
+            if col == 6:
+                col -= 1
+            rows = range(n - 1, -1, -1) if upward else range(n)
+            for r in rows:
+                for dc in (0, -1):
+                    c = col + dc
+                    if not is_func[r][c] and len(bits) < total_cw * 8:
+                        val = matrix[r][c]
+                        if qr._mask_bit(mask, r, c):
+                            val = not val
+                        bits.append(1 if val else 0)
+            upward = not upward
+            col -= 2
+
+        codewords = [sum(bits[i + j] << (7 - j) for j in range(8)) for i in range(0, len(bits), 8)]
+
+        # De-interleave data & ECC blocks and verify every RS block matches exact ECC
+        block_sizes = [k for cnt, k in blocks for _ in range(cnt)]
+        data_blocks: list[list[int]] = [[] for _ in block_sizes]
+        ecc_blocks: list[list[int]] = [[] for _ in block_sizes]
+        idx = 0
+        for pos in range(max(block_sizes)):
+            for bi, k in enumerate(block_sizes):
+                if pos < k:
+                    data_blocks[bi].append(codewords[idx])
+                    idx += 1
+        for _ in range(ecc_len):
+            for bi in range(len(block_sizes)):
+                ecc_blocks[bi].append(codewords[idx])
+                idx += 1
+        self.assertEqual(idx, len(codewords))
+
+        for dblk, eblk in zip(data_blocks, ecc_blocks):
+            self.assertEqual(qr._rs_remainder(dblk, ecc_len), eblk)
+
+        # Decode Byte mode (0100) payload from concatenated data blocks
+        all_data = [b for dblk in data_blocks for b in dblk]
+        dbits = [(b >> (7 - j)) & 1 for b in all_data for j in range(8)]
+        mode = sum(dbits[i] << (3 - i) for i in range(4))
+        self.assertEqual(mode, 0b0100)
+        cc_len = 8 if version <= 9 else 16
+        byte_len = sum(dbits[4 + i] << (cc_len - 1 - i) for i in range(cc_len))
+        start = 4 + cc_len
+        out_bytes = bytes(
+            sum(dbits[start + k * 8 + j] << (7 - j) for j in range(8))
+            for k in range(byte_len)
+        )
+        return out_bytes.decode("utf-8")
+
+    def test_iso_vectors_and_full_roundtrip_across_versions(self) -> None:
+        self.assertEqual(qr._bch_format_bits(0b01, 0), 0b111011111000100)
+        self.assertEqual(qr._bch_format_bits(0b01, 1), 0b111001011110011)
+        self.assertEqual(qr._bch_version_bits(7), 0b000111110010010100)
+        self.assertEqual(qr._rs_generator(7), [1, 127, 122, 154, 164, 11, 68, 117])
+
+        samples = [
+            "hello",  # V1 (1 block)
+            "bm://pair?url=https%3A%2F%2Fbrain.example.com&code=bmp_test1234567890",  # V4 (1 block)
+            "bm://pair?url=https%3A%2F%2F123-45-67-89.sslip.io&code=" + "a" * 70,  # V6 (2 blocks)
+            "bm://pair?url=https%3A%2F%2F123-45-67-89.sslip.io&code=" + "b" * 95,  # V7 (version info + 2 blocks)
+            "bm://pair?url=https%3A%2F%2Flong-host.example.com&code=" + "c" * 200,  # V10 (16-bit count + unequal blocks)
+        ]
+        for s in samples:
+            mat = qr.encode_qr_matrix(s)
+            decoded = self._decode_and_verify_iso_qr(mat)
+            self.assertEqual(decoded, s)
+
+        svg = qr.render_qr_svg(samples[1])
+        self.assertTrue(svg.startswith("<svg "))
+        self.assertIn('fill="#ffffff"', svg)
+        self.assertIn('fill="#000000"', svg)
 
 
 if __name__ == "__main__":

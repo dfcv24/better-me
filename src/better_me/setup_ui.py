@@ -32,6 +32,7 @@ from better_me.config import Config
 from better_me.connectors.feishu import FeishuConnector
 from better_me.llm import create_llm_client
 from better_me.ocr import detect_ocr_backend
+from better_me.qr import encode_qr_svg_path
 from better_me.workspace import Workspace, atomic_write_text, utc_now_iso
 from better_me_protocol.redact import redact_secrets
 from better_me_protocol.schema import ProtocolValidationError
@@ -525,6 +526,13 @@ class SetupController:
             info = self.registry.create_pair_code(ttl_seconds=ttl, brain_url=brain_url)
         except (ProtocolValidationError, ValueError) as exc:
             return HTTPStatus.BAD_REQUEST, {"error": str(exc)}
+        uri = str(info.get("pairing_uri") or "").strip()
+        if uri:
+            try:
+                qr_size, qr_path = encode_qr_svg_path(uri)
+                info = {**info, "qr_size": qr_size, "qr_path": qr_path}
+            except ValueError:
+                pass
         return HTTPStatus.OK, info
 
     def handle_revoke_device(self, payload: Any) -> tuple[int, dict[str, Any]]:
@@ -581,7 +589,7 @@ class SetupController:
 
 
 SETUP_HTML = """<!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -590,69 +598,167 @@ SETUP_HTML = """<!DOCTYPE html>
   :root { --bg:#0d1117; --card:#161b22; --border:#30363d; --text:#e6edf3; --muted:#8b949e; --accent:#58a6ff; --ok:#3fb950; --danger:#f85149; }
   * { box-sizing:border-box; }
   body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--text); line-height:1.5; }
-  .wrap { max-width:860px; margin:32px auto; padding:0 16px 48px; }
-  h1 { font-size:22px; margin:0 0 6px; }
-  .sub { color:var(--muted); font-size:13px; margin-bottom:24px; }
-  .card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:18px 20px; margin-bottom:16px; }
-  .card h2 { font-size:15px; margin:0 0 12px; display:flex; align-items:center; justify-content:space-between; }
+  .wrap { max-width:860px; margin:28px auto; padding:0 16px 56px; }
+  h1 { font-size:22px; margin:0 0 4px; }
+  .sub { color:var(--muted); font-size:13px; margin-bottom:20px; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:20px 22px; margin-bottom:16px; }
+  .card h2 { font-size:15px; margin:0 0 12px; display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; }
   label { display:block; font-size:12px; color:var(--muted); margin:10px 0 4px; }
-  input, select { width:100%; padding:8px 10px; border-radius:6px; border:1px solid var(--border); background:#0d1117; color:var(--text); font-size:13px; }
+  input, select { width:100%; padding:9px 11px; border-radius:6px; border:1px solid var(--border); background:#0d1117; color:var(--text); font-size:13px; }
+  input:focus, select:focus { outline:none; border-color:var(--accent); }
   .row { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
-  button { background:var(--accent); color:#0d1117; border:none; border-radius:6px; padding:8px 14px; font-weight:600; font-size:13px; cursor:pointer; margin-top:12px; }
+  @media (max-width:640px) { .row { grid-template-columns:1fr; } .pair-grid { flex-direction:column; } }
+  button { background:var(--accent); color:#0d1117; border:none; border-radius:6px; padding:8px 14px; font-weight:600; font-size:13px; cursor:pointer; margin-top:12px; margin-right:6px; }
   button.sec { background:#21262d; color:var(--text); border:1px solid var(--border); }
+  button.link { background:transparent; color:var(--muted); border:none; font-weight:500; padding:8px 6px; text-decoration:underline; }
   button.danger { background:transparent; color:var(--danger); border:1px solid var(--danger); padding:4px 10px; margin-top:0; font-size:12px; }
-  .pill { font-size:11px; padding:2px 8px; border-radius:12px; background:#21262d; color:var(--muted); }
+  .pill { font-size:11px; padding:2px 8px; border-radius:12px; background:#21262d; color:var(--muted); display:inline-block; }
   .pill.ok { color:var(--ok); border:1px solid rgba(63,185,80,.4); }
-  .mono { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; background:#0d1117; padding:10px; border-radius:6px; border:1px solid var(--border); word-break:break-all; font-size:12px; margin-top:10px; }
-  .msg { font-size:12px; margin-top:8px; color:var(--ok); }
+  .mono { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; background:#0d1117; padding:10px 12px; border-radius:6px; border:1px solid var(--border); word-break:break-all; font-size:12px; margin-top:10px; }
+  .msg { font-size:12px; margin-top:8px; color:var(--ok); min-height:18px; }
   .msg.err { color:var(--danger); }
-  table { width:100%; border-collapse:collapse; font-size:12px; margin-top:10px; }
-  th, td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--border); }
-  .hide { display:none; }
+  table { width:100%; border-collapse:collapse; font-size:12px; margin-top:12px; }
+  th, td { text-align:left; padding:7px 8px; border-bottom:1px solid var(--border); }
+  .hide { display:none !important; }
+  .stepper { display:grid; grid-template-columns:repeat(3,1fr); gap:10px; margin-bottom:18px; }
+  .step-item { background:var(--card); border:1px solid var(--border); border-radius:8px; padding:10px 12px; font-size:12px; color:var(--muted); display:flex; align-items:center; gap:8px; }
+  .step-item .num { width:22px; height:22px; border-radius:50%; background:#21262d; color:var(--muted); display:inline-flex; align-items:center; justify-content:center; font-weight:700; font-size:11px; flex-shrink:0; }
+  .step-item.active { border-color:var(--accent); color:var(--text); }
+  .step-item.active .num { background:var(--accent); color:#0d1117; }
+  .step-item.done { border-color:rgba(63,185,80,.45); color:var(--ok); }
+  .step-item.done .num { background:var(--ok); color:#0d1117; }
+  .pair-grid { display:flex; gap:18px; align-items:flex-start; margin-top:14px; }
+  .qr-box { background:#ffffff; padding:10px; border-radius:10px; width:196px; height:196px; flex-shrink:0; display:flex; align-items:center; justify-content:center; }
+  .qr-box svg { width:100%; height:100%; display:block; }
+  .pair-info { flex:1; min-width:0; }
+  .hint-list { margin:10px 0 0; padding-left:18px; font-size:12px; color:var(--muted); }
+  .hint-list li { margin:4px 0; }
+  .banner { background:rgba(88,166,255,.08); border:1px solid rgba(88,166,255,.35); border-radius:8px; padding:10px 14px; margin-bottom:16px; font-size:12px; display:flex; align-items:center; justify-content:space-between; gap:10px; }
 </style>
 </head>
 <body>
 <div class="wrap">
-  <div style="display:flex;align-items:center;justify-content:space-between;">
+  <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:16px;">
     <div>
       <h1>Better Me Brain</h1>
-      <div class="sub" data-i18n="sub">Single-tenant 24/7 personal brain · Setup, multi-device pairing &amp; optional external channels</div>
+      <div class="sub" style="margin-bottom:0;" data-i18n="sub">Single-tenant 24/7 personal brain · 3-step setup &amp; multi-device pairing</div>
     </div>
-    <button class="sec" style="margin:0;padding:5px 10px;font-size:12px;" onclick="toggleLang()" id="langBtn">中文</button>
+    <div style="display:flex;gap:8px;align-items:center;">
+      <button class="sec hide" style="margin:0;padding:5px 10px;font-size:12px;" onclick="openWizardFromDash()" id="resumeWizBtn" data-i18n="btn_open_wiz">Setup Wizard</button>
+      <button class="sec" style="margin:0;padding:5px 10px;font-size:12px;" onclick="toggleLang()" id="langBtn">中文</button>
+    </div>
   </div>
 
+  <!-- 3-Step Onboarding Stepper -->
+  <div id="wizardStepper" class="stepper hide">
+    <div class="step-item" id="st1"><span class="num">1</span><span data-i18n="step1_t">Set Admin Password</span></div>
+    <div class="step-item" id="st2"><span class="num">2</span><span data-i18n="step2_t">Connect LLM</span></div>
+    <div class="step-item" id="st3"><span class="num">3</span><span data-i18n="step3_t">Pair Edge Device</span></div>
+  </div>
+
+  <!-- Step 1: First-Time Security Initialization -->
   <div id="initCard" class="card hide">
-    <h2 data-i18n="init_h">First-Time Security Initialization</h2>
-    <div class="sub" data-i18n="init_sub">Copy the one-time <code>setup_token</code> from Brain startup logs (or <code>docker logs</code>) and set an admin password (8+ chars).</div>
-    <label data-i18n="lbl_token">One-time Setup Token</label>
-    <input id="setupToken" placeholder="bms_..." autocomplete="off" />
-    <label data-i18n="lbl_set_pw">Set Admin Password</label>
-    <input id="initPassword" type="password" placeholder="At least 8 characters" />
-    <button onclick="doInit()" data-i18n="btn_init">Initialize &amp; Sign In</button>
+    <h2 data-i18n="init_h">Step 1 · Set Admin Password</h2>
+    <div id="tokenAutoBadge" class="pill ok hide" style="margin-bottom:10px;" data-i18n="tok_auto">✓ One-time setup token auto-filled from launch link</div>
+    <div id="tokenFieldWrap">
+      <div class="sub" style="margin-bottom:8px;" data-i18n="init_sub">Copy the one-time setup_token from Brain startup logs (or docker logs) and set an admin password (8+ chars).</div>
+      <label data-i18n="lbl_token">One-time Setup Token</label>
+      <input id="setupToken" placeholder="bms_..." autocomplete="off" />
+    </div>
+    <label data-i18n="lbl_set_pw">Admin Password (8+ characters)</label>
+    <input id="initPassword" type="password" placeholder="At least 8 characters" onkeydown="if(event.key==='Enter')doInit()" />
+    <div>
+      <button onclick="doInit()" data-i18n="btn_init">Initialize &amp; Continue →</button>
+      <button id="showTokenBtn" class="link hide" onclick="revealTokenInput()" data-i18n="btn_edit_tok">Edit token</button>
+    </div>
     <div id="initMsg" class="msg"></div>
   </div>
 
+  <!-- Returning Admin Sign In -->
   <div id="loginCard" class="card hide">
     <h2 data-i18n="login_h">Admin Sign In</h2>
     <label data-i18n="lbl_pw">Admin Password</label>
-    <input id="loginPassword" type="password" />
+    <input id="loginPassword" type="password" onkeydown="if(event.key==='Enter')doLogin()" />
     <button onclick="doLogin()" data-i18n="btn_login">Sign In</button>
     <div id="loginMsg" class="msg"></div>
   </div>
 
+  <!-- Step 2: Configure LLM Model (Wizard) -->
+  <div id="wizardStep2" class="card hide">
+    <h2><span data-i18n="wiz2_h">Step 2 · Configure LLM Provider</span> <span class="pill" data-i18n="wiz2_pill">Saved safely to .env</span></h2>
+    <div class="sub" style="margin-bottom:12px;" data-i18n="wiz2_sub">Supports OpenAI, DeepSeek, Qwen, OpenRouter, Ollama, Gemini, and Anthropic. Your API key is never echoed back to the browser.</div>
+    <div class="row">
+      <div><label>Provider</label><select id="wiz_BETTER_ME_PROVIDER"><option value="openai_compat">openai_compat (OpenAI/DeepSeek/Qwen/Ollama)</option><option value="gemini">gemini</option><option value="anthropic">anthropic</option></select></div>
+      <div><label>Model</label><input id="wiz_BETTER_ME_MODEL" placeholder="gpt-4.1 / deepseek-chat / gemini-2.5-pro" /></div>
+      <div><label>Base URL</label><input id="wiz_BETTER_ME_BASE_URL" placeholder="Optional for official endpoints" /></div>
+      <div><label data-i18n="lbl_apikey">API Key (leave blank to keep saved secret)</label><input id="wiz_BETTER_ME_API_KEY" type="password" /></div>
+    </div>
+    <div>
+      <button onclick="wizardSaveLLM()" data-i18n="btn_save_next">Save &amp; Continue →</button>
+      <button class="sec" onclick="testLLM('wiz')" data-i18n="btn_test">Test Connection</button>
+      <button class="link" onclick="goWizardStep(3)" data-i18n="btn_skip">Skip for now →</button>
+    </div>
+    <div id="wizCfgMsg" class="msg"></div>
+  </div>
+
+  <!-- Step 3: Pair First Edge Device with Offline QR Code (Wizard) -->
+  <div id="wizardStep3" class="card hide">
+    <h2><span data-i18n="wiz3_h">Step 3 · Pair Your Edge Device</span> <span class="pill ok" data-i18n="wiz3_pill">5-min one-time code</span></h2>
+    <div class="sub" style="margin-bottom:10px;" data-i18n="wiz3_sub">Scan the QR code in Android Edge, or copy the pairing URI into Mac / Windows Edge.</div>
+    <div class="row">
+      <div>
+        <label data-i18n="lbl_url">Reachable Brain URL for Edge</label>
+        <input id="wizBrainUrlInput" placeholder="https://brain.example.com" />
+      </div>
+      <div style="display:flex;align-items:flex-end;">
+        <button class="sec" onclick="createPairCode('wiz')" data-i18n="btn_regen">Regenerate Code</button>
+      </div>
+    </div>
+    <div id="wizPairBox" class="pair-grid hide">
+      <div id="wizQrBox" class="qr-box"></div>
+      <div class="pair-info">
+        <div id="wizPairUri" class="mono" style="margin-top:0;"></div>
+        <div>
+          <button onclick="copyPairUri('wiz')" id="wizCopyBtn" data-i18n="btn_copy_uri">Copy Pairing URI</button>
+          <button class="sec" onclick="finishWizard()" data-i18n="btn_finish">Done · Open Dashboard</button>
+        </div>
+        <div id="wizPairMeta" class="msg"></div>
+        <ul class="hint-list">
+          <li data-i18n="hint_android">Android Edge: Install APK from Releases → Scan QR or paste URI.</li>
+          <li data-i18n="hint_desktop">Mac / Windows Edge: Launch Edge app → Paste URI (zero config editing).</li>
+        </ul>
+      </div>
+    </div>
+    <div id="wizPairErr" class="msg err"></div>
+  </div>
+
+  <!-- Full Management Dashboard -->
   <div id="mainPanel" class="hide">
+    <div id="incompleteBanner" class="banner hide">
+      <span data-i18n="banner_inc">Need guided setup for LLM or your first Edge device?</span>
+      <button class="sec" style="margin:0;padding:4px 10px;font-size:12px;" onclick="openWizardFromDash()" data-i18n="btn_resume">Open 3-Step Wizard</button>
+    </div>
+
     <div class="card">
       <h2><span data-i18n="sec1_h">1. Pair Better Me Edge Devices</span> <span id="statusPills"></span></h2>
       <div class="row">
         <div>
-          <label data-i18n="lbl_url">Reachable Brain URL for Edge (LAN / Tailscale / EasyTier / HTTPS domain)</label>
-          <input id="brainUrlInput" placeholder="http://100.64.0.10:8790" />
+          <label data-i18n="lbl_url">Reachable Brain URL for Edge</label>
+          <input id="brainUrlInput" placeholder="http://10.144.144.10:8790" />
         </div>
         <div style="display:flex;align-items:flex-end;">
-          <button onclick="createPairCode()" data-i18n="btn_pair">Generate 5-Min One-Time Pair Code</button>
+          <button onclick="createPairCode('dash')" data-i18n="btn_pair">Generate 5-Min One-Time Pair Code</button>
         </div>
       </div>
-      <div id="pairResult" class="mono hide"></div>
+      <div id="dashPairBox" class="pair-grid hide">
+        <div id="dashQrBox" class="qr-box"></div>
+        <div class="pair-info">
+          <div id="pairResult" class="mono" style="margin-top:0;"></div>
+          <button class="sec" onclick="copyPairUri('dash')" id="dashCopyBtn" data-i18n="btn_copy_uri">Copy Pairing URI</button>
+          <div id="dashPairMeta" class="msg"></div>
+        </div>
+      </div>
+      <div id="dashPairErr" class="msg err"></div>
       <table id="deviceTable"><thead><tr><th data-i18n="th_dev">Device</th><th data-i18n="th_plat">Platform</th><th>Device ID</th><th data-i18n="th_seen">Last Seen</th><th data-i18n="th_act">Action</th></tr></thead><tbody></tbody></table>
     </div>
 
@@ -667,7 +773,7 @@ SETUP_HTML = """<!DOCTYPE html>
         <div><label data-i18n="lbl_fbmin">Off-desk Fallback Delay (minutes)</label><input id="cfg_BETTER_ME_EDGE_FALLBACK_MIN" type="number" min="0" /></div>
       </div>
       <button onclick="saveSettings()" data-i18n="btn_save">Save Settings</button>
-      <button class="sec" onclick="testLLM()" data-i18n="btn_test">Test LLM Connection</button>
+      <button class="sec" onclick="testLLM('dash')" data-i18n="btn_test">Test Connection</button>
       <div id="cfgMsg" class="msg"></div>
     </div>
 
@@ -687,7 +793,7 @@ SETUP_HTML = """<!DOCTYPE html>
       <button class="sec" onclick="getFeishuUrl()" data-i18n="btn_fs_url">Get Feishu OAuth Link (No-SSH)</button>
       <div id="feishuAuthBox" class="hide" style="margin-top:10px;">
         <div id="feishuAuthLink" class="mono"></div>
-        <label data-i18n="lbl_fs_cb">Paste the redirected callback URL (containing <code>?code=...</code>) here:</label>
+        <label data-i18n="lbl_fs_cb">Paste redirected callback URL (?code=...) here:</label>
         <input id="feishuCallbackUrl" placeholder="http://127.0.0.1:8765/oauth/feishu/callback?code=..." />
         <button class="sec" onclick="completeFeishuOAuth()" data-i18n="btn_fs_done">Complete Feishu Auth</button>
       </div>
@@ -705,46 +811,134 @@ SETUP_HTML = """<!DOCTYPE html>
 <script>
 const I18N = {
   en: {
-    sub: "Single-tenant 24/7 personal brain · Setup, multi-device pairing & optional external channels",
-    init_h: "First-Time Security Initialization",
+    sub: "Single-tenant 24/7 personal brain · 3-step setup & multi-device pairing",
+    btn_open_wiz: "Setup Wizard",
+    step1_t: "Set Admin Password", step2_t: "Connect LLM", step3_t: "Pair Edge Device",
+    init_h: "Step 1 · Set Admin Password",
+    tok_auto: "✓ One-time setup token auto-filled from launch link",
     init_sub: "Copy the one-time setup_token from Brain startup logs (or docker logs) and set an admin password (8+ chars).",
-    lbl_token: "One-time Setup Token", lbl_set_pw: "Set Admin Password", btn_init: "Initialize & Sign In",
+    lbl_token: "One-time Setup Token", lbl_set_pw: "Admin Password (8+ characters)",
+    btn_init: "Initialize & Continue →", btn_edit_tok: "Edit token",
     login_h: "Admin Sign In", lbl_pw: "Admin Password", btn_login: "Sign In",
-    sec1_h: "1. Pair Better Me Edge Devices", lbl_url: "Reachable Brain URL for Edge (LAN / Tailscale / EasyTier / HTTPS)",
+    wiz2_h: "Step 2 · Configure LLM Provider", wiz2_pill: "Saved safely to .env",
+    wiz2_sub: "Supports OpenAI, DeepSeek, Qwen, OpenRouter, Ollama, Gemini, and Anthropic. Your API key is never echoed back.",
+    btn_save_next: "Save & Continue →", btn_skip: "Skip for now →",
+    wiz3_h: "Step 3 · Pair Your Edge Device", wiz3_pill: "5-min one-time code",
+    wiz3_sub: "Scan the QR code in Android Edge, or copy the pairing URI into Mac / Windows Edge.",
+    btn_regen: "Regenerate Code", btn_copy_uri: "Copy Pairing URI", btn_copied: "Copied ✓",
+    btn_finish: "Done · Open Dashboard",
+    hint_android: "Android Edge: Install APK from Releases → Scan QR or paste URI.",
+    hint_desktop: "Mac / Windows Edge: Launch Edge app → Paste URI (zero config editing).",
+    banner_inc: "Need guided setup for LLM or your first Edge device?", btn_resume: "Open 3-Step Wizard",
+    sec1_h: "1. Pair Better Me Edge Devices", lbl_url: "Reachable Brain URL for Edge",
     btn_pair: "Generate 5-Min One-Time Pair Code", th_dev: "Device", th_plat: "Platform", th_seen: "Last Seen", th_act: "Action",
     sec2_h: "2. LLM Provider & Notification Routing", lbl_apikey: "API Key (leave blank to keep saved secret)",
     lbl_policy: "Notification Routing Policy", lbl_fbmin: "Off-desk Fallback Delay (minutes)",
-    btn_save: "Save Settings", btn_test: "Test LLM Connection",
+    btn_save: "Save Settings", btn_test: "Test Connection",
     sec3_h: "3. Optional External Push & Chat Apps", btn_save_ext: "Save External Channels",
     btn_fs_url: "Get Feishu OAuth Link (No-SSH)", lbl_fs_cb: "Paste redirected callback URL (?code=...) here:", btn_fs_done: "Complete Feishu Auth",
-    sec4_h: "4. Import Legacy Migration Bundle (.bm-bundle)", btn_import: "Upload & Import Safely"
+    sec4_h: "4. Import Legacy Migration Bundle (.bm-bundle)", btn_import: "Upload & Import Safely",
+    no_dev: "No paired Edge devices yet", revoke: "Revoke", revoked: " (revoked)",
+    msg_saved: "Saved: ", msg_ok: "Connected: ", msg_fail: "Failed: "
   },
   zh: {
-    sub: "单租户个人常驻主脑 · 初始化、多设备配对与可选外部通道配置",
-    init_h: "首次初始化安全认证",
+    sub: "单租户个人常驻主脑 · 三步极简初始化与多端配对",
+    btn_open_wiz: "三步向导",
+    step1_t: "设置管理员口令", step2_t: "配置大模型", step3_t: "扫码/复制配对 Edge",
+    init_h: "第 1 步 · 设置管理员口令",
+    tok_auto: "✓ 已从启动链接自动填入一次性初始化令牌",
     init_sub: "请从 Brain 启动日志（或 docker logs）中复制一次性 setup_token，并设置管理员口令（至少 8 位）。",
-    lbl_token: "一次性 Setup Token", lbl_set_pw: "设置管理员口令", btn_init: "初始化并登录",
+    lbl_token: "一次性 Setup Token", lbl_set_pw: "管理员口令（至少 8 位）",
+    btn_init: "初始化并继续 →", btn_edit_tok: "手动查看/修改令牌",
     login_h: "管理员登录", lbl_pw: "管理员口令", btn_login: "登录",
-    sec1_h: "1. 配对 Better Me Edge 随身设备", lbl_url: "Edge 访问本 Brain 的地址（局域网 / Tailscale / EasyTier / HTTPS 域名）",
+    wiz2_h: "第 2 步 · 配置大模型 API", wiz2_pill: "安全写入本地 .env",
+    wiz2_sub: "支持 OpenAI、DeepSeek、Qwen、OpenRouter、Ollama、Gemini、Anthropic；密钥保存后绝不回显给浏览器。",
+    btn_save_next: "保存并进入配对 →", btn_skip: "稍后配置，直接去配对 →",
+    wiz3_h: "第 3 步 · 配对你的第一台 Edge 设备", wiz3_pill: "5 分钟一次性有效",
+    wiz3_sub: "安卓端直接扫码（或粘贴配对串），Mac / Windows 端点击复制配对串粘贴即可完成绑定。",
+    btn_regen: "重新生成配对码", btn_copy_uri: "一键复制配对串", btn_copied: "已复制 ✓",
+    btn_finish: "完成 · 进入完整控制台",
+    hint_android: "Android 端：安装 Release 中的 APK → 扫左侧二维码或粘贴配对串。",
+    hint_desktop: "Mac / Windows 端：打开 Better Me Edge → 粘贴配对串（无需手改任何配置）。",
+    banner_inc: "还没配置大模型或配对首台设备？", btn_resume: "继续三步向导",
+    sec1_h: "1. 配对 Better Me Edge 随身设备", lbl_url: "Edge 访问本 Brain 的地址",
     btn_pair: "生成 5 分钟一次性配对码", th_dev: "设备名", th_plat: "平台", th_seen: "最近活跃", th_act: "操作",
     sec2_h: "2. 大模型与推送路由策略", lbl_apikey: "API Key（留空保持已保存密钥不变）",
     lbl_policy: "推送路由策略", lbl_fbmin: "离机降级等待（分钟）",
     btn_save: "保存配置", btn_test: "测试模型连通性",
     sec3_h: "3. 可选外部推送 / 对话 App（全部按需启用）", btn_save_ext: "保存外部通道",
     btn_fs_url: "获取飞书授权链接（免 SSH）", lbl_fs_cb: "授权完成后，把浏览器跳转后的完整网址（含 ?code=...）粘贴到这里：", btn_fs_done: "完成飞书绑定",
-    sec4_h: "4. 导入旧单机迁移包（.bm-bundle）", btn_import: "上传并安全导入"
+    sec4_h: "4. 导入旧单机迁移包（.bm-bundle）", btn_import: "上传并安全导入",
+    no_dev: "暂无已配对 Edge 设备", revoke: "吊销", revoked: " (已吊销)",
+    msg_saved: "已保存: ", msg_ok: "连通成功: ", msg_fail: "失败: "
   }
 };
 let LANG = localStorage.getItem("bm_lang") || ((navigator.language || "").toLowerCase().startsWith("zh") ? "zh" : "en");
+function t(k) { return (I18N[LANG] && I18N[LANG][k]) || I18N.en[k] || k; }
 function applyLang() {
-  const dict = I18N[LANG] || I18N.en;
-  document.querySelectorAll("[data-i18n]").forEach(el => { const k = el.getAttribute("data-i18n"); if (dict[k]) el.textContent = dict[k]; });
+  document.querySelectorAll("[data-i18n]").forEach(el => { const k = el.getAttribute("data-i18n"); el.textContent = t(k); });
   document.getElementById("langBtn").textContent = LANG === "zh" ? "English" : "中文";
 }
 function toggleLang() { LANG = LANG === "zh" ? "en" : "zh"; localStorage.setItem("bm_lang", LANG); applyLang(); }
 applyLang();
+
 function esc(s) { return String(s == null ? "" : s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
 let CSRF = "";
+let WIZARD_STEP = 0; // 0 = dashboard/login, 1/2/3 = linear wizard steps
+const LAST_URI = { wiz: "", dash: "" };
+
+// Auto-fill one-time setup_token from ?token=... and immediately scrub it from browser URL bar
+(function consumeUrlToken() {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const tok = (params.get("token") || "").trim();
+    if (tok) {
+      document.getElementById("setupToken").value = tok;
+      document.getElementById("tokenAutoBadge").classList.remove("hide");
+      document.getElementById("tokenFieldWrap").classList.add("hide");
+      document.getElementById("showTokenBtn").classList.remove("hide");
+      window.history.replaceState({}, document.title, window.location.pathname);
+    }
+  } catch (_e) {}
+})();
+
+function revealTokenInput() {
+  document.getElementById("tokenFieldWrap").classList.remove("hide");
+  document.getElementById("showTokenBtn").classList.add("hide");
+}
+
+function updateStepper(step) {
+  const bar = document.getElementById("wizardStepper");
+  bar.classList.toggle("hide", step <= 0);
+  for (let i = 1; i <= 3; i++) {
+    const el = document.getElementById("st" + i);
+    el.classList.remove("active", "done");
+    if (i < step) el.classList.add("done");
+    else if (i === step) el.classList.add("active");
+  }
+}
+
+function renderQrInto(containerId, qrSize, qrPath) {
+  const box = document.getElementById(containerId);
+  box.textContent = "";
+  if (!qrSize || !qrPath) { box.classList.add("hide"); return; }
+  box.classList.remove("hide");
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", `0 0 ${qrSize} ${qrSize}`);
+  svg.setAttribute("shape-rendering", "crispEdges");
+  const bg = document.createElementNS(ns, "rect");
+  bg.setAttribute("width", String(qrSize));
+  bg.setAttribute("height", String(qrSize));
+  bg.setAttribute("fill", "#ffffff");
+  const path = document.createElementNS(ns, "path");
+  path.setAttribute("d", qrPath);
+  path.setAttribute("fill", "#000000");
+  svg.appendChild(bg);
+  svg.appendChild(path);
+  box.appendChild(svg);
+}
+
 async function api(path, method="GET", body=null) {
   const hdrs = {};
   if (CSRF) hdrs["X-CSRF-Token"] = CSRF;
@@ -753,36 +947,80 @@ async function api(path, method="GET", body=null) {
   const data = await res.json().catch(() => ({}));
   return { ok: res.ok, status: res.status, data };
 }
+
+function applyView(initialized, authenticated) {
+  document.getElementById("initCard").classList.add("hide");
+  document.getElementById("loginCard").classList.add("hide");
+  document.getElementById("wizardStep2").classList.add("hide");
+  document.getElementById("wizardStep3").classList.add("hide");
+  document.getElementById("mainPanel").classList.add("hide");
+  document.getElementById("resumeWizBtn").classList.toggle("hide", !authenticated || WIZARD_STEP > 0);
+
+  if (!initialized) {
+    WIZARD_STEP = 1;
+    updateStepper(1);
+    document.getElementById("initCard").classList.remove("hide");
+    if (document.getElementById("setupToken").value) {
+      document.getElementById("initPassword").focus();
+    }
+    return;
+  }
+  if (!authenticated) {
+    WIZARD_STEP = 0;
+    updateStepper(0);
+    document.getElementById("loginCard").classList.remove("hide");
+    return;
+  }
+  if (WIZARD_STEP === 2) {
+    updateStepper(2);
+    document.getElementById("wizardStep2").classList.remove("hide");
+  } else if (WIZARD_STEP === 3) {
+    updateStepper(3);
+    document.getElementById("wizardStep3").classList.remove("hide");
+  } else {
+    updateStepper(0);
+    document.getElementById("mainPanel").classList.remove("hide");
+  }
+}
+
 async function loadState() {
   const r = await api("/setup/api/state");
-  document.getElementById("initCard").classList.toggle("hide", r.data.initialized);
-  document.getElementById("loginCard").classList.toggle("hide", !r.data.initialized || r.data.authenticated);
-  document.getElementById("mainPanel").classList.toggle("hide", !r.data.authenticated);
+  applyView(!!r.data.initialized, !!r.data.authenticated);
   if (!r.data.authenticated) return;
   CSRF = r.data.csrf_token || "";
-  if (r.data.candidate_urls && r.data.candidate_urls.length) document.getElementById("brainUrlInput").value = r.data.candidate_urls[0];
+  if (r.data.candidate_urls && r.data.candidate_urls.length) {
+    const u = r.data.candidate_urls[0];
+    if (!document.getElementById("brainUrlInput").value) document.getElementById("brainUrlInput").value = u;
+    if (!document.getElementById("wizBrainUrlInput").value) document.getElementById("wizBrainUrlInput").value = u;
+  }
   const st = r.data.status || {};
   document.getElementById("statusPills").innerHTML = `<span class="pill ok">OCR: ${esc(st.ocr_backend)}</span> <span class="pill">inbox: ${esc(st.inbox_pending)}</span>`;
   const s = r.data.settings || {};
   for (const k of Object.keys(s)) {
     const el = document.getElementById("cfg_" + k);
     if (el && typeof s[k] === "string") el.value = s[k];
+    const wel = document.getElementById("wiz_" + k);
+    if (wel && typeof s[k] === "string") wel.value = s[k];
   }
+  const devs = r.data.devices || [];
+  document.getElementById("incompleteBanner").classList.toggle("hide", Boolean(s.has_api_key && devs.length > 0));
   const tbody = document.querySelector("#deviceTable tbody");
   tbody.innerHTML = "";
-  const devs = r.data.devices || [];
   if (!devs.length) {
-    tbody.innerHTML = "<tr><td colspan=5 style='color:#8b949e'>暂无已配对 Edge 设备</td></tr>";
+    const tr = document.createElement("tr");
+    const td = document.createElement("td");
+    td.colSpan = 5; td.style.color = "#8b949e"; td.textContent = t("no_dev");
+    tr.appendChild(td); tbody.appendChild(tr);
   } else {
     for (const d of devs) {
       const tr = document.createElement("tr");
-      const tdName = document.createElement("td"); tdName.textContent = (d.device_name || "") + (d.revoked ? " (已吊销)" : "");
+      const tdName = document.createElement("td"); tdName.textContent = (d.device_name || "") + (d.revoked ? t("revoked") : "");
       const tdPlat = document.createElement("td"); tdPlat.textContent = d.platform || "";
       const tdId = document.createElement("td"); const code = document.createElement("code"); code.textContent = d.device_id || ""; tdId.appendChild(code);
       const tdSeen = document.createElement("td"); tdSeen.textContent = String(d.last_seen_at || "").slice(0, 16);
       const tdAct = document.createElement("td");
       if (!d.revoked) {
-        const btn = document.createElement("button"); btn.className = "danger"; btn.textContent = "吊销";
+        const btn = document.createElement("button"); btn.className = "danger"; btn.textContent = t("revoke");
         btn.addEventListener("click", () => revokeDev(d.device_id));
         tdAct.appendChild(btn);
       }
@@ -790,31 +1028,112 @@ async function loadState() {
       tbody.appendChild(tr);
     }
   }
+  if (WIZARD_STEP === 3 && !LAST_URI.wiz) {
+    createPairCode("wiz");
+  }
 }
+
 async function doInit() {
   const r = await api("/setup/api/init", "POST", { setup_token: document.getElementById("setupToken").value, password: document.getElementById("initPassword").value });
   const el = document.getElementById("initMsg");
   el.className = r.ok ? "msg" : "msg err";
-  el.textContent = r.ok ? "初始化成功" : (r.data.error || "失败");
-  if (r.ok) loadState();
+  el.textContent = r.ok ? "✓" : (r.data.error || t("msg_fail"));
+  if (r.ok) {
+    WIZARD_STEP = 2;
+    await loadState();
+  }
 }
+
 async function doLogin() {
   const r = await api("/setup/api/login", "POST", { password: document.getElementById("loginPassword").value });
   const el = document.getElementById("loginMsg");
   el.className = r.ok ? "msg" : "msg err";
-  el.textContent = r.ok ? "登录成功" : (r.data.error || "登录失败");
-  if (r.ok) loadState();
+  el.textContent = r.ok ? "✓" : (r.data.error || t("msg_fail"));
+  if (r.ok) {
+    WIZARD_STEP = 0;
+    await loadState();
+  }
 }
-async function createPairCode() {
-  const r = await api("/setup/api/pair-code", "POST", { brain_url: document.getElementById("brainUrlInput").value });
-  const box = document.getElementById("pairResult");
-  box.classList.remove("hide");
-  box.textContent = r.ok ? `配对码: ${r.data.pair_code}\n配对串: ${r.data.pairing_uri || "(未填 URL)"}\n有效期至: ${r.data.expires_at}\n命令行示例: better-me-edge pair "${r.data.pairing_uri || ""}"` : (r.data.error || "失败");
+
+function openWizardFromDash() {
+  WIZARD_STEP = 2;
+  applyView(true, true);
 }
+
+function goWizardStep(step) {
+  WIZARD_STEP = step;
+  applyView(true, true);
+  if (step === 3) createPairCode("wiz");
+}
+
+function finishWizard() {
+  WIZARD_STEP = 0;
+  loadState();
+}
+
+async function wizardSaveLLM() {
+  const payload = {
+    BETTER_ME_PROVIDER: document.getElementById("wiz_BETTER_ME_PROVIDER").value,
+    BETTER_ME_MODEL: document.getElementById("wiz_BETTER_ME_MODEL").value,
+    BETTER_ME_BASE_URL: document.getElementById("wiz_BETTER_ME_BASE_URL").value,
+    BETTER_ME_API_KEY: document.getElementById("wiz_BETTER_ME_API_KEY").value
+  };
+  const r = await api("/setup/api/config", "POST", payload);
+  const el = document.getElementById("wizCfgMsg");
+  el.className = r.ok ? "msg" : "msg err";
+  el.textContent = r.ok ? (t("msg_saved") + (r.data.updated_keys || []).join(", ")) : (r.data.error || t("msg_fail"));
+  if (r.ok) {
+    WIZARD_STEP = 3;
+    LAST_URI.wiz = "";
+    await loadState();
+  }
+}
+
+async function createPairCode(mode="dash") {
+  const isWiz = mode === "wiz";
+  const urlVal = document.getElementById(isWiz ? "wizBrainUrlInput" : "brainUrlInput").value;
+  const r = await api("/setup/api/pair-code", "POST", { brain_url: urlVal });
+  const errEl = document.getElementById(isWiz ? "wizPairErr" : "dashPairErr");
+  const boxEl = document.getElementById(isWiz ? "wizPairBox" : "dashPairBox");
+  if (!r.ok) {
+    errEl.textContent = r.data.error || t("msg_fail");
+    boxEl.classList.add("hide");
+    return;
+  }
+  errEl.textContent = "";
+  boxEl.classList.remove("hide");
+  const uri = r.data.pairing_uri || "";
+  LAST_URI[mode] = uri;
+  renderQrInto(isWiz ? "wizQrBox" : "dashQrBox", r.data.qr_size, r.data.qr_path);
+  if (isWiz) {
+    document.getElementById("wizPairUri").textContent = uri || r.data.pair_code;
+    document.getElementById("wizPairMeta").textContent = `Code: ${r.data.pair_code} · Expires: ${String(r.data.expires_at || "").slice(0, 19)}`;
+  } else {
+    document.getElementById("pairResult").textContent = uri ? `${uri}\n\nCLI: better-me-edge pair "${uri}"` : `Code: ${r.data.pair_code}`;
+    document.getElementById("dashPairMeta").textContent = `Code: ${r.data.pair_code} · Expires: ${String(r.data.expires_at || "").slice(0, 19)}`;
+  }
+}
+
+async function copyPairUri(mode="dash") {
+  const uri = LAST_URI[mode] || "";
+  if (!uri) return;
+  try {
+    await navigator.clipboard.writeText(uri);
+  } catch (_e) {
+    const ta = document.createElement("textarea");
+    ta.value = uri; document.body.appendChild(ta); ta.select();
+    document.execCommand("copy"); document.body.removeChild(ta);
+  }
+  const btn = document.getElementById(mode === "wiz" ? "wizCopyBtn" : "dashCopyBtn");
+  btn.textContent = t("btn_copied");
+  setTimeout(() => { btn.textContent = t("btn_copy_uri"); }, 1800);
+}
+
 async function revokeDev(id) {
   await api("/setup/api/revoke", "POST", { device_id: id });
   loadState();
 }
+
 async function saveSettings() {
   const keys = ["BETTER_ME_PROVIDER","BETTER_ME_MODEL","BETTER_ME_BASE_URL","BETTER_ME_API_KEY","BETTER_ME_NOTIFY_POLICY","BETTER_ME_EDGE_FALLBACK_MIN","BETTER_ME_TELEGRAM_BOT_TOKEN","BETTER_ME_TELEGRAM_CHAT_ID","BETTER_ME_BARK_URL","BETTER_ME_NTFY_URL","FEISHU_APP_ID","FEISHU_APP_SECRET","FEISHU_RELAY_URL","BETTER_ME_NOTIFY_WEBHOOK"];
   const payload = {};
@@ -822,14 +1141,22 @@ async function saveSettings() {
   const r = await api("/setup/api/config", "POST", payload);
   const el = document.getElementById("cfgMsg");
   el.className = r.ok ? "msg" : "msg err";
-  el.textContent = r.ok ? ("已保存: " + (r.data.updated_keys || []).join(", ")) : (r.data.error || "失败");
+  el.textContent = r.ok ? (t("msg_saved") + (r.data.updated_keys || []).join(", ")) : (r.data.error || t("msg_fail"));
 }
-async function testLLM() {
-  const r = await api("/setup/api/test-llm", "POST", { BETTER_ME_PROVIDER: document.getElementById("cfg_BETTER_ME_PROVIDER").value, BETTER_ME_MODEL: document.getElementById("cfg_BETTER_ME_MODEL").value, BETTER_ME_BASE_URL: document.getElementById("cfg_BETTER_ME_BASE_URL").value, BETTER_ME_API_KEY: document.getElementById("cfg_BETTER_ME_API_KEY").value });
-  const el = document.getElementById("cfgMsg");
+
+async function testLLM(mode="dash") {
+  const p = mode === "wiz" ? "wiz_" : "cfg_";
+  const r = await api("/setup/api/test-llm", "POST", {
+    BETTER_ME_PROVIDER: document.getElementById(p + "BETTER_ME_PROVIDER").value,
+    BETTER_ME_MODEL: document.getElementById(p + "BETTER_ME_MODEL").value,
+    BETTER_ME_BASE_URL: document.getElementById(p + "BETTER_ME_BASE_URL").value,
+    BETTER_ME_API_KEY: document.getElementById(p + "BETTER_ME_API_KEY").value
+  });
+  const el = document.getElementById(mode === "wiz" ? "wizCfgMsg" : "cfgMsg");
   el.className = r.ok ? "msg" : "msg err";
-  el.textContent = r.ok ? ("连通成功: " + r.data.reply) : ("连通失败: " + (r.data.error || ""));
+  el.textContent = r.ok ? (t("msg_ok") + r.data.reply) : (t("msg_fail") + (r.data.error || ""));
 }
+
 async function getFeishuUrl() {
   const r = await api("/setup/api/feishu/auth-url", "POST", {});
   if (r.ok && new RegExp("^https?://", "i").test(String(r.data.authorize_url || ""))) {
@@ -841,17 +1168,19 @@ async function getFeishuUrl() {
     a.target = "_blank";
     a.rel = "noopener noreferrer";
     a.style.color = "#58a6ff";
-    a.textContent = "点此打开飞书授权页面";
+    a.textContent = LANG === "zh" ? "点此打开飞书授权页面" : "Open Feishu OAuth Page";
     box.appendChild(a);
-  } else { document.getElementById("extMsg").textContent = r.data.error || "请先保存飞书配置"; }
+  } else { document.getElementById("extMsg").textContent = r.data.error || t("msg_fail"); }
 }
+
 async function completeFeishuOAuth() {
   const r = await api("/setup/api/feishu/exchange", "POST", { callback_url: document.getElementById("feishuCallbackUrl").value });
   const el = document.getElementById("extMsg");
   el.className = r.ok ? "msg" : "msg err";
-  el.textContent = r.ok ? ("飞书绑定成功: " + (r.data.user_name || r.data.open_id)) : (r.data.error || "失败");
+  el.textContent = r.ok ? ("✓ " + (r.data.user_name || r.data.open_id)) : (r.data.error || t("msg_fail"));
   if (r.ok) loadState();
 }
+
 async function uploadBundle() {
   const f = document.getElementById("bundleFile").files[0];
   if (!f) return;
@@ -859,8 +1188,9 @@ async function uploadBundle() {
   const r = await api("/setup/api/import-bundle", "POST", buf);
   const el = document.getElementById("bundleMsg");
   el.className = r.ok ? "msg" : "msg err";
-  el.textContent = r.ok ? `导入成功：${r.data.imported_count} 个文件 (commit ${r.data.commit})` : (r.data.error || "导入失败");
+  el.textContent = r.ok ? `✓ ${r.data.imported_count} files (commit ${r.data.commit})` : (r.data.error || t("msg_fail"));
 }
+
 loadState();
 </script>
 </body>
