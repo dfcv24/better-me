@@ -1,0 +1,362 @@
+"""Zero-dependency HTTP/SSE client for Better Me Edge -> Brain Protocol v1 + cross-platform desktop notifications."""
+
+from __future__ import annotations
+
+import gzip
+import json
+import platform
+import shutil
+import subprocess
+import threading
+import time
+from typing import Any, Callable
+import urllib.error
+import urllib.request
+from urllib.parse import urlparse
+
+from better_me_edge import __version__ as EDGE_VERSION
+from better_me_edge.config import EdgeConfig
+from better_me_protocol.schema import (
+    PROTOCOL_VERSION,
+    is_private_or_loopback_url,
+    parse_pairing_uri,
+)
+
+
+class BrainClientError(RuntimeError):
+    """Base error for Edge -> Brain communication failures."""
+
+
+class InsecureBrainURLError(BrainClientError):
+    """Raised when attempting plaintext HTTP to a non-private public Brain URL."""
+
+
+def validate_brain_url_security(url: str, *, allow_insecure_public_http: bool = False) -> str:
+    clean = (url or "").strip().rstrip("/")
+    parsed = urlparse(clean)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise BrainClientError(f"Invalid Brain URL: {url!r}")
+    if parsed.scheme == "http" and not allow_insecure_public_http and not is_private_or_loopback_url(clean):
+        raise InsecureBrainURLError(
+            f"Refusing plaintext HTTP to public address {clean!r}. "
+            "Use HTTPS (e.g. Caddy / Cloudflare Tunnel) or a private LAN / Tailscale / EasyTier address."
+        )
+    return clean
+
+
+def send_desktop_notification(title: str, body: str) -> bool:
+    """Best-effort native desktop notification across macOS, Linux, and Windows (zero third-party deps)."""
+    clean_title = " ".join((title or "Better Me").splitlines()).strip()[:120]
+    clean_body = " ".join((body or "").splitlines()).strip()[:220]
+    sys_name = platform.system()
+    try:
+        if sys_name == "Darwin":
+            res = subprocess.run(
+                [
+                    "osascript",
+                    "-e",
+                    "on run argv",
+                    "-e",
+                    'display notification (item 2 of argv) with title "Better Me" subtitle (item 1 of argv)',
+                    "-e",
+                    "end run",
+                    "--",
+                    clean_title,
+                    clean_body,
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=8,
+            )
+            return res.returncode == 0
+        if sys_name == "Linux":
+            notify_bin = shutil.which("notify-send")
+            if not notify_bin:
+                return False
+            res = subprocess.run(
+                [notify_bin, f"Better Me · {clean_title}", clean_body],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=8,
+            )
+            return res.returncode == 0
+        if sys_name == "Windows":
+            ps = shutil.which("powershell") or shutil.which("pwsh")
+            if not ps:
+                return False
+            # Pass title/body via env vars to avoid PowerShell string-injection issues
+            script = (
+                "Add-Type -AssemblyName System.Windows.Forms;"
+                "$n = New-Object System.Windows.Forms.NotifyIcon;"
+                "$n.Icon = [System.Drawing.SystemIcons]::Information;"
+                "$n.Visible = $true;"
+                "$n.ShowBalloonTip(5000, $env:BM_NOTIF_TITLE, $env:BM_NOTIF_BODY, [System.Windows.Forms.ToolTipIcon]::Info);"
+            )
+            import os
+
+            env = dict(os.environ)
+            env["BM_NOTIF_TITLE"] = f"Better Me · {clean_title}"
+            env["BM_NOTIF_BODY"] = clean_body
+            res = subprocess.run(
+                [ps, "-NoProfile", "-Command", script],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+                timeout=10,
+            )
+            return res.returncode == 0
+    except Exception:  # noqa: BLE001
+        return False
+    return False
+
+
+class BrainClient:
+    """Protocol v1 client communicating with a single Better Me Brain."""
+
+    def __init__(self, config: EdgeConfig, *, timeout_sec: float = 20.0) -> None:
+        self.config = config
+        self.timeout_sec = max(2.0, float(timeout_sec))
+
+    def _base_url(self) -> str:
+        return validate_brain_url_security(
+            self.config.brain_url,
+            allow_insecure_public_http=self.config.allow_insecure_public_http,
+        )
+
+    def _headers(self, *, authenticated: bool = True, extra: dict[str, str] | None = None) -> dict[str, str]:
+        hdrs = {
+            "X-BetterMe-Protocol": str(PROTOCOL_VERSION),
+            "User-Agent": f"better-me-edge/{EDGE_VERSION}",
+        }
+        if authenticated and self.config.device_token:
+            hdrs["Authorization"] = f"Bearer {self.config.device_token}"
+        if extra:
+            hdrs.update(extra)
+        return hdrs
+
+    def _request_json(
+        self,
+        method: str,
+        url: str,
+        *,
+        payload: dict[str, Any] | None = None,
+        authenticated: bool = True,
+        compress: bool = True,
+    ) -> tuple[int, dict[str, Any]]:
+        extra: dict[str, str] = {}
+        data: bytes | None = None
+        if payload is not None:
+            raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            extra["Content-Type"] = "application/json; charset=utf-8"
+            if compress and len(raw) >= 1024:
+                data = gzip.compress(raw)
+                extra["Content-Encoding"] = "gzip"
+            else:
+                data = raw
+        req = urllib.request.Request(
+            url,
+            data=data,
+            headers=self._headers(authenticated=authenticated, extra=extra),
+            method=method,
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
+                raw_out = resp.read().decode("utf-8", errors="replace")
+                return resp.status, json.loads(raw_out) if raw_out.strip() else {}
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="replace")
+            try:
+                parsed = json.loads(body)
+            except json.JSONDecodeError:
+                parsed = {"error": body[:300]}
+            return exc.code, parsed if isinstance(parsed, dict) else {"error": str(parsed)}
+
+    def pair(
+        self,
+        *,
+        brain_url: str,
+        pair_code: str,
+        self_identities: list[dict[str, str]] | None = None,
+    ) -> dict[str, Any]:
+        """Pair this Edge device with Brain using a one-time pairing code and persist credentials."""
+        clean_url = validate_brain_url_security(
+            brain_url,
+            allow_insecure_public_http=self.config.allow_insecure_public_http,
+        )
+        if not self.config.client_fingerprint:
+            self.config.save()
+        payload = {
+            "pair_code": pair_code.strip(),
+            "client_fingerprint": self.config.client_fingerprint,
+            "device_name": self.config.device_name,
+            "platform": self.config.platform_name,
+            "edge_version": EDGE_VERSION,
+            "capabilities": self.config.enabled_capabilities(),
+            "self_identities": list(self_identities or []),
+        }
+        status, body = self._request_json(
+            "POST",
+            f"{clean_url}/v1/pair",
+            payload=payload,
+            authenticated=False,
+            compress=False,
+        )
+        if status != 200:
+            raise BrainClientError(f"Pairing failed (HTTP {status}): {body.get('error') or body}")
+
+        self.config.brain_url = clean_url
+        self.config.device_id = str(body.get("device_id") or "")
+        self.config.device_token = str(body.get("device_token") or "")
+        self.config.brain_id = str(body.get("brain_id") or "")
+        self.config.save()
+        return body
+
+    def pair_from_uri(
+        self,
+        pairing_uri: str,
+        *,
+        self_identities: list[dict[str, str]] | None = None,
+    ) -> dict[str, Any]:
+        brain_url, pair_code = parse_pairing_uri(pairing_uri)
+        return self.pair(brain_url=brain_url, pair_code=pair_code, self_identities=self_identities)
+
+    def health(self) -> tuple[bool, float, dict[str, Any]]:
+        """Probe Brain `/v1/health`. Returns (ok, latency_ms, body)."""
+        t0 = time.monotonic()
+        try:
+            url = f"{self._base_url()}/v1/health"
+            status, body = self._request_json("GET", url, authenticated=True)
+            latency_ms = round((time.monotonic() - t0) * 1000.0, 1)
+            return status == 200 and body.get("status") == "ok", latency_ms, body
+        except Exception as exc:  # noqa: BLE001
+            latency_ms = round((time.monotonic() - t0) * 1000.0, 1)
+            return False, latency_ms, {"error": str(exc)}
+
+    def post_ingest(self, endpoint: str, payload: dict[str, Any]) -> tuple[str, int, dict[str, Any]]:
+        """Post one queued item to Brain. Returns (outcome, http_status, body).
+
+        outcome is one of: 'ok' | 'retry' | 'auth_error' | 'dead_letter'.
+        """
+        ep = endpoint if endpoint.startswith("/") else f"/{endpoint}"
+        try:
+            url = f"{self._base_url()}{ep}"
+            status, body = self._request_json("POST", url, payload=payload, authenticated=True, compress=True)
+        except InsecureBrainURLError as exc:
+            return "auth_error", 0, {"error": str(exc)}
+        except Exception as exc:  # noqa: BLE001
+            return "retry", 0, {"error": str(exc)}
+
+        if 200 <= status < 300:
+            return "ok", status, body
+        if status in (401, 403):
+            return "auth_error", status, body
+        if status in (400, 413, 422):
+            return "dead_letter", status, body
+        return "retry", status, body
+
+    def chat(self, text: str, *, session_hint: str = "edge_cli") -> dict[str, Any]:
+        url = f"{self._base_url()}/v1/chat"
+        status, body = self._request_json(
+            "POST",
+            url,
+            payload={"text": text, "session_hint": session_hint},
+            authenticated=True,
+            compress=False,
+        )
+        if status != 200:
+            raise BrainClientError(f"Chat failed (HTTP {status}): {body.get('error') or body}")
+        return body
+
+    def send_outbox_feedback(
+        self,
+        item_id: str,
+        *,
+        action: str,
+        note: str = "",
+        deliver_after: str = "",
+    ) -> dict[str, Any]:
+        url = f"{self._base_url()}/v1/outbox/{item_id}/feedback"
+        status, body = self._request_json(
+            "POST",
+            url,
+            payload={"action": action, "note": note, "deliver_after": deliver_after},
+            authenticated=True,
+            compress=False,
+        )
+        if status != 200:
+            raise BrainClientError(f"Feedback failed (HTTP {status}): {body.get('error') or body}")
+        return body
+
+    def stream_events(
+        self,
+        on_event: Callable[[str, str, dict[str, Any]], None],
+        stop_event: threading.Event,
+        *,
+        initial_last_event_id: str = "",
+        on_auth_error: Callable[[str], None] | None = None,
+        reconnect_base_sec: float = 2.0,
+    ) -> None:
+        """Blocking outbound SSE loop with automatic Last-Event-ID reconnect."""
+        last_eid = initial_last_event_id
+        backoff = max(0.2, float(reconnect_base_sec))
+
+        while not stop_event.is_set():
+            try:
+                url = f"{self._base_url()}/v1/stream"
+                extra = {"Accept": "text/event-stream"}
+                if last_eid:
+                    extra["Last-Event-ID"] = last_eid
+                req = urllib.request.Request(
+                    url,
+                    headers=self._headers(authenticated=True, extra=extra),
+                    method="GET",
+                )
+                with urllib.request.urlopen(req, timeout=60) as resp:
+                    backoff = max(0.2, float(reconnect_base_sec))
+                    cur_id = ""
+                    cur_event = "message"
+                    data_lines: list[str] = []
+
+                    for raw_line in resp:
+                        if stop_event.is_set():
+                            return
+                        line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+                        if not line:
+                            if data_lines:
+                                raw_data = "\n".join(data_lines)
+                                try:
+                                    parsed = json.loads(raw_data)
+                                except json.JSONDecodeError:
+                                    parsed = {"raw": raw_data}
+                                if cur_id:
+                                    last_eid = cur_id
+                                try:
+                                    on_event(cur_id, cur_event, parsed if isinstance(parsed, dict) else {"value": parsed})
+                                except Exception:  # noqa: BLE001
+                                    pass
+                            cur_id = ""
+                            cur_event = "message"
+                            data_lines = []
+                            continue
+                        if line.startswith(":"):
+                            continue
+                        if line.startswith("id:"):
+                            cur_id = line[3:].strip()
+                        elif line.startswith("event:"):
+                            cur_event = line[6:].strip()
+                        elif line.startswith("data:"):
+                            data_lines.append(line[5:].lstrip())
+            except urllib.error.HTTPError as exc:
+                if exc.code in (401, 403):
+                    if on_auth_error:
+                        on_auth_error(f"HTTP {exc.code}: device token invalid or revoked")
+                    stop_event.wait(min(60.0, backoff * 4))
+                    continue
+                stop_event.wait(backoff)
+                backoff = min(60.0, backoff * 2)
+            except Exception:  # noqa: BLE001
+                stop_event.wait(backoff)
+                backoff = min(60.0, backoff * 2)

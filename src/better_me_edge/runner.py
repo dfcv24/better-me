@@ -1,0 +1,237 @@
+"""Edge orchestration loop: collectors -> SQLite outbox -> Brain HTTP client -> SSE desktop notifications."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import threading
+from typing import Any, Callable
+
+from better_me_edge.client import BrainClient, send_desktop_notification
+from better_me_edge.collectors.agent_logs import AgentLogsCollector
+from better_me_edge.collectors.git_docs import GitDocsCollector
+from better_me_edge.collectors.wechat_macos import WeChatMacOSEdgeCollector
+from better_me_edge.config import EdgeConfig
+from better_me_edge.queue import EdgeStore
+from better_me_protocol.redact import redact_secrets
+
+
+class EdgeRunner:
+    """Coordinates all local collectors, offline queue flushing, and outbound SSE notifications."""
+
+    def __init__(
+        self,
+        config: EdgeConfig,
+        *,
+        store: EdgeStore | None = None,
+        client: BrainClient | None = None,
+        agent_collector: AgentLogsCollector | None = None,
+        git_collector: GitDocsCollector | None = None,
+        wechat_collector: WeChatMacOSEdgeCollector | None = None,
+        notifier: Callable[[str, str], bool] = send_desktop_notification,
+    ) -> None:
+        self.config = config
+        self.store = store or EdgeStore(config.db_path)
+        self.client = client or BrainClient(config)
+        self.agent_collector = agent_collector or AgentLogsCollector(config, self.store)
+        self.git_collector = git_collector or GitDocsCollector(config, self.store)
+        self.wechat_collector = wechat_collector or WeChatMacOSEdgeCollector(config, self.store)
+        self.notifier = notifier
+        self.pocket_count: int = 0
+        self.last_auth_error: str = ""
+
+    def detect_self_identities(self) -> list[dict[str, str]]:
+        identities: list[dict[str, str]] = []
+        wx = self.wechat_collector.detect_self_identity()
+        if wx:
+            identities.append(
+                {
+                    "channel": wx["channel"],
+                    "external_id": wx["external_id"],
+                    "display_name": wx.get("display_name", ""),
+                    "verified_by": wx.get("verified_by", "chatvault_active_wxid"),
+                }
+            )
+        return identities
+
+    def collect_once(
+        self,
+        *,
+        now_ts: float | None = None,
+        flush_agents: bool = False,
+        git_backfill_commits: int = 0,
+        wechat_lookback_hours: int = 24,
+        wechat_bootstrap: bool = False,
+    ) -> dict[str, Any]:
+        agent_res = self.agent_collector.collect(now_ts=now_ts, flush_all=flush_agents)
+        git_res = self.git_collector.collect(backfill_commits=git_backfill_commits)
+        wechat_res = self.wechat_collector.collect(
+            lookback_hours=wechat_lookback_hours,
+            is_bootstrap=wechat_bootstrap,
+        )
+        return {
+            "agent_logs": agent_res,
+            "git_docs": git_res,
+            "wechat": wechat_res,
+            "queue": self.store.queue_stats(),
+        }
+
+    def flush_queue(self, *, limit: int = 50, now_ts: float | None = None) -> dict[str, Any]:
+        if not self.config.is_paired:
+            return {"sent": 0, "retried": 0, "dead_letter": 0, "auth_error": "Edge is not paired with a Brain yet."}
+
+        sent = 0
+        retried = 0
+        dead = 0
+        auth_err = ""
+
+        items = self.store.due_items(limit=limit, now_ts=now_ts)
+        for item in items:
+            outcome, status_code, body = self.client.post_ingest(item.endpoint, item.payload)
+            if outcome == "ok":
+                self.store.mark_sent(item.id)
+                sent += 1
+                self.last_auth_error = ""
+            elif outcome == "dead_letter":
+                err_msg = f"HTTP {status_code}: {body.get('error') or body}"
+                self.store.mark_dead_letter(item.id, err_msg)
+                dead += 1
+            elif outcome == "auth_error":
+                auth_err = f"HTTP {status_code}: {body.get('error') or 'Device token invalid or revoked'}"
+                self.last_auth_error = auth_err
+                break
+            else:
+                err_msg = f"HTTP {status_code}: {body.get('error') or body}"
+                self.store.mark_retry(item.id, err_msg, now_ts=now_ts)
+                retried += 1
+
+        if sent > 0:
+            self.store.set_kv(
+                "last_successful_sync_at",
+                datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
+            )
+
+        return {
+            "sent": sent,
+            "retried": retried,
+            "dead_letter": dead,
+            "auth_error": auth_err,
+            "queue": self.store.queue_stats(),
+        }
+
+    def sync_once(
+        self,
+        *,
+        now_ts: float | None = None,
+        flush_agents: bool = False,
+        git_backfill_commits: int = 0,
+    ) -> dict[str, Any]:
+        collected = self.collect_once(
+            now_ts=now_ts,
+            flush_agents=flush_agents,
+            git_backfill_commits=git_backfill_commits,
+        )
+        flushed = self.flush_queue(now_ts=now_ts)
+        return {"collected": collected, "flushed": flushed}
+
+    def start_notification_thread(
+        self,
+        stop_event: threading.Event,
+        *,
+        on_event: Callable[[str, str, dict[str, Any]], None] | None = None,
+    ) -> threading.Thread | None:
+        if not self.config.is_paired or not self.config.enable_notifications:
+            return None
+
+        last_eid = self.store.get_kv("last_sse_event_id", "")
+
+        def _handle_event(eid: str, ename: str, data: dict[str, Any]) -> None:
+            if eid and not eid.startswith("init_"):
+                self.store.set_kv("last_sse_event_id", eid)
+            if ename == "outbox_push":
+                title = str(data.get("title") or "Better Me 提醒")
+                body = str(data.get("body") or "")
+                self.notifier(title, body)
+            elif ename == "pocket_update":
+                self.pocket_count = int(data.get("on_next_chat_count") or 0)
+            if on_event is not None:
+                on_event(eid, ename, data)
+
+        def _on_auth_err(msg: str) -> None:
+            self.last_auth_error = msg
+            self.notifier("设备连接已失效", "请在 Better Me Edge 中重新配对 Brain。")
+
+        t = threading.Thread(
+            target=self.client.stream_events,
+            args=(_handle_event, stop_event),
+            kwargs={"initial_last_event_id": last_eid, "on_auth_error": _on_auth_err},
+            daemon=True,
+            name="edge-sse-stream",
+        )
+        t.start()
+        return t
+
+    def run_forever(self, *, stop_event: threading.Event | None = None) -> None:
+        stop = stop_event or threading.Event()
+        sse_thread = self.start_notification_thread(stop)
+        interval = max(5, int(self.config.sync_interval_seconds))
+        print(
+            f"[better-me-edge] running (device={self.config.device_name}, "
+            f"brain={self.config.brain_url or 'UNPAIRED'}, interval={interval}s)",
+            flush=True,
+        )
+        try:
+            while not stop.is_set():
+                try:
+                    res = self.sync_once()
+                    fl = res["flushed"]
+                    if fl.get("sent") or fl.get("dead_letter") or fl.get("auth_error"):
+                        print(
+                            f"[better-me-edge] sync: sent={fl['sent']} retried={fl['retried']} "
+                            f"dead={fl['dead_letter']} pending={fl['queue']['pending']}"
+                            + (f" auth_error={fl['auth_error']}" if fl.get("auth_error") else ""),
+                            flush=True,
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    safe_err, _ = redact_secrets(str(exc))
+                    print(f"[better-me-edge] sync error: {safe_err}", flush=True)
+                stop.wait(interval)
+        except KeyboardInterrupt:
+            stop.set()
+            if sse_thread is not None:
+                sse_thread.join(timeout=2.0)
+            print("\n[better-me-edge] stopped.")
+
+    def doctor(self) -> dict[str, Any]:
+        """Traffic-light self-check report (redacted & safe to copy into GitHub issues)."""
+        brain_ok = False
+        latency_ms = 0.0
+        brain_info: dict[str, Any] = {}
+        if self.config.is_paired:
+            brain_ok, latency_ms, brain_info = self.client.health()
+        else:
+            brain_info = {"error": "Not paired yet (run `better-me-edge pair <bm://pair?...>`)."}
+
+        qstats = self.store.queue_stats()
+        last_sync = self.store.get_kv("last_successful_sync_at", "")
+        checks = {
+            "brain": {
+                "status": "green" if brain_ok else "red",
+                "paired": self.config.is_paired,
+                "device_id": self.config.device_id,
+                "platform": self.config.platform_name,
+                "latency_ms": latency_ms,
+                "protocol_version": brain_info.get("protocol_version"),
+                "brain_version": brain_info.get("brain_version"),
+                "error": redact_secrets(str(brain_info.get("error") or ""))[0],
+            },
+            "queue": {
+                "status": "red" if qstats["dead_letter"] > 0 else ("yellow" if qstats["pending"] > 20 else "green"),
+                **qstats,
+                "last_successful_sync_at": last_sync,
+            },
+            "agent_logs": self.agent_collector.status(),
+            "git_docs": self.git_collector.status(),
+            "wechat": self.wechat_collector.status(),
+        }
+        overall = "green" if brain_ok and qstats["dead_letter"] == 0 else "red"
+        return {"overall": overall, "checks": checks}
