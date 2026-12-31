@@ -61,6 +61,27 @@ fi
 
 COMPOSE_ARGS=(-f deploy/docker-compose.yml)
 if [[ -n "$PROFILE" ]]; then
+  case "$PROFILE" in
+    easytier)
+      : "${EASYTIER_NETWORK_NAME:?使用 --profile easytier 前请先设置环境变量 EASYTIER_NETWORK_NAME}"
+      : "${EASYTIER_NETWORK_SECRET:?使用 --profile easytier 前请先设置环境变量 EASYTIER_NETWORK_SECRET}"
+      ;;
+    tailscale)
+      : "${TS_AUTHKEY:?使用 --profile tailscale 前请先设置环境变量 TS_AUTHKEY}"
+      ;;
+    caddy)
+      : "${BRAIN_DOMAIN:?使用 --profile caddy 前请先设置环境变量 BRAIN_DOMAIN (例如 brain.example.com)}"
+      ;;
+    cloudflare)
+      : "${CF_TUNNEL_TOKEN:?使用 --profile cloudflare 前请先设置环境变量 CF_TUNNEL_TOKEN}"
+      ;;
+    frpc)
+      if [[ ! -f deploy/frpc.toml ]]; then
+        echo "使用 --profile frpc 前请先复制并配置 deploy/frpc.toml（参考 deploy/frpc.toml.example）。" >&2
+        exit 1
+      fi
+      ;;
+  esac
   COMPOSE_ARGS+=(--profile "$PROFILE")
 fi
 

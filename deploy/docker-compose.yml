@@ -50,9 +50,9 @@ services:
       - "-i"
       - "${EASYTIER_IP:-10.144.144.10}"
       - "--network-name"
-      - "${EASYTIER_NETWORK_NAME:?Set EASYTIER_NETWORK_NAME}"
+      - "${EASYTIER_NETWORK_NAME:-}"
       - "--network-secret"
-      - "${EASYTIER_NETWORK_SECRET:?Set EASYTIER_NETWORK_SECRET}"
+      - "${EASYTIER_NETWORK_SECRET:-}"
       - "-p"
       - "${EASYTIER_PEER:-tcp://public.easytier.top:11010}"
 
@@ -67,7 +67,7 @@ services:
       - NET_ADMIN
       - SYS_MODULE
     environment:
-      - TS_AUTHKEY=${TS_AUTHKEY:?Set TS_AUTHKEY}
+      - TS_AUTHKEY=${TS_AUTHKEY:-}
       - TS_STATE_DIR=/var/lib/tailscale
       - TS_HOSTNAME=${TS_HOSTNAME:-better-me-brain}
     volumes:
@@ -80,7 +80,7 @@ services:
     profiles: ["caddy"]
     restart: unless-stopped
     environment:
-      - BRAIN_DOMAIN=${BRAIN_DOMAIN:?Set BRAIN_DOMAIN e.g. brain.example.com}
+      - BRAIN_DOMAIN=${BRAIN_DOMAIN:-}
     ports:
       - "80:80"
       - "443:443"
@@ -97,7 +97,7 @@ services:
     container_name: better-me-cloudflared
     profiles: ["cloudflare"]
     restart: unless-stopped
-    command: tunnel --no-autoupdate run --token ${CF_TUNNEL_TOKEN:?Set CF_TUNNEL_TOKEN}
+    command: tunnel --no-autoupdate run --token ${CF_TUNNEL_TOKEN:-}
     depends_on:
       - brain
 
