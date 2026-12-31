@@ -678,9 +678,13 @@ class TestPass2HardeningRegressions(unittest.TestCase):
         with self.assertRaises(PermissionDeniedError):
             safe_resolve(self.ws.root, ".State/devices.json")
 
-        ex = ToolExecutor(self.ws, self.local_cfg)
-        res = ex.execute("read_file", {"path": "memory/people/Entities.jsonl"})
+        ent_path = self.ws.root / "memory" / "people" / "Entities.jsonl"
+        ent_path.parent.mkdir(parents=True, exist_ok=True)
+        ent_path.write_text('{"id":"p1","sensitivity":"local_only"}\n', encoding="utf-8")
+        ex = ToolExecutor(self.ws, self.cloud_cfg)
+        res = ex.execute("read_file", {"rel_path": "memory/people/Entities.jsonl"})
         self.assertFalse(res.get("ok"))
+        self.assertEqual(res.get("status"), "privacy_blocked")
 
         # Spoofed actor: pa inside another YAML field must NOT bypass provenance header prepend
         spoofed = "---\ntitle: actor: pa\n---\nbody\n"
@@ -872,7 +876,9 @@ class TestPass2HardeningRegressions(unittest.TestCase):
         )
         collector = AgentLogsCollector(cfg, store, codex_root=codex_root, antigravity_root=self.root / "ag", claude_root=self.root / "cl")
         collector.collect(now_ts=1000.0, flush_all=False)
-        self.assertTrue(store.get_kv(f"agent_project:{sess.resolve()}", "").startswith(str(ignored_dir.resolve())))
+        stored_proj = store.get_kv(f"agent_project:{sess.resolve()}", "")
+        self.assertTrue(stored_proj)
+        self.assertEqual(Path(stored_proj).resolve(), ignored_dir.resolve())
 
         # Now truncate the same file to a shorter session in normal_dir
         sess.write_text(
