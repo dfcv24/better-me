@@ -18,6 +18,7 @@ from better_me_edge.config import EdgeConfig
 from better_me_edge.local_ui import EdgeLocalUIServer
 from better_me_edge.runner import EdgeRunner
 from better_me_protocol.releases import (
+    _parse_tag_from_release_location,
     is_newer_version,
     is_safe_release_url,
     normalize_github_release,
@@ -91,6 +92,25 @@ class ReleaseHelperTests(unittest.TestCase):
         )
         self.assertEqual(unsafe_only["html_url"], "")
         self.assertEqual(unsafe_only["assets"], {})
+
+    def test_parse_tag_from_release_redirect_location(self) -> None:
+        parsed = _parse_tag_from_release_location(
+            "dfcv24/better-me",
+            "https://github.com/dfcv24/better-me/releases/tag/v0.4.5",
+        )
+        self.assertEqual(parsed["tag_name"], "v0.4.5")
+        self.assertEqual(parsed["version"], "0.4.5")
+        self.assertEqual(parsed["html_url"], "https://github.com/dfcv24/better-me/releases/tag/v0.4.5")
+        self.assertEqual(
+            parsed["assets"]["android"]["url"],
+            "https://github.com/dfcv24/better-me/releases/download/v0.4.5/BetterMe-Edge-android.apk",
+        )
+        self.assertEqual(
+            parsed["assets"]["macos"]["url"],
+            "https://github.com/dfcv24/better-me/releases/download/v0.4.5/BetterMe-Edge-macos.dmg",
+        )
+        with self.assertRaises(ValueError):
+            _parse_tag_from_release_location("dfcv24/better-me", "https://evil.example.com/dfcv24/better-me/releases/tag/v0.4.5")
 
 
 class BrainProxyAndEdgeUpdateTests(unittest.TestCase):

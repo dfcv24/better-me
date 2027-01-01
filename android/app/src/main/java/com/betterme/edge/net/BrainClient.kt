@@ -362,6 +362,49 @@ class BrainClient(context: Context, private val prefs: EdgePrefs) {
         )
     }
 
+    private fun fetchDirectGithubReleaseViaRedirect(): ReleaseCheckResult {
+        val req = Request.Builder()
+            .url(GITHUB_LATEST_WEB_URL)
+            .header("User-Agent", "better-me-edge-android/${BuildConfig.VERSION_NAME}")
+            .head()
+            .build()
+        releaseHttp.newCall(req).execute().use { resp ->
+            val loc = resp.header("Location")?.trim().orEmpty()
+            if (resp.code !in 300..399 || loc.isBlank()) {
+                throw IllegalStateException("HTTP ${resp.code}")
+            }
+            val fullLoc = if (loc.startsWith("/")) "https://github.com$loc" else loc
+            if (!isSafeReleaseUrl(fullLoc)) {
+                throw IllegalStateException("Invalid release redirect")
+            }
+            val path = fullLoc.toHttpUrlOrNull()?.encodedPath.orEmpty()
+            val prefix = "/$GITHUB_RELEASE_REPO/releases/tag/"
+            if (!path.startsWith(prefix, ignoreCase = true)) {
+                throw IllegalStateException("Unexpected release redirect")
+            }
+            val tag = path.substring(prefix.length).trim().trim('/')
+            if (tag.isBlank() || !RELEASE_TAG_RE.matches(tag)) {
+                throw IllegalStateException("Invalid release tag")
+            }
+            val version = if (tag.startsWith("v", ignoreCase = true)) tag.substring(1).trim() else tag
+            val htmlUrl = "https://github.com/$GITHUB_RELEASE_REPO/releases/tag/$tag"
+            val apkName = "BetterMe-Edge-android.apk"
+            val apkUrl = "https://github.com/$GITHUB_RELEASE_REPO/releases/download/$tag/$apkName"
+            return ReleaseCheckResult(
+                ok = version.isNotBlank(),
+                currentVersion = BuildConfig.VERSION_NAME,
+                latestVersion = version,
+                tagName = tag,
+                hasUpdate = version.isNotBlank() && isNewerVersion(version, BuildConfig.VERSION_NAME),
+                source = "github",
+                htmlUrl = htmlUrl,
+                apkUrl = apkUrl,
+                apkName = apkName,
+                notes = "",
+            )
+        }
+    }
+
     suspend fun checkLatestRelease(forceRefresh: Boolean = false): ReleaseCheckResult = withContext(Dispatchers.IO) {
         val directResult = runCatching {
             val req = Request.Builder()
@@ -371,6 +414,9 @@ class BrainClient(context: Context, private val prefs: EdgePrefs) {
                 .get()
                 .build()
             releaseHttp.newCall(req).execute().use { resp ->
+                if (resp.code == 403 || resp.code == 429) {
+                    return@use fetchDirectGithubReleaseViaRedirect()
+                }
                 val raw = resp.body?.string().orEmpty()
                 val obj = runCatching { JSONObject(raw) }.getOrNull()
                 if (!resp.isSuccessful || obj == null || obj.optString("tag_name").isBlank()) {
@@ -594,7 +640,10 @@ class BrainClient(context: Context, private val prefs: EdgePrefs) {
     }
 
     companion object {
-        private const val GITHUB_LATEST_RELEASE_URL = "https://api.github.com/repos/dfcv24/better-me/releases/latest"
+        private const val GITHUB_RELEASE_REPO = "dfcv24/better-me"
+        private const val GITHUB_LATEST_RELEASE_URL = "https://api.github.com/repos/$GITHUB_RELEASE_REPO/releases/latest"
+        private const val GITHUB_LATEST_WEB_URL = "https://github.com/$GITHUB_RELEASE_REPO/releases/latest"
+        private val RELEASE_TAG_RE = Regex("^[A-Za-z0-9._-]+$")
         private val ALLOWED_RELEASE_HOSTS = setOf(
             "github.com",
             "objects.githubusercontent.com",

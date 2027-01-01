@@ -19,6 +19,12 @@ _ALLOWED_RELEASE_HOSTS = frozenset(
         "release-assets.githubusercontent.com",
     }
 )
+_TAG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_DEFAULT_ASSET_NAMES = {
+    "android": "BetterMe-Edge-android.apk",
+    "macos": "BetterMe-Edge-macos.dmg",
+    "windows": "BetterMe-Edge-windows-x64.zip",
+}
 
 
 def get_release_repo() -> str:
@@ -116,26 +122,97 @@ def normalize_github_release(raw: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _parse_tag_from_release_location(repo: str, location: str) -> dict[str, Any]:
+    """Build normalized release metadata from a `github.com/<repo>/releases/tag/<tag>` redirect URL."""
+    loc = (location or "").strip()
+    if loc.startswith("/"):
+        loc = f"https://github.com{loc}"
+    if not is_safe_release_url(loc):
+        raise ValueError(f"Unexpected redirect URL: {location!r}")
+    parsed = urlparse(loc)
+    prefix = f"/{repo}/releases/tag/"
+    if not parsed.path.lower().startswith(prefix.lower()):
+        raise ValueError(f"Redirect does not point to a release tag: {loc!r}")
+    tag_name = parsed.path[len(prefix) :].strip().strip("/")
+    if not tag_name or not _TAG_RE.match(tag_name):
+        raise ValueError(f"Invalid release tag in redirect: {tag_name!r}")
+    version = tag_name[1:].strip() if tag_name.startswith(("v", "V")) else tag_name
+    html_url = f"https://github.com/{repo}/releases/tag/{tag_name}"
+    assets = {
+        plat: {
+            "name": fname,
+            "url": f"https://github.com/{repo}/releases/download/{tag_name}/{fname}",
+            "size": 0,
+        }
+        for plat, fname in _DEFAULT_ASSET_NAMES.items()
+    }
+    return {
+        "tag_name": tag_name,
+        "version": version,
+        "html_url": html_url,
+        "published_at": "",
+        "notes": "",
+        "assets": assets,
+    }
+
+
+def fetch_latest_github_release_via_redirect(
+    repo: str | None = None,
+    *,
+    timeout_sec: float = 8.0,
+) -> dict[str, Any]:
+    """Resolve latest release tag via `github.com/<repo>/releases/latest` 302 redirect (no API rate limit)."""
+    target_repo = (repo or get_release_repo()).strip()
+    if not _REPO_RE.match(target_repo):
+        raise ValueError(f"Invalid release repo: {target_repo!r}")
+    url = f"https://github.com/{target_repo}/releases/latest"
+
+    class _CaptureRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+            raise urllib.error.HTTPError(req.full_url, code, msg, headers, fp)
+
+    opener = urllib.request.build_opener(_CaptureRedirect())
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "better-me-updater/1"},
+        method="HEAD",
+    )
+    try:
+        with opener.open(req, timeout=timeout_sec) as resp:
+            final_url = resp.geturl()
+            return _parse_tag_from_release_location(target_repo, final_url)
+    except urllib.error.HTTPError as exc:
+        if exc.code in (301, 302, 303, 307, 308):
+            loc = (exc.headers.get("Location") if exc.headers else "") or ""
+            return _parse_tag_from_release_location(target_repo, loc)
+        raise
+
+
 def fetch_latest_github_release(
     repo: str | None = None,
     *,
     timeout_sec: float = 8.0,
 ) -> dict[str, Any]:
-    """Fetch and normalize the latest GitHub Release (honors standard HTTP(S)_PROXY env vars)."""
+    """Fetch latest GitHub Release: try REST API first (gets notes/sizes), fall back to 302 redirect on rate limit."""
     target_repo = (repo or get_release_repo()).strip()
     if not _REPO_RE.match(target_repo):
         raise ValueError(f"Invalid release repo: {target_repo!r}")
     url = f"https://api.github.com/repos/{target_repo}/releases/latest"
-    req = urllib.request.Request(
-        url,
-        headers={
-            "Accept": "application/vnd.github+json",
-            "User-Agent": "better-me-updater/1",
-        },
-        method="GET",
-    )
-    with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    if not isinstance(data, dict) or not data.get("tag_name"):
-        raise ValueError("GitHub release response missing tag_name")
-    return normalize_github_release(data)
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "better-me-updater/1",
+    }
+    gh_token = (os.environ.get("GITHUB_TOKEN") or "").strip()
+    if gh_token:
+        headers["Authorization"] = f"Bearer {gh_token}"
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        if not isinstance(data, dict) or not data.get("tag_name"):
+            raise ValueError("GitHub release response missing tag_name")
+        return normalize_github_release(data)
+    except urllib.error.HTTPError as api_exc:
+        if api_exc.code in (403, 429):
+            return fetch_latest_github_release_via_redirect(target_repo, timeout_sec=timeout_sec)
+        raise
