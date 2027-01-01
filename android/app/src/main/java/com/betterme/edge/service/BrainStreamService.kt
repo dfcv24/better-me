@@ -16,6 +16,7 @@ import androidx.core.app.ServiceCompat
 import com.betterme.edge.MainActivity
 import com.betterme.edge.R
 import com.betterme.edge.data.EdgePrefs
+import com.betterme.edge.data.LocaleHelper
 import com.betterme.edge.data.OfflineQueue
 import com.betterme.edge.net.BrainClient
 import kotlinx.coroutines.CoroutineScope
@@ -45,6 +46,8 @@ class BrainStreamService : Service() {
     private lateinit var queue: OfflineQueue
     private lateinit var client: BrainClient
 
+    private fun locStr(resId: Int): String = LocaleHelper.wrapContext(this).getString(resId)
+
     override fun onCreate() {
         super.onCreate()
         isDestroyedFlag = false
@@ -61,10 +64,11 @@ class BrainStreamService : Service() {
             return START_NOT_STICKY
         }
 
+        ensureChannels()
         val initialLabel = when (EdgeLiveState.state.value.status) {
-            "connected" -> getString(R.string.fg_status_connected)
-            "auth_error" -> getString(R.string.fg_status_auth_error)
-            else -> getString(R.string.fg_status_connecting_brain)
+            "connected" -> locStr(R.string.fg_status_connected)
+            "auth_error" -> locStr(R.string.fg_status_auth_error)
+            else -> locStr(R.string.fg_status_connecting_brain)
         }
         val notif = buildForegroundNotification(initialLabel)
         val startedFg = runCatching {
@@ -124,12 +128,12 @@ class BrainStreamService : Service() {
             while (isActive && !isDestroyedFlag) {
                 if (!prefs.isPaired) {
                     EdgeLiveState.setStatus("disconnected")
-                    updateForegroundNotification(getString(R.string.fg_status_not_paired))
+                    updateForegroundNotification(locStr(R.string.fg_status_not_paired))
                     delay(10_000L)
                     continue
                 }
                 EdgeLiveState.setStatus("connecting")
-                updateForegroundNotification(getString(R.string.fg_status_connecting))
+                updateForegroundNotification(locStr(R.string.fg_status_connecting))
 
                 // Flush any offline queued notes/shares/feedback whenever reconnecting
                 runCatching { client.flushQueue(queue) }
@@ -147,7 +151,7 @@ class BrainStreamService : Service() {
                             if (!isDestroyedFlag && isActive) {
                                 backoffMs = 2_000L
                                 EdgeLiveState.setStatus("connected")
-                                updateForegroundNotification(getString(R.string.fg_status_connected))
+                                updateForegroundNotification(locStr(R.string.fg_status_connected))
                                 handleSseEvent(eventName, data)
                             }
                         }
@@ -158,7 +162,7 @@ class BrainStreamService : Service() {
 
                 if (code == 401 || code == 403) {
                     EdgeLiveState.setStatus("auth_error")
-                    updateForegroundNotification(getString(R.string.fg_status_auth_error))
+                    updateForegroundNotification(locStr(R.string.fg_status_auth_error))
                     delay(30_000L)
                 } else {
                     EdgeLiveState.setStatus("connecting")
@@ -199,18 +203,18 @@ class BrainStreamService : Service() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val fgChannel = NotificationChannel(
             CHANNEL_CONNECTION,
-            getString(R.string.channel_connection_name),
+            locStr(R.string.channel_connection_name),
             NotificationManager.IMPORTANCE_MIN
         ).apply {
-            description = getString(R.string.channel_connection_desc)
+            description = locStr(R.string.channel_connection_desc)
             setShowBadge(false)
         }
         val pushChannel = NotificationChannel(
             CHANNEL_PUSH,
-            getString(R.string.channel_push_name),
+            locStr(R.string.channel_push_name),
             NotificationManager.IMPORTANCE_HIGH
         ).apply {
-            description = getString(R.string.channel_push_desc)
+            description = locStr(R.string.channel_push_desc)
         }
         nm.createNotificationChannel(fgChannel)
         nm.createNotificationChannel(pushChannel)
@@ -225,7 +229,7 @@ class BrainStreamService : Service() {
         )
         return NotificationCompat.Builder(this, CHANNEL_CONNECTION)
             .setSmallIcon(R.drawable.ic_brain)
-            .setContentTitle(getString(R.string.app_name))
+            .setContentTitle(locStr(R.string.app_name))
             .setContentText(statusText)
             .setOngoing(true)
             .setSilent(true)
@@ -282,8 +286,8 @@ class BrainStreamService : Service() {
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setAutoCancel(true)
             .setContentIntent(openIntent)
-            .addAction(0, getString(R.string.action_approve), acceptPi)
-            .addAction(0, getString(R.string.action_dismiss), dismissPi)
+            .addAction(0, locStr(R.string.action_approve), acceptPi)
+            .addAction(0, locStr(R.string.action_dismiss), dismissPi)
             .build()
 
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager

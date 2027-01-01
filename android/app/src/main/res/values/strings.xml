@@ -76,6 +76,24 @@
     <string name="channel_push_name">Better Me Alerts</string>
     <string name="channel_push_desc">High-signal proactive reminders and approval drafts from Better Me Brain</string>
 
+    <!-- Language & App Updates -->
+    <string name="lang_card_title">Language</string>
+    <string name="lang_system">System</string>
+    <string name="lang_zh">中文</string>
+    <string name="lang_en">English</string>
+    <string name="update_card_title">App Version &amp; Updates</string>
+    <string name="update_current_version">Current version: v%1$s</string>
+    <string name="update_btn_check">Check for Updates</string>
+    <string name="update_btn_checking">Checking…</string>
+    <string name="update_up_to_date">Already up to date (v%1$s) · via %2$s</string>
+    <string name="update_available">New version v%1$s available · via %2$s</string>
+    <string name="update_btn_download_apk">Download APK in Browser</string>
+    <string name="update_btn_release_page">Release Page</string>
+    <string name="update_failed">Update check failed: %1$s</string>
+    <string name="update_source_github">GitHub</string>
+    <string name="update_source_brain">Brain Proxy</string>
+    <string name="update_no_browser">No browser available to open download link</string>
+
     <!-- Client errors -->
     <string name="err_missing_brain_url">Missing Brain URL</string>
     <string name="err_invalid_brain_url">Invalid Brain URL</string>
@@ -91,4 +109,6 @@
     <string name="err_token_invalid">Device token invalid or revoked — please re-pair</string>
     <string name="err_unreachable">Unreachable</string>
     <string name="err_pair_first">Please pair with your Brain first.</string>
+    <string name="err_release_fetch_failed">GitHub unreachable (%1$s)</string>
+    <string name="err_release_both_failed">GitHub unreachable (%1$s); Brain proxy fallback failed (%2$s)</string>
 </resources>

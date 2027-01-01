@@ -76,6 +76,24 @@
     <string name="channel_push_name">Better Me 主动提醒</string>
     <string name="channel_push_desc">来自 Better Me 大脑的高价值提醒与待确认草稿</string>
 
+    <!-- 语言与应用更新 -->
+    <string name="lang_card_title">界面语言</string>
+    <string name="lang_system">跟随系统</string>
+    <string name="lang_zh">中文</string>
+    <string name="lang_en">English</string>
+    <string name="update_card_title">版本与更新</string>
+    <string name="update_current_version">当前版本：v%1$s</string>
+    <string name="update_btn_check">检查更新</string>
+    <string name="update_btn_checking">检查中…</string>
+    <string name="update_up_to_date">已是最新版本（v%1$s）· 来源：%2$s</string>
+    <string name="update_available">发现新版本 v%1$s · 来源：%2$s</string>
+    <string name="update_btn_download_apk">浏览器下载新版 APK</string>
+    <string name="update_btn_release_page">查看发布页</string>
+    <string name="update_failed">检查更新失败：%1$s</string>
+    <string name="update_source_github">GitHub 直连</string>
+    <string name="update_source_brain">Brain 代理</string>
+    <string name="update_no_browser">未找到可用的浏览器打开下载链接</string>
+
     <!-- 客户端错误提示 -->
     <string name="err_missing_brain_url">缺少大脑地址</string>
     <string name="err_invalid_brain_url">大脑地址格式无效</string>
@@ -91,4 +109,6 @@
     <string name="err_token_invalid">设备凭证无效或已吊销，请重新配对</string>
     <string name="err_unreachable">无法访问</string>
     <string name="err_pair_first">请先配对你的大脑。</string>
+    <string name="err_release_fetch_failed">无法连接 GitHub（%1$s）</string>
+    <string name="err_release_both_failed">无法连接 GitHub（%1$s），且 Brain 代理兜底失败（%2$s）</string>
 </resources>

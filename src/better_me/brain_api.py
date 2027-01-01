@@ -24,7 +24,7 @@ import sqlite3
 import threading
 import time
 from typing import Any, Callable
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 import zlib
 
 from better_me import __version__ as BETTER_ME_VERSION
@@ -39,6 +39,7 @@ from better_me.people import PeopleGraph
 from better_me.setup_ui import SETUP_HTML, SetupController
 from better_me.workspace import OutboxItem, Workspace, atomic_write_text, utc_now_iso
 from better_me_protocol.redact import redact_secrets
+from better_me_protocol.releases import fetch_latest_github_release
 from better_me_protocol.schema import (
     DEVICE_TOKEN_PREFIX,
     MAX_DECOMPRESSED_BYTES,
@@ -860,6 +861,7 @@ class BrainAPIService:
         engine_factory: Callable[[], BetterMeEngine] | None = None,
         router: NotificationRouter | None = None,
         env_file: Path | None = None,
+        release_fetcher: Callable[[], dict[str, Any]] | None = None,
     ) -> None:
         self.workspace = workspace
         self.config = config
@@ -888,6 +890,10 @@ class BrainAPIService:
         self._chat_engine: BetterMeEngine | None = None
         self._chat_lock = threading.Lock()
         self._last_wake_at: str = ""
+        self._release_fetcher = release_fetcher or (lambda: fetch_latest_github_release(timeout_sec=10.0))
+        self._release_cache_lock = threading.Lock()
+        self._release_cache_ts: float = 0.0
+        self._release_cache_data: dict[str, Any] | None = None
 
     def _handle_config_saved(self) -> None:
         new_cfg = self.setup.current_config()
@@ -933,6 +939,46 @@ class BrainAPIService:
         except ProtocolValidationError as exc:
             return HTTPStatus.BAD_REQUEST, {"error": str(exc)}
         return self.registry.redeem_pair_code(req, client_ip=client_ip)
+
+    def handle_latest_release(
+        self,
+        device: dict[str, Any],
+        *,
+        force_refresh: bool = False,
+    ) -> tuple[int, dict[str, Any]]:
+        """Proxy GitHub Releases latest metadata for paired Edge devices (with 5-min TTL cache)."""
+        did = str(device.get("device_id") or "")
+        if did:
+            self.registry.touch_device(did)
+
+        now = time.monotonic()
+        cache_ttl = 30.0 if force_refresh else 300.0
+        with self._release_cache_lock:
+            if self._release_cache_data is not None and (now - self._release_cache_ts) < cache_ttl:
+                return HTTPStatus.OK, {"ok": True, "source": "brain_proxy", "cached": True, **self._release_cache_data}
+
+        try:
+            data = self._release_fetcher()
+        except Exception as exc:  # noqa: BLE001
+            safe_err, _ = redact_secrets(str(exc))
+            with self._release_cache_lock:
+                if self._release_cache_data is not None and (now - self._release_cache_ts) < 86_400.0:
+                    return HTTPStatus.OK, {
+                        "ok": True,
+                        "source": "brain_proxy",
+                        "cached": True,
+                        "stale": True,
+                        **self._release_cache_data,
+                    }
+            return HTTPStatus.BAD_GATEWAY, {
+                "ok": False,
+                "error": f"Failed to fetch latest release from GitHub: {safe_err[:240]}",
+            }
+
+        with self._release_cache_lock:
+            self._release_cache_data = dict(data)
+            self._release_cache_ts = time.monotonic()
+        return HTTPStatus.OK, {"ok": True, "source": "brain_proxy", "cached": False, **data}
 
     def handle_health(self, device: dict[str, Any] | None) -> tuple[int, dict[str, Any]]:
         base: dict[str, Any] = {
@@ -1677,6 +1723,16 @@ class BrainAPIServer:
                 if path == "/v1/health":
                     dev = svc.registry.authenticate(self._extract_bearer())
                     status, body = svc.handle_health(dev)
+                    self._send_json(status, body)
+                    return
+
+                if path == "/v1/edge/latest-release":
+                    dev = self._require_device()
+                    if dev is None:
+                        return
+                    qs = parse_qs(urlparse(self.path).query)
+                    force_refresh = (qs.get("refresh") or [""])[0].strip().lower() in ("1", "true", "yes")
+                    status, body = svc.handle_latest_release(dev, force_refresh=force_refresh)
                     self._send_json(status, body)
                     return
 

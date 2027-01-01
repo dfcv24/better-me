@@ -17,6 +17,11 @@ from urllib.parse import urlparse
 
 from better_me_edge import __version__ as EDGE_VERSION
 from better_me_edge.config import EdgeConfig
+from better_me_protocol.releases import (
+    fetch_latest_github_release,
+    is_newer_version,
+    is_safe_release_url,
+)
 from better_me_protocol.schema import (
     PROTOCOL_VERSION,
     is_private_or_loopback_url,
@@ -365,6 +370,75 @@ class BrainClient:
         if status != 200:
             raise BrainClientError(f"Query context failed (HTTP {status}): {body.get('error') or body}")
         return body
+
+    def fetch_latest_release_via_brain(self, *, force_refresh: bool = False) -> dict[str, Any]:
+        """Fetch latest GitHub release metadata proxied through the paired Brain."""
+        suffix = "?refresh=1" if force_refresh else ""
+        url = f"{self._base_url()}/v1/edge/latest-release{suffix}"
+        status, body = self._request_json("GET", url, authenticated=True, timeout_sec=15.0)
+        if status != 200 or not body.get("ok"):
+            raise BrainClientError(f"Brain release proxy failed (HTTP {status}): {body.get('error') or body}")
+        return body
+
+    def check_for_updates(
+        self,
+        *,
+        force_refresh: bool = False,
+        github_fetcher: Callable[[], dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Check for newer Edge releases: direct GitHub first, falling back to paired Brain proxy."""
+        fetcher = github_fetcher or (lambda: fetch_latest_github_release(timeout_sec=6.0))
+        source = "github"
+        release_data: dict[str, Any] | None = None
+        direct_err = ""
+        try:
+            release_data = fetcher()
+        except Exception as exc:  # noqa: BLE001
+            direct_err = str(exc)
+            if self.config.is_paired:
+                try:
+                    release_data = self.fetch_latest_release_via_brain(force_refresh=force_refresh)
+                    source = "brain_proxy"
+                except Exception as proxy_exc:  # noqa: BLE001
+                    raise BrainClientError(
+                        f"GitHub unreachable ({direct_err}); Brain proxy fallback failed ({proxy_exc})"
+                    ) from proxy_exc
+            else:
+                raise BrainClientError(f"GitHub unreachable ({direct_err})") from exc
+
+        tag_name = str(release_data.get("tag_name") or "").strip()
+        latest_version = str(release_data.get("version") or tag_name.lstrip("vV")).strip()
+        html_url = str(release_data.get("html_url") or "").strip()
+        if not is_safe_release_url(html_url):
+            html_url = ""
+
+        sys_name = platform.system()
+        plat_key = "macos" if sys_name == "Darwin" else ("windows" if sys_name == "Windows" else "linux")
+        raw_assets = release_data.get("assets") if isinstance(release_data.get("assets"), dict) else {}
+        matched_asset: dict[str, Any] | None = None
+        cand = raw_assets.get(plat_key)
+        if isinstance(cand, dict):
+            cand_url = str(cand.get("url") or "").strip()
+            if is_safe_release_url(cand_url):
+                matched_asset = {
+                    "name": str(cand.get("name") or "").strip(),
+                    "url": cand_url,
+                    "size": int(cand.get("size") or 0),
+                }
+
+        return {
+            "ok": True,
+            "current_version": EDGE_VERSION,
+            "latest_version": latest_version,
+            "tag_name": tag_name or (f"v{latest_version}" if latest_version else ""),
+            "has_update": bool(latest_version and is_newer_version(latest_version, EDGE_VERSION)),
+            "source": source,
+            "platform": plat_key,
+            "html_url": html_url,
+            "asset": matched_asset,
+            "notes": str(release_data.get("notes") or "")[:1500],
+            "published_at": str(release_data.get("published_at") or ""),
+        }
 
     def stream_events(
         self,

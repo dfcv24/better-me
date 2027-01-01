@@ -1,10 +1,12 @@
 package com.betterme.edge
 
+import android.content.Context
 import android.content.Intent
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import com.betterme.edge.data.EdgePrefs
+import com.betterme.edge.data.LocaleHelper
 import com.betterme.edge.data.OfflineQueue
 import com.betterme.edge.net.BrainClient
 import kotlinx.coroutines.CoroutineScope
@@ -17,6 +19,10 @@ import kotlinx.coroutines.launch
  * Finishes immediately after local SQLite enqueue so the host app is never blocked while Brain is unreachable.
  */
 class ShareReceiverActivity : ComponentActivity() {
+    override fun attachBaseContext(newBase: Context) {
+        super.attachBaseContext(LocaleHelper.wrapContext(newBase))
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 

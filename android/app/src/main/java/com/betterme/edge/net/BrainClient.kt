@@ -5,6 +5,7 @@ import android.net.Uri
 import com.betterme.edge.BuildConfig
 import com.betterme.edge.R
 import com.betterme.edge.data.EdgePrefs
+import com.betterme.edge.data.LocaleHelper
 import com.betterme.edge.data.OfflineQueue
 import com.betterme.edge.data.SecretRedactor
 import kotlinx.coroutines.Dispatchers
@@ -49,6 +50,20 @@ data class ChatResult(
     val needsPair: Boolean = false,
 )
 
+data class ReleaseCheckResult(
+    val ok: Boolean,
+    val currentVersion: String = BuildConfig.VERSION_NAME,
+    val latestVersion: String = "",
+    val tagName: String = "",
+    val hasUpdate: Boolean = false,
+    val source: String = "", // "github" | "brain_proxy"
+    val htmlUrl: String = "",
+    val apkUrl: String = "",
+    val apkName: String = "",
+    val notes: String = "",
+    val error: String = "",
+)
+
 /**
  * Brain <-> Edge Protocol v1 HTTP + SSE client (OkHttp).
  * Uses shared OkHttpClient pools, disables automatic redirects, enforces OkHttp-level URL security,
@@ -56,6 +71,7 @@ data class ChatResult(
  */
 class BrainClient(context: Context, private val prefs: EdgePrefs) {
     private val appCtx = context.applicationContext
+    private fun lctx(): Context = LocaleHelper.wrapContext(appCtx)
     fun parsePairingUri(uriStr: String): Pair<String, String>? {
         val trimmed = uriStr.trim()
         val parsed = runCatching { Uri.parse(trimmed) }.getOrNull() ?: return null
@@ -100,13 +116,13 @@ class BrainClient(context: Context, private val prefs: EdgePrefs) {
 
     fun validateUrlSecurity(url: String): String? {
         val clean = url.trim().trimEnd('/')
-        if (clean.isBlank()) return appCtx.getString(R.string.err_missing_brain_url)
-        if (clean.contains('\\')) return appCtx.getString(R.string.err_invalid_brain_url)
-        val parsed = clean.toHttpUrlOrNull() ?: return appCtx.getString(R.string.err_invalid_brain_url_detail)
+        if (clean.isBlank()) return lctx().getString(R.string.err_missing_brain_url)
+        if (clean.contains('\\')) return lctx().getString(R.string.err_invalid_brain_url)
+        val parsed = clean.toHttpUrlOrNull() ?: return lctx().getString(R.string.err_invalid_brain_url_detail)
         val scheme = parsed.scheme.lowercase()
-        if (scheme != "http" && scheme != "https") return appCtx.getString(R.string.err_url_scheme)
+        if (scheme != "http" && scheme != "https") return lctx().getString(R.string.err_url_scheme)
         if (scheme == "http" && !isPrivateOrLoopbackUrl(clean)) {
-            return appCtx.getString(R.string.err_plaintext_http)
+            return lctx().getString(R.string.err_plaintext_http)
         }
         return null
     }
@@ -118,12 +134,12 @@ class BrainClient(context: Context, private val prefs: EdgePrefs) {
     ): PairResult =
         withContext(Dispatchers.IO) {
             val (brainUrl, code) = if (uriOrUrl.trim().startsWith("bm://pair")) {
-                parsePairingUri(uriOrUrl) ?: return@withContext PairResult(false, error = appCtx.getString(R.string.err_invalid_pair_uri))
+                parsePairingUri(uriOrUrl) ?: return@withContext PairResult(false, error = lctx().getString(R.string.err_invalid_pair_uri))
             } else {
                 uriOrUrl.trim().trimEnd('/') to manualCode.trim()
             }
             if (brainUrl.isBlank() || code.isBlank()) {
-                return@withContext PairResult(false, error = appCtx.getString(R.string.err_missing_pair_fields))
+                return@withContext PairResult(false, error = lctx().getString(R.string.err_missing_pair_fields))
             }
             val secErr = validateUrlSecurity(brainUrl)
             if (secErr != null) return@withContext PairResult(false, error = secErr)
@@ -152,11 +168,11 @@ class BrainClient(context: Context, private val prefs: EdgePrefs) {
                     val devId = obj.optString("device_id")
                     val token = obj.optString("device_token")
                     if (devId.isBlank() || token.isBlank()) {
-                        return@withContext PairResult(false, error = appCtx.getString(R.string.err_incomplete_pair_response))
+                        return@withContext PairResult(false, error = lctx().getString(R.string.err_incomplete_pair_response))
                     }
                     val prevUrl = prefs.brainUrl
                     if (!prefs.savePairing(brainUrl, devId, token)) {
-                        return@withContext PairResult(false, error = appCtx.getString(R.string.err_keystore_save_failed))
+                        return@withContext PairResult(false, error = lctx().getString(R.string.err_keystore_save_failed))
                     }
                     if (prevUrl.isNotBlank() && prevUrl != brainUrl) {
                         queueToResetOnBrainChange?.clearAll()
@@ -164,12 +180,12 @@ class BrainClient(context: Context, private val prefs: EdgePrefs) {
                     PairResult(true, deviceId = devId)
                 }
             }.getOrElse { exc ->
-                PairResult(false, error = exc.message ?: appCtx.getString(R.string.err_network))
+                PairResult(false, error = exc.message ?: lctx().getString(R.string.err_network))
             }
         }
 
     suspend fun health(): HealthResult = withContext(Dispatchers.IO) {
-        if (!prefs.isPaired) return@withContext HealthResult(false, 0, error = appCtx.getString(R.string.err_not_paired))
+        if (!prefs.isPaired) return@withContext HealthResult(false, 0, error = lctx().getString(R.string.err_not_paired))
         val secErr = validateUrlSecurity(prefs.brainUrl)
         if (secErr != null) return@withContext HealthResult(false, 0, error = secErr)
         val t0 = System.currentTimeMillis()
@@ -186,7 +202,7 @@ class BrainClient(context: Context, private val prefs: EdgePrefs) {
                 val obj = runCatching { JSONObject(raw) }.getOrNull()
                 if (resp.isSuccessful && obj?.optString("status") == "ok") {
                     if (obj.optString("device_id").isBlank()) {
-                        HealthResult(false, ms, error = appCtx.getString(R.string.err_token_invalid))
+                        HealthResult(false, ms, error = lctx().getString(R.string.err_token_invalid))
                     } else {
                         HealthResult(
                             ok = true,
@@ -200,13 +216,13 @@ class BrainClient(context: Context, private val prefs: EdgePrefs) {
                 }
             }
         }.getOrElse { exc ->
-            HealthResult(false, System.currentTimeMillis() - t0, error = exc.message ?: appCtx.getString(R.string.err_unreachable))
+            HealthResult(false, System.currentTimeMillis() - t0, error = exc.message ?: lctx().getString(R.string.err_unreachable))
         }
     }
 
     suspend fun chat(text: String): ChatResult = withContext(Dispatchers.IO) {
         if (!prefs.isPaired) {
-            return@withContext ChatResult(false, error = appCtx.getString(R.string.err_pair_first), needsPair = true)
+            return@withContext ChatResult(false, error = lctx().getString(R.string.err_pair_first), needsPair = true)
         }
         val secErr = validateUrlSecurity(prefs.brainUrl)
         if (secErr != null) return@withContext ChatResult(false, error = secErr)
@@ -237,8 +253,173 @@ class BrainClient(context: Context, private val prefs: EdgePrefs) {
                 }
             }
         }.getOrElse { exc ->
-            ChatResult(false, error = exc.message ?: appCtx.getString(R.string.err_network))
+            ChatResult(false, error = exc.message ?: lctx().getString(R.string.err_network))
         }
+    }
+
+    fun isSafeReleaseUrl(url: String): Boolean {
+        val clean = url.trim()
+        if (clean.isBlank() || clean.contains('\\')) return false
+        val parsed = clean.toHttpUrlOrNull() ?: return false
+        if (!parsed.scheme.equals("https", ignoreCase = true)) return false
+        return parsed.host.lowercase() in ALLOWED_RELEASE_HOSTS
+    }
+
+    private fun splitVersion(raw: String): Pair<List<Int>, String> {
+        var clean = raw.trim()
+        if (clean.startsWith("v", ignoreCase = true)) clean = clean.substring(1).trim()
+        clean = clean.substringBefore("+")
+        val dashIdx = clean.indexOf('-')
+        val core = if (dashIdx >= 0) clean.substring(0, dashIdx) else clean
+        val pre = if (dashIdx >= 0) clean.substring(dashIdx + 1) else ""
+        val nums = mutableListOf<Int>()
+        for (part in core.split('.')) {
+            val m = LEADING_INT_RE.find(part.trim()) ?: break
+            nums.add(m.groupValues[1].toIntOrNull() ?: 0)
+        }
+        return (if (nums.isEmpty()) listOf(0) else nums) to pre
+    }
+
+    fun isNewerVersion(latest: String, current: String): Boolean {
+        val (lNums, lPre) = splitVersion(latest)
+        val (cNums, cPre) = splitVersion(current)
+        val maxLen = maxOf(lNums.size, cNums.size)
+        for (i in 0 until maxLen) {
+            val lVal = lNums.getOrElse(i) { 0 }
+            val cVal = cNums.getOrElse(i) { 0 }
+            if (lVal != cVal) return lVal > cVal
+        }
+        if (lPre.isEmpty() != cPre.isEmpty()) {
+            return lPre.isEmpty() && cPre.isNotEmpty()
+        }
+        return lPre > cPre
+    }
+
+    private fun parseDirectGithubRelease(obj: JSONObject): ReleaseCheckResult {
+        val tag = obj.optString("tag_name").trim()
+        val version = if (tag.startsWith("v", ignoreCase = true)) tag.substring(1).trim() else tag
+        val rawHtml = obj.optString("html_url").trim()
+        val htmlUrl = if (isSafeReleaseUrl(rawHtml)) rawHtml else ""
+        val notes = obj.optString("body").trim().take(1500)
+        var apkUrl = ""
+        var apkName = ""
+        val assets = obj.optJSONArray("assets")
+        if (assets != null) {
+            for (i in 0 until assets.length()) {
+                val item = assets.optJSONObject(i) ?: continue
+                val name = item.optString("name").trim()
+                val dl = item.optString("browser_download_url").trim()
+                if (name.lowercase().endsWith(".apk") && isSafeReleaseUrl(dl)) {
+                    apkName = name
+                    apkUrl = dl
+                    break
+                }
+            }
+        }
+        return ReleaseCheckResult(
+            ok = version.isNotBlank(),
+            currentVersion = BuildConfig.VERSION_NAME,
+            latestVersion = version,
+            tagName = tag.ifBlank { if (version.isNotBlank()) "v$version" else "" },
+            hasUpdate = version.isNotBlank() && isNewerVersion(version, BuildConfig.VERSION_NAME),
+            source = "github",
+            htmlUrl = htmlUrl,
+            apkUrl = apkUrl,
+            apkName = apkName,
+            notes = notes,
+        )
+    }
+
+    private fun parseBrainProxyRelease(obj: JSONObject): ReleaseCheckResult {
+        val tag = obj.optString("tag_name").trim()
+        val version = obj.optString("version").trim().ifBlank {
+            if (tag.startsWith("v", ignoreCase = true)) tag.substring(1).trim() else tag
+        }
+        val rawHtml = obj.optString("html_url").trim()
+        val htmlUrl = if (isSafeReleaseUrl(rawHtml)) rawHtml else ""
+        val notes = obj.optString("notes").trim().take(1500)
+        var apkUrl = ""
+        var apkName = ""
+        val androidAsset = obj.optJSONObject("assets")?.optJSONObject("android")
+        if (androidAsset != null) {
+            val dl = androidAsset.optString("url").trim()
+            if (isSafeReleaseUrl(dl)) {
+                apkUrl = dl
+                apkName = androidAsset.optString("name").trim()
+            }
+        }
+        return ReleaseCheckResult(
+            ok = version.isNotBlank(),
+            currentVersion = BuildConfig.VERSION_NAME,
+            latestVersion = version,
+            tagName = tag.ifBlank { if (version.isNotBlank()) "v$version" else "" },
+            hasUpdate = version.isNotBlank() && isNewerVersion(version, BuildConfig.VERSION_NAME),
+            source = "brain_proxy",
+            htmlUrl = htmlUrl,
+            apkUrl = apkUrl,
+            apkName = apkName,
+            notes = notes,
+        )
+    }
+
+    suspend fun checkLatestRelease(forceRefresh: Boolean = false): ReleaseCheckResult = withContext(Dispatchers.IO) {
+        val directResult = runCatching {
+            val req = Request.Builder()
+                .url(GITHUB_LATEST_RELEASE_URL)
+                .header("Accept", "application/vnd.github+json")
+                .header("User-Agent", "better-me-edge-android/${BuildConfig.VERSION_NAME}")
+                .get()
+                .build()
+            releaseHttp.newCall(req).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                val obj = runCatching { JSONObject(raw) }.getOrNull()
+                if (!resp.isSuccessful || obj == null || obj.optString("tag_name").isBlank()) {
+                    throw IllegalStateException("HTTP ${resp.code}")
+                }
+                parseDirectGithubRelease(obj)
+            }
+        }
+        if (directResult.isSuccess) {
+            val res = directResult.getOrThrow()
+            if (res.ok) return@withContext res
+        }
+
+        val directErr = directResult.exceptionOrNull()?.message ?: lctx().getString(R.string.err_network)
+        if (!prefs.isPaired || validateUrlSecurity(prefs.brainUrl) != null) {
+            return@withContext ReleaseCheckResult(
+                ok = false,
+                error = lctx().getString(R.string.err_release_fetch_failed, directErr),
+            )
+        }
+
+        val suffix = if (forceRefresh) "?refresh=1" else ""
+        val proxyResult = runCatching {
+            val req = Request.Builder()
+                .url("${prefs.brainUrl}/v1/edge/latest-release$suffix")
+                .header("Authorization", "Bearer ${prefs.deviceToken}")
+                .header("X-BetterMe-Protocol", "1")
+                .get()
+                .build()
+            releaseHttp.newCall(req).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                val obj = runCatching { JSONObject(raw) }.getOrNull()
+                if (!resp.isSuccessful || obj == null || !obj.optBoolean("ok", false)) {
+                    val msg = obj?.optString("error")?.ifBlank { null } ?: "HTTP ${resp.code}"
+                    throw IllegalStateException(msg)
+                }
+                parseBrainProxyRelease(obj)
+            }
+        }
+        if (proxyResult.isSuccess) {
+            val res = proxyResult.getOrThrow()
+            if (res.ok) return@withContext res
+        }
+
+        val proxyErr = proxyResult.exceptionOrNull()?.message ?: lctx().getString(R.string.err_network)
+        ReleaseCheckResult(
+            ok = false,
+            error = lctx().getString(R.string.err_release_both_failed, directErr, proxyErr),
+        )
     }
 
     suspend fun sendFeedback(
@@ -413,6 +594,13 @@ class BrainClient(context: Context, private val prefs: EdgePrefs) {
     }
 
     companion object {
+        private const val GITHUB_LATEST_RELEASE_URL = "https://api.github.com/repos/dfcv24/better-me/releases/latest"
+        private val ALLOWED_RELEASE_HOSTS = setOf(
+            "github.com",
+            "objects.githubusercontent.com",
+            "release-assets.githubusercontent.com",
+        )
+        private val LEADING_INT_RE = Regex("^(\\d+)")
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
         private val IPV4_LITERAL_RE = Regex("^(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})$")
         private val flushMutex = Mutex()
@@ -423,6 +611,11 @@ class BrainClient(context: Context, private val prefs: EdgePrefs) {
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(45, TimeUnit.SECONDS)
             .writeTimeout(20, TimeUnit.SECONDS)
+            .build()
+
+        private val releaseHttp: OkHttpClient = http.newBuilder()
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(10, TimeUnit.SECONDS)
             .build()
 
         private val chatHttp: OkHttpClient = http.newBuilder()

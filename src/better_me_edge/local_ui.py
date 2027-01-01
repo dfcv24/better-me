@@ -14,8 +14,9 @@ from pathlib import Path
 import secrets
 import threading
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
+from better_me_edge import __version__ as EDGE_VERSION
 from better_me_edge.client import BrainClientError
 from better_me_edge.config import EdgeConfig
 from better_me_edge.runner import EdgeRunner
@@ -45,6 +46,11 @@ EDGE_UI_HTML = """<!DOCTYPE html>
   .green { background:var(--ok); } .yellow { background:var(--warn); } .red { background:var(--danger); }
   .msg { font-size:12px; margin-top:8px; color:var(--ok); white-space:pre-wrap; }
   .msg.err { color:var(--danger); }
+  .ver-pill { display:inline-block; font-size:11px; color:var(--muted); border:1px solid var(--border); border-radius:999px; padding:1px 8px; margin-left:8px; font-weight:500; vertical-align:middle; }
+  .update-box { margin-top:10px; padding:10px 12px; border-radius:8px; border:1px solid var(--border); background:#0d1117; font-size:12px; display:none; }
+  .update-notes { margin:6px 0 8px; color:var(--muted); white-space:pre-wrap; max-height:140px; overflow:auto; }
+  a.btn-link { display:inline-block; background:var(--accent); color:#0d1117; text-decoration:none; border-radius:6px; padding:5px 12px; font-weight:600; font-size:12px; margin-right:8px; margin-top:4px; }
+  a.btn-link.sec { background:#21262d; color:var(--text); border:1px solid var(--border); }
   table { width:100%; border-collapse:collapse; font-size:12px; margin-top:8px; }
   th, td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--border); }
 </style>
@@ -53,7 +59,7 @@ EDGE_UI_HTML = """<!DOCTYPE html>
 <div class="wrap">
   <div style="display:flex;align-items:center;justify-content:space-between;">
     <div>
-      <h1>Better Me Edge</h1>
+      <h1>Better Me Edge <span class="ver-pill" id="verBadge">v…</span></h1>
       <div class="sub" data-i18n="sub">Lightweight companion (localhost 127.0.0.1 only) · Collectors, offline queue, native push &amp; read-only MCP</div>
     </div>
     <button class="sec" style="margin:0;padding:5px 10px;font-size:12px;" onclick="toggleLang()" id="langBtn">中文</button>
@@ -64,7 +70,9 @@ EDGE_UI_HTML = """<!DOCTYPE html>
     <div id="doctorBox" style="font-size:13px;">Loading...</div>
     <button class="sec" onclick="syncNow()" data-i18n="btn_sync">Sync Now</button>
     <button class="sec" onclick="copyDiag()" data-i18n="btn_diag">Copy Redacted Diagnostics</button>
+    <button class="sec" onclick="checkUpdate()" id="updateBtn" data-i18n="btn_update">Check Update</button>
     <div id="syncMsg" class="msg"></div>
+    <div id="updateBox" class="update-box"></div>
   </div>
 
   <div class="card">
@@ -81,7 +89,7 @@ EDGE_UI_HTML = """<!DOCTYPE html>
     <h2 data-i18n="s3">3. Project Privacy Rules &amp; Git Watch</h2>
     <div class="row">
       <div><label data-i18n="lbl_path">Local Project Directory Path</label><input id="projPath" placeholder="/Users/alex/code/my-app" /></div>
-      <div><label data-i18n="lbl_pol">Privacy Policy</label><select id="projPolicy"><option value="normal">normal (redacted sync)</option><option value="local_only">local_only (local LLM only)</option><option value="ignore">ignore (never collect)</option></select></div>
+      <div><label data-i18n="lbl_pol">Privacy Policy</label><select id="projPolicy"><option value="normal" data-i18n="opt_normal">normal (redacted sync)</option><option value="local_only" data-i18n="opt_local">local_only (local LLM only)</option><option value="ignore" data-i18n="opt_ignore">ignore (never collect)</option></select></div>
     </div>
     <label><input id="projGit" type="checkbox" style="width:auto;margin-right:6px;" /> <span data-i18n="lbl_git">Collect Git commit summaries &amp; docs/*.md diffs (never uploads source code)</span></label>
     <button class="sec" onclick="addProject()" data-i18n="btn_proj">Save Project Rule</button>
@@ -99,34 +107,141 @@ EDGE_UI_HTML = """<!DOCTYPE html>
 const I18N = {
   en: {
     sub: "Lightweight companion (localhost 127.0.0.1 only) · Collectors, offline queue, native push & read-only MCP",
-    s1: "1. Health Diagnostics", btn_ref: "Refresh", btn_sync: "Sync Now", btn_diag: "Copy Redacted Diagnostics",
+    s1: "1. Health Diagnostics", btn_ref: "Refresh", btn_sync: "Sync Now", btn_diag: "Copy Redacted Diagnostics", btn_update: "Check Update",
     s2: "2. Pair with Better Me Brain", lbl_uri: "Paste Pairing URI from Brain Setup (bm://pair?...)", lbl_dev: "Device Name (optional)", btn_pair: "Pair Device",
     s3: "3. Project Privacy Rules & Git Watch", lbl_path: "Local Project Directory Path", lbl_pol: "Privacy Policy",
+    opt_normal: "normal (redacted sync)", opt_local: "local_only (local LLM only)", opt_ignore: "ignore (never collect)",
     lbl_git: "Collect Git commit summaries & docs/*.md diffs (never uploads source code)", btn_proj: "Save Project Rule",
     th_dir: "Directory", th_pol: "Policy", th_git: "Git Watch",
-    s4: "4. Quick Chat with Brain", btn_send: "Send"
+    s4: "4. Quick Chat with Brain", btn_send: "Send",
+    chat_ph: "Ask your Better Me Brain...",
+    dev_ph: "My MacBook / Office Windows",
+    loading: "Loading...",
+    lbl_brain_conn: "Brain Connection:",
+    online: "Online", offline: "Offline", not_paired: "Not paired yet",
+    lbl_queue: "Local Queue:", pending: "Pending", dead_letter: "Dead-letter", active_drafts: "Active drafts",
+    lbl_agents: "Desktop Agents:",
+    lbl_wechat: "WeChat Read-Only:", ready: "Ready", disabled: "Not enabled",
+    git_on: "On", git_off: "Off", no_rules: "No project rules configured yet",
+    pair_ok: "Paired! device_id=", pair_fail: "Pairing failed",
+    sync_done: (s, p) => `Sync complete: sent ${s}, remaining pending ${p}`,
+    failed: "Failed",
+    thinking: "Thinking...", empty_reply: "(empty reply)",
+    diag_copied: "Copied redacted diagnostics to clipboard",
+    upd_checking: "Checking for updates...",
+    upd_latest: (v, src) => `Already up to date (v${v}) · via ${src}`,
+    upd_avail: (cur, latest, src) => `New version v${latest} available (current v${cur}) · via ${src}`,
+    upd_dl_asset: (name) => `Download ${name}`,
+    upd_view_rel: "View Release Page",
+    upd_err: (e) => `Update check failed: ${e}`,
+    src_github: "GitHub", src_brain: "Brain Proxy"
   },
   zh: {
     sub: "随身边缘伴侣（仅本机 127.0.0.1 可访问）· 感官采集、断网缓传、原生通知与只读 MCP",
-    s1: "1. 红绿灯状态体检", btn_ref: "刷新", btn_sync: "立即同步一次", btn_diag: "复制脱敏诊断报告",
+    s1: "1. 红绿灯状态体检", btn_ref: "刷新", btn_sync: "立即同步一次", btn_diag: "复制脱敏诊断报告", btn_update: "检查更新",
     s2: "2. 配对 Better Me Brain", lbl_uri: "粘贴 Brain Setup 页生成的配对串（bm://pair?...）", lbl_dev: "本设备名称（可选）", btn_pair: "一键配对",
     s3: "3. 项目隐私白名单与 Git 监控", lbl_path: "本地项目目录绝对路径", lbl_pol: "隐私档位",
+    opt_normal: "normal（脱敏同步）", opt_local: "local_only（仅本地模型）", opt_ignore: "ignore（永不采集）",
     lbl_git: "同时采集该仓库的 Git Commit 摘要与 docs/*.md 变更（绝不上传源码）", btn_proj: "保存项目规则",
     th_dir: "目录", th_pol: "策略", th_git: "Git 摘要",
-    s4: "4. 向 Brain 快捷对话", btn_send: "发送"
+    s4: "4. 向 Brain 快捷对话", btn_send: "发送",
+    chat_ph: "向 Better Me Brain 提问…",
+    dev_ph: "我的 MacBook / 公司电脑",
+    loading: "加载中…",
+    lbl_brain_conn: "Brain 连接：",
+    online: "在线", offline: "离线", not_paired: "尚未配对",
+    lbl_queue: "本地队列：", pending: "待传", dead_letter: "死信", active_drafts: "活跃会话草稿",
+    lbl_agents: "桌面 Agent：",
+    lbl_wechat: "微信只读：", ready: "就绪", disabled: "未开启",
+    git_on: "开启", git_off: "关闭", no_rules: "暂未配置项目规则",
+    pair_ok: "配对成功！device_id=", pair_fail: "配对失败",
+    sync_done: (s, p) => `同步完成：上传 ${s} 条，剩余待传 ${p} 条`,
+    failed: "失败",
+    thinking: "思考中…", empty_reply: "（空回复）",
+    diag_copied: "已复制脱敏诊断报告到剪贴板",
+    upd_checking: "正在检查更新…",
+    upd_latest: (v, src) => `已是最新版本（v${v}）· 来源：${src}`,
+    upd_avail: (cur, latest, src) => `发现新版本 v${latest}（当前 v${cur}）· 来源：${src}`,
+    upd_dl_asset: (name) => `下载安装包 (${name})`,
+    upd_view_rel: "查看发布页",
+    upd_err: (e) => `检查更新失败：${e}`,
+    src_github: "GitHub 直连", src_brain: "Brain 代理"
   }
 };
 let LANG = localStorage.getItem("bm_lang") || ((navigator.language || "").toLowerCase().startsWith("zh") ? "zh" : "en");
+function t(key) { return (I18N[LANG] || I18N.en)[key]; }
+let LAST_STATUS = null;
+let LAST_UPDATE = null;
+const EDGE_CSRF = "__EDGE_CSRF_TOKEN__";
+function esc(s) { return String(s == null ? "" : s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
+function isSafeGithubUrl(u) {
+  try {
+    const p = new URL(String(u || ""));
+    return p.protocol === "https:" && ["github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"].includes(p.hostname.toLowerCase());
+  } catch (_) { return false; }
+}
+function renderStatus() {
+  if (!LAST_STATUS) return;
+  const r = LAST_STATUS;
+  if (r.edge_version) document.getElementById("verBadge").textContent = "v" + r.edge_version;
+  const c = r.doctor.checks;
+  const brainDot = c.brain.status === "green" ? "green" : "red";
+  const queueDot = ["green","yellow","red"].includes(c.queue.status) ? c.queue.status : "yellow";
+  const wxDot = c.wechat.ready ? "green" : "yellow";
+  const brainText = c.brain.paired
+    ? (c.brain.status === "green"
+      ? `${esc(t("online"))} (${esc(c.brain.latency_ms)}ms · ${esc(r.config.brain_url)})`
+      : `${esc(t("offline"))} (${esc(c.brain.error)})`)
+    : esc(t("not_paired"));
+  document.getElementById("doctorBox").innerHTML = `
+    <div><span class="dot ${brainDot}"></span><strong>${esc(t("lbl_brain_conn"))}</strong> ${brainText}</div>
+    <div><span class="dot ${queueDot}"></span><strong>${esc(t("lbl_queue"))}</strong> ${esc(t("pending"))} ${esc(c.queue.pending)} · ${esc(t("dead_letter"))} ${esc(c.queue.dead_letter)} · ${esc(t("active_drafts"))} ${esc(c.queue.active_drafts)}</div>
+    <div><span class="dot green"></span><strong>${esc(t("lbl_agents"))}</strong> Antigravity(${esc(c.agent_logs.detected_sessions.antigravity)}) / Codex(${esc(c.agent_logs.detected_sessions.codex)}) / Claude(${esc(c.agent_logs.detected_sessions.claude_code)})</div>
+    <div><span class="dot ${wxDot}"></span><strong>${esc(t("lbl_wechat"))}</strong> ${c.wechat.ready ? esc(t("ready")) + " (" + esc(c.wechat.active_wxid) + ")" : esc(c.wechat.reason || t("disabled"))}</div>`;
+  const tbody = document.querySelector("#projTable tbody");
+  tbody.innerHTML = (r.config.project_rules || []).map(p => `<tr><td><code>${esc(p.path)}</code></td><td>${esc(p.policy)}</td><td>${esc(p.git_watch ? t("git_on") : t("git_off"))}</td></tr>`).join("") || `<tr><td colspan=3 style='color:#8b949e'>${esc(t("no_rules"))}</td></tr>`;
+}
+function renderUpdateBox() {
+  const box = document.getElementById("updateBox");
+  if (!LAST_UPDATE) { box.style.display = "none"; return; }
+  box.style.display = "block";
+  if (LAST_UPDATE.loading) {
+    box.innerHTML = `<span style="color:var(--muted)">${esc(t("upd_checking"))}</span>`;
+    return;
+  }
+  if (!LAST_UPDATE.ok) {
+    box.innerHTML = `<span style="color:var(--danger)">${esc(t("upd_err")(LAST_UPDATE.error || t("failed")))}</span>`;
+    return;
+  }
+  const d = LAST_UPDATE.data;
+  const srcLabel = d.source === "brain_proxy" ? t("src_brain") : t("src_github");
+  if (!d.has_update) {
+    box.innerHTML = `<div style="color:var(--ok)">${esc(t("upd_latest")(d.current_version, srcLabel))}</div>`;
+    return;
+  }
+  let links = "";
+  if (d.asset && isSafeGithubUrl(d.asset.url)) {
+    links += `<a class="btn-link" href="${esc(d.asset.url)}" target="_blank" rel="noopener noreferrer">${esc(t("upd_dl_asset")(d.asset.name || d.tag_name))}</a>`;
+  }
+  if (isSafeGithubUrl(d.html_url)) {
+    links += `<a class="btn-link sec" href="${esc(d.html_url)}" target="_blank" rel="noopener noreferrer">${esc(t("upd_view_rel"))}</a>`;
+  }
+  const notesHtml = d.notes ? `<div class="update-notes">${esc(d.notes)}</div>` : "";
+  box.innerHTML = `<div style="color:var(--warn);font-weight:600">${esc(t("upd_avail")(d.current_version, d.latest_version, srcLabel))}</div>${notesHtml}<div>${links}</div>`;
+}
 function applyLang() {
   const dict = I18N[LANG] || I18N.en;
+  document.documentElement.lang = LANG === "zh" ? "zh-CN" : "en";
   document.querySelectorAll("[data-i18n]").forEach(el => { const k = el.getAttribute("data-i18n"); if (dict[k]) el.textContent = dict[k]; });
+  document.getElementById("chatInput").placeholder = dict.chat_ph;
+  document.getElementById("devName").placeholder = dict.dev_ph;
   document.getElementById("langBtn").textContent = LANG === "zh" ? "English" : "中文";
+  if (!LAST_STATUS) document.getElementById("doctorBox").textContent = dict.loading;
+  renderStatus();
+  renderUpdateBox();
 }
 function toggleLang() { LANG = LANG === "zh" ? "en" : "zh"; localStorage.setItem("bm_lang", LANG); applyLang(); }
 applyLang();
-const EDGE_CSRF = "__EDGE_CSRF_TOKEN__";
-function esc(s) { return String(s == null ? "" : s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
-let LAST_DOC = null;
 async function api(path, method="GET", body=null) {
   const hdrs = { "X-Edge-CSRF": EDGE_CSRF };
   if (body) hdrs["Content-Type"] = "application/json";
@@ -136,25 +251,29 @@ async function api(path, method="GET", body=null) {
 async function refresh() {
   const r = await api("/api/status");
   if (!r.ok) return;
-  LAST_DOC = r.data.doctor;
-  const c = r.data.doctor.checks;
+  LAST_STATUS = r.data;
   document.getElementById("devName").value = r.data.config.device_name || "";
-  const brainDot = c.brain.status === "green" ? "green" : "red";
-  const queueDot = ["green","yellow","red"].includes(c.queue.status) ? c.queue.status : "yellow";
-  const wxDot = c.wechat.ready ? "green" : "yellow";
-  document.getElementById("doctorBox").innerHTML = `
-    <div><span class="dot ${brainDot}"></span><strong>Brain 连接：</strong> ${c.brain.paired ? (c.brain.status==="green" ? `在线 (${esc(c.brain.latency_ms)}ms · ${esc(r.data.config.brain_url)})` : `离线 (${esc(c.brain.error)})`) : "尚未配对"}</div>
-    <div><span class="dot ${queueDot}"></span><strong>本地队列：</strong> 待传 ${esc(c.queue.pending)} · 死信 ${esc(c.queue.dead_letter)} · 活跃会话草稿 ${esc(c.queue.active_drafts)}</div>
-    <div><span class="dot green"></span><strong>桌面 Agent：</strong> Antigravity(${esc(c.agent_logs.detected_sessions.antigravity)}) / Codex(${esc(c.agent_logs.detected_sessions.codex)}) / Claude(${esc(c.agent_logs.detected_sessions.claude_code)})</div>
-    <div><span class="dot ${wxDot}"></span><strong>微信只读：</strong> ${c.wechat.ready ? "就绪 ("+esc(c.wechat.active_wxid)+")" : esc(c.wechat.reason || "未开启")}</div>`;
-  const tbody = document.querySelector("#projTable tbody");
-  tbody.innerHTML = (r.data.config.project_rules || []).map(p => `<tr><td><code>${esc(p.path)}</code></td><td>${esc(p.policy)}</td><td>${p.git_watch?"开启":"关闭"}</td></tr>`).join("") || "<tr><td colspan=3 style='color:#8b949e'>暂未配置项目规则</td></tr>";
+  renderStatus();
+}
+async function checkUpdate() {
+  const btn = document.getElementById("updateBtn");
+  btn.disabled = true;
+  LAST_UPDATE = { loading: true };
+  renderUpdateBox();
+  const r = await api("/api/check-update");
+  btn.disabled = false;
+  if (r.ok && r.data.ok) {
+    LAST_UPDATE = { ok: true, data: r.data };
+  } else {
+    LAST_UPDATE = { ok: false, error: (r.data && r.data.error) || t("failed") };
+  }
+  renderUpdateBox();
 }
 async function doPair() {
   const r = await api("/api/pair", "POST", { uri: document.getElementById("pairUri").value, device_name: document.getElementById("devName").value });
   const el = document.getElementById("pairMsg");
   el.className = r.ok ? "msg" : "msg err";
-  el.textContent = r.ok ? `配对成功！device_id=${r.data.device_id}` : (r.data.error || "配对失败");
+  el.textContent = r.ok ? (t("pair_ok") + r.data.device_id) : (r.data.error || t("pair_fail"));
   if (r.ok) refresh();
 }
 async function addProject() {
@@ -166,20 +285,20 @@ async function syncNow() {
   const r = await api("/api/sync-once", "POST", { flush_agents: true });
   const el = document.getElementById("syncMsg");
   el.className = r.ok ? "msg" : "msg err";
-  el.textContent = r.ok ? `同步完成：上传 ${r.data.flushed.sent} 条，剩余待传 ${r.data.flushed.queue.pending} 条` : (r.data.error || "失败");
+  el.textContent = r.ok ? t("sync_done")(r.data.flushed.sent, r.data.flushed.queue.pending) : (r.data.error || t("failed"));
   refresh();
 }
 async function sendChat() {
   const el = document.getElementById("chatReply");
-  el.textContent = "思考中...";
+  el.textContent = t("thinking");
   const r = await api("/api/chat", "POST", { text: document.getElementById("chatInput").value });
   el.className = r.ok ? "msg" : "msg err";
-  el.textContent = r.ok ? (r.data.reply || "(空回复)") : (r.data.error || "失败");
+  el.textContent = r.ok ? (r.data.reply || t("empty_reply")) : (r.data.error || t("failed"));
 }
 function copyDiag() {
-  if (!LAST_DOC) return;
-  navigator.clipboard.writeText(JSON.stringify(LAST_DOC, null, 2));
-  document.getElementById("syncMsg").textContent = "已复制脱敏诊断报告到剪贴板";
+  if (!LAST_STATUS || !LAST_STATUS.doctor) return;
+  navigator.clipboard.writeText(JSON.stringify(LAST_STATUS.doctor, null, 2));
+  document.getElementById("syncMsg").textContent = t("diag_copied");
 }
 refresh();
 </script>
@@ -301,7 +420,19 @@ class EdgeLocalUIServer:
                 if path == "/api/status":
                     safe_cfg = runner.config.to_dict()
                     safe_cfg.pop("device_token", None)
-                    self._send_json(HTTPStatus.OK, {"doctor": runner.doctor(), "config": safe_cfg})
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"edge_version": EDGE_VERSION, "doctor": runner.doctor(), "config": safe_cfg},
+                    )
+                    return
+                if path == "/api/check-update":
+                    qs = parse_qs(urlparse(self.path).query)
+                    force_refresh = (qs.get("refresh") or [""])[0].strip().lower() in ("1", "true", "yes")
+                    try:
+                        res = runner.client.check_for_updates(force_refresh=force_refresh)
+                        self._send_json(HTTPStatus.OK, res)
+                    except BrainClientError as exc:
+                        self._send_json(HTTPStatus.BAD_GATEWAY, {"ok": False, "error": str(exc)})
                     return
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
 

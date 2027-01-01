@@ -1,6 +1,8 @@
 package com.betterme.edge
 
 import android.Manifest
+import android.app.Activity
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -65,8 +67,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.betterme.edge.data.EdgePrefs
+import com.betterme.edge.data.LocaleHelper
 import com.betterme.edge.data.OfflineQueue
 import com.betterme.edge.net.BrainClient
+import com.betterme.edge.net.ReleaseCheckResult
 import com.betterme.edge.service.BrainStreamService
 import com.betterme.edge.service.EdgeLiveState
 import com.betterme.edge.service.PushCard
@@ -90,6 +94,10 @@ private object ChatSessionHolder {
 }
 
 class MainActivity : ComponentActivity() {
+    override fun attachBaseContext(newBase: Context) {
+        super.attachBaseContext(LocaleHelper.wrapContext(newBase))
+    }
+
     private val incomingPairUri = mutableStateOf("")
     private val notifPermLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -483,6 +491,10 @@ private fun BrainSettingsScreen(
     var pairing by remember { mutableStateOf(false) }
     var pendingCount by remember { mutableIntStateOf(0) }
     var healthText by remember { mutableStateOf("") }
+    var selectedLang by remember { mutableStateOf(prefs.appLanguage) }
+    var checkingUpdate by remember { mutableStateOf(false) }
+    var releaseResult by remember { mutableStateOf<ReleaseCheckResult?>(null) }
+    var updateBrowserErr by remember { mutableStateOf("") }
 
     LaunchedEffect(Unit) {
         val (p, cnt) = withContext(Dispatchers.IO) { prefs.isPaired to queue.pendingCount() }
@@ -655,6 +667,129 @@ private fun BrainSettingsScreen(
 
         if (feedback.isNotBlank()) {
             Text(feedback, fontSize = 13.sp, color = Color(0xFF3FB950))
+        }
+
+        Card(
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(stringResource(R.string.lang_card_title), fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    val langOptions = listOf(
+                        LocaleHelper.LANG_SYSTEM to R.string.lang_system,
+                        LocaleHelper.LANG_ZH to R.string.lang_zh,
+                        LocaleHelper.LANG_EN to R.string.lang_en,
+                    )
+                    for ((code, labelRes) in langOptions) {
+                        val onPick = {
+                            if (selectedLang != code) {
+                                selectedLang = code
+                                prefs.appLanguage = code
+                                if (isPaired) {
+                                    runCatching { BrainStreamService.start(context) }
+                                }
+                                (context as? Activity)?.recreate()
+                            }
+                        }
+                        if (selectedLang == code) {
+                            Button(onClick = onPick) { Text(stringResource(labelRes)) }
+                        } else {
+                            OutlinedButton(onClick = onPick) { Text(stringResource(labelRes)) }
+                        }
+                    }
+                }
+            }
+        }
+
+        Card(
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(stringResource(R.string.update_card_title), fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                Text(
+                    stringResource(R.string.update_current_version, BuildConfig.VERSION_NAME),
+                    fontSize = 12.sp,
+                    color = Color(0xFF8B949E)
+                )
+                OutlinedButton(
+                    enabled = !checkingUpdate,
+                    onClick = {
+                        checkingUpdate = true
+                        updateBrowserErr = ""
+                        scope.launch {
+                            val res = client.checkLatestRelease(forceRefresh = false)
+                            checkingUpdate = false
+                            releaseResult = res
+                        }
+                    }
+                ) {
+                    Text(stringResource(if (checkingUpdate) R.string.update_btn_checking else R.string.update_btn_check))
+                }
+                val rel = releaseResult
+                if (rel != null) {
+                    if (!rel.ok) {
+                        Text(
+                            stringResource(R.string.update_failed, rel.error),
+                            fontSize = 12.sp,
+                            color = Color(0xFFF85149)
+                        )
+                    } else {
+                        val srcName = stringResource(
+                            if (rel.source == "brain_proxy") R.string.update_source_brain else R.string.update_source_github
+                        )
+                        if (!rel.hasUpdate) {
+                            Text(
+                                stringResource(R.string.update_up_to_date, rel.currentVersion, srcName),
+                                fontSize = 12.sp,
+                                color = Color(0xFF3FB950)
+                            )
+                        } else {
+                            Text(
+                                stringResource(R.string.update_available, rel.latestVersion, srcName),
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = Color(0xFFD29922)
+                            )
+                            if (rel.notes.isNotBlank()) {
+                                Text(
+                                    rel.notes.take(400),
+                                    fontSize = 12.sp,
+                                    color = Color(0xFF8B949E)
+                                )
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                if (rel.apkUrl.isNotBlank()) {
+                                    Button(onClick = {
+                                        val ok = runCatching {
+                                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(rel.apkUrl)))
+                                            true
+                                        }.getOrDefault(false)
+                                        if (!ok) {
+                                            updateBrowserErr = context.getString(R.string.update_no_browser)
+                                        }
+                                    }) { Text(stringResource(R.string.update_btn_download_apk)) }
+                                }
+                                if (rel.htmlUrl.isNotBlank()) {
+                                    OutlinedButton(onClick = {
+                                        val ok = runCatching {
+                                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(rel.htmlUrl)))
+                                            true
+                                        }.getOrDefault(false)
+                                        if (!ok) {
+                                            updateBrowserErr = context.getString(R.string.update_no_browser)
+                                        }
+                                    }) { Text(stringResource(R.string.update_btn_release_page)) }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (updateBrowserErr.isNotBlank()) {
+                    Text(updateBrowserErr, fontSize = 12.sp, color = Color(0xFFF85149))
+                }
+            }
         }
     }
 }

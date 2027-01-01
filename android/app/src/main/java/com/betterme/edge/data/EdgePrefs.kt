@@ -35,6 +35,12 @@ class EdgePrefs(context: Context) {
         get() = prefs.getString(KEY_LAST_SSE_ID, "") ?: ""
         set(value) = prefs.edit().putString(KEY_LAST_SSE_ID, value).apply()
 
+    var appLanguage: String
+        get() = LocaleHelper.normalize(prefs.getString(KEY_APP_LANGUAGE, LocaleHelper.LANG_SYSTEM))
+        set(value) {
+            prefs.edit().putString(KEY_APP_LANGUAGE, LocaleHelper.normalize(value)).commit()
+        }
+
     val clientFingerprint: String
         get() {
             val existing = prefs.getString(KEY_CLIENT_FP, null)
@@ -127,7 +133,7 @@ class EdgePrefs(context: Context) {
 
     companion object {
         private val KEYSTORE_LOCK = Any()
-        private const val PREFS_NAME = "better_me_edge_prefs"
+        internal const val PREFS_NAME = "better_me_edge_prefs"
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val KEY_ALIAS = "better_me_edge_token_key"
         private const val KEY_BRAIN_URL = "brain_url"
@@ -136,5 +142,6 @@ class EdgePrefs(context: Context) {
         private const val KEY_CLIENT_FP = "client_fingerprint"
         private const val KEY_TOKEN_ENC = "device_token_enc"
         private const val KEY_LAST_SSE_ID = "last_sse_event_id"
+        internal const val KEY_APP_LANGUAGE = "app_language"
     }
 }
