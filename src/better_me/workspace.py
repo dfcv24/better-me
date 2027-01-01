@@ -28,11 +28,13 @@ def _inspect_inbox_file(path: Path) -> tuple[bool, str, int | None]:
     fm_ts = ""
     try:
         with path.open("rb") as fh:
-            head = fh.read(4096).decode("utf-8", errors="ignore")
+            head = fh.read(4096).decode("utf-8", errors="ignore").replace("\r\n", "\n").replace("\r", "\n")
     except OSError:
         head = ""
     if head.startswith("---\n"):
         end = head.find("\n---\n", 4)
+        if end == -1 and head.endswith("\n---"):
+            end = len(head) - 4
         if end != -1:
             for line in head[4:end].splitlines():
                 if line.startswith("tags:"):
@@ -743,9 +745,11 @@ class Workspace:
         src = check_inbox_archive_allowed(self.root, inbox_rel_path)
         is_transient_sample = False
         try:
-            raw_text = src.read_text(encoding="utf-8", errors="replace")
+            raw_text = src.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
             if raw_text.startswith("---\n"):
                 fm_end = raw_text.find("\n---\n", 4)
+                if fm_end == -1 and raw_text.endswith("\n---"):
+                    fm_end = len(raw_text) - 4
                 if fm_end != -1:
                     meta: dict[str, str] = {}
                     for ln in raw_text[4:fm_end].splitlines():

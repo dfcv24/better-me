@@ -25,6 +25,7 @@ import threading
 import time
 from typing import Any, Callable
 from urllib.parse import urlparse
+import zlib
 
 from better_me import __version__ as BETTER_ME_VERSION
 from better_me.chat_policy import ChatPolicyStore, route_group_messages
@@ -216,6 +217,14 @@ class DeviceRegistry:
             dq.append(now_ts)
             while dq and (now_ts - dq[0]) > _PAIR_IP_WINDOW_SEC:
                 dq.popleft()
+            if len(self._ip_failures) > 1024:
+                stale = [
+                    ip
+                    for ip, q in self._ip_failures.items()
+                    if not q or (now_ts - q[-1]) > _PAIR_IP_WINDOW_SEC
+                ]
+                for ip in stale:
+                    self._ip_failures.pop(ip, None)
 
     def redeem_pair_code(
         self,
@@ -459,6 +468,51 @@ class MessageDedupStore:
         txt_hash = hashlib.sha256(str(msg.get("text") or "").strip().encode("utf-8")).hexdigest()[:16]
         return f"{channel}|{chat_id}|f:{ts_minute}|{sender}|{txt_hash}"
 
+    def check_new_messages(
+        self,
+        channel: str,
+        chat_id: str,
+        messages: list[dict[str, Any]],
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Return (unseen_messages, duplicate_count) without committing yet (prevents loss if disk write fails)."""
+        if not messages:
+            return [], 0
+        new_msgs: list[dict[str, Any]] = []
+        dup_cnt = 0
+        seen_in_batch: set[str] = set()
+        with self._lock, closing(self._connect()) as conn:
+            for msg in messages:
+                dkey = self.message_dedup_key(channel, chat_id, msg)
+                if dkey in seen_in_batch:
+                    dup_cnt += 1
+                    continue
+                row = conn.execute("SELECT 1 FROM seen_messages WHERE dedup_key = ?", (dkey,)).fetchone()
+                if row is None:
+                    seen_in_batch.add(dkey)
+                    new_msgs.append(msg)
+                else:
+                    dup_cnt += 1
+        return new_msgs, dup_cnt
+
+    def record_seen_messages(
+        self,
+        channel: str,
+        chat_id: str,
+        messages: list[dict[str, Any]],
+    ) -> None:
+        """Persist seen message keys after workspace disk ingestion has succeeded."""
+        if not messages:
+            return
+        now_iso = utc_now_iso()
+        with self._lock, closing(self._connect()) as conn:
+            with conn:
+                for msg in messages:
+                    dkey = self.message_dedup_key(channel, chat_id, msg)
+                    conn.execute(
+                        "INSERT OR IGNORE INTO seen_messages(dedup_key, channel, chat_id, created_at) VALUES (?, ?, ?, ?)",
+                        (dkey, channel, chat_id, now_iso),
+                    )
+
     def filter_new_messages(
         self,
         channel: str,
@@ -573,24 +627,25 @@ class EdgeStreamBroker:
                 return q, [], cursor_id
             self._subscribers.setdefault(device_id, set()).add(q)
             if last_event_id:
-                expected_prefix = f"cursor_{self._boot_id}_"
-                if last_event_id.startswith(expected_prefix):
+                cur_cursor_prefix = f"cursor_{self._boot_id}_"
+                cur_event_prefix = f"{self._boot_id}_"
+                if last_event_id.startswith(cur_cursor_prefix) or last_event_id.startswith(cur_event_prefix):
                     anchor_seq = self._event_seq(last_event_id)
                     if anchor_seq is not None:
                         for ev in self._history:
                             ev_seq = self._event_seq(ev[0])
                             if ev_seq is not None and ev_seq > anchor_seq:
                                 replay.append(ev)
-                elif last_event_id.startswith("cursor_"):
+                    else:
+                        seen_anchor = False
+                        for ev in self._history:
+                            if seen_anchor:
+                                replay.append(ev)
+                            elif ev[0] == last_event_id:
+                                seen_anchor = True
+                else:
                     # Different server boot nonce (Brain restarted) -> replay buffered events from current boot
                     replay.extend(self._history)
-                else:
-                    seen_anchor = False
-                    for ev in self._history:
-                        if seen_anchor:
-                            replay.append(ev)
-                        elif ev[0] == last_event_id:
-                            seen_anchor = True
         return q, replay, cursor_id
 
     def subscribe(
@@ -926,12 +981,12 @@ class BrainAPIService:
         is_bootstrap = batch["is_bootstrap"]
         sensitivity = batch["sensitivity"]
 
-        # Deduplicate messages per day across all Edge devices
+        # Check unseen messages per day first (commit to seen_messages only AFTER workspace writes succeed!)
         filtered_days: list[dict[str, Any]] = []
         total_ingested = 0
         total_dedup = 0
         for day_entry in batch["days"]:
-            new_msgs, dup_cnt = self.dedup.filter_new_messages(channel, chat_id, day_entry["messages"])
+            new_msgs, dup_cnt = self.dedup.check_new_messages(channel, chat_id, day_entry["messages"])
             total_dedup += dup_cnt
             if new_msgs:
                 total_ingested += len(new_msgs)
@@ -989,8 +1044,10 @@ class BrainAPIService:
             total_batch_msgs = sum(len(d["messages"]) for d in filtered_days)
             total_batch_days = len(filtered_days)
 
-            # Unassessed large/multi-day group bootstrap: prevent repeated sampling across sequential chunks
-            if pol is None and (total_batch_days > 1 or is_bootstrap):
+            # Unassessed group (multi-day, bootstrap, or active cooldown): prevent repeated sampling before policy is set
+            if pol is None and (
+                total_batch_days > 1 or is_bootstrap or self.dedup.is_sample_on_cooldown(channel, chat_id)
+            ):
                 on_cooldown = self.dedup.is_sample_on_cooldown(channel, chat_id)
                 if on_cooldown:
                     # Already sent an exploration sample while awaiting LLM set_chat_policy -> direct archive (0 tokens)
@@ -1134,6 +1191,10 @@ class BrainAPIService:
                         self.dedup.mark_sample_sent(channel, chat_id)
                     if res.get("created_inbox"):
                         wake_needed = True
+
+        # Commit dedup keys only after all disk ingest/archive writes completed cleanly
+        for day_entry in filtered_days:
+            self.dedup.record_seen_messages(channel, chat_id, day_entry["messages"])
 
         wake_triggered = self._trigger_wakeup() if wake_needed else False
         return HTTPStatus.OK, {
@@ -1404,11 +1465,19 @@ class BrainAPIService:
         for sec in req["sections"]:
             if sec == "topics":
                 topics_dir = self.workspace.memory_dir / "topics"
-                out["topics"] = (
-                    sorted(p.name for p in topics_dir.glob("*.md") if p.is_file())
-                    if topics_dir.is_dir()
-                    else []
-                )
+                visible_topics: list[str] = []
+                if topics_dir.is_dir():
+                    for p in sorted(topics_dir.glob("*.md")):
+                        if not p.is_file():
+                            continue
+                        try:
+                            t_meta, _ = parse_frontmatter(p.read_text(encoding="utf-8", errors="replace")[:4096])
+                            if not check_privacy_for_model(t_meta, is_local_model=False, rel_path=f"memory/topics/{p.name}").allowed:
+                                continue
+                        except OSError:
+                            continue
+                        visible_topics.append(p.name)
+                out["topics"] = visible_topics
                 continue
             rel = section_map.get(sec)
             if not rel:
@@ -1422,8 +1491,8 @@ class BrainAPIService:
             if not check_privacy_for_model(meta, is_local_model=False, rel_path=rel).allowed:
                 out["sections"][sec] = "[BLOCKED: local_only]"
                 continue
-            clean_txt, _ = redact_secrets(raw_txt[:16000])
-            out["sections"][sec] = clean_txt
+            clean_txt, _ = redact_secrets(raw_txt)
+            out["sections"][sec] = clean_txt[:16000]
 
         if req["topic_name"]:
             tname = req["topic_name"].strip()
@@ -1444,8 +1513,8 @@ class BrainAPIService:
                 if not check_privacy_for_model(meta_t, is_local_model=False, rel_path=rel_topic).allowed:
                     out["topic"] = {"name": tname, "found": True, "blocked": True, "content": ""}
                 else:
-                    clean_t, _ = redact_secrets(raw_t[:20000])
-                    out["topic"] = {"name": tname, "found": True, "content": clean_t}
+                    clean_t, _ = redact_secrets(raw_t)
+                    out["topic"] = {"name": tname, "found": True, "content": clean_t[:20000]}
 
         if req["person_query"]:
             pg = PeopleGraph(self.workspace)
@@ -1463,10 +1532,13 @@ def _read_bounded_json_body(handler: BaseHTTPRequestHandler) -> tuple[int | None
     try:
         length = int(handler.headers.get("Content-Length", "0"))
     except ValueError:
+        handler.close_connection = True
         return HTTPStatus.BAD_REQUEST, {"error": "Invalid Content-Length header"}
     if length <= 0:
+        handler.close_connection = True
         return HTTPStatus.BAD_REQUEST, {"error": "Empty request body"}
     if length > MAX_REQUEST_BYTES:
+        handler.close_connection = True
         return HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": f"Payload exceeds {MAX_REQUEST_BYTES} bytes"}
 
     raw_bytes = handler.rfile.read(length)
@@ -1478,7 +1550,7 @@ def _read_bounded_json_body(handler: BaseHTTPRequestHandler) -> tuple[int | None
             if len(expanded) > MAX_DECOMPRESSED_BYTES:
                 return HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "Decompressed payload exceeds safety limit"}
             raw_bytes = expanded
-        except OSError:
+        except (OSError, EOFError, zlib.error):
             return HTTPStatus.BAD_REQUEST, {"error": "Malformed gzip payload"}
 
     try:
@@ -1533,6 +1605,8 @@ class BrainAPIServer:
                 self.send_response(int(status))
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Referrer-Policy", "no-referrer")
                 self.send_header("X-BetterMe-Protocol", str(PROTOCOL_VERSION))
                 if extra_headers:
                     for hk, hv in extra_headers.items():
@@ -1545,6 +1619,8 @@ class BrainAPIServer:
                 self.send_response(int(HTTPStatus.OK))
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Referrer-Policy", "no-referrer")
                 self.send_header("X-Frame-Options", "DENY")
                 self.send_header("X-Content-Type-Options", "nosniff")
                 self.end_headers()
@@ -1620,8 +1696,8 @@ class BrainAPIServer:
                     self.send_header("X-BetterMe-Protocol", str(PROTOCOL_VERSION))
                     self.end_headers()
                     try:
-                        # Emit initial pocket count using a replayable boot-scoped cursor anchor
-                        init_eid = "" if (last_eid and not last_eid.startswith("cursor_")) else cursor_id
+                        # Always emit a current-boot cursor anchor unless replayed events immediately supply one
+                        init_eid = "" if replay else cursor_id
                         init_frame = _format_sse_frame(
                             init_eid,
                             "pocket_update",
@@ -1711,6 +1787,7 @@ class BrainAPIServer:
 
                     sess = self._setup_session(require_csrf=True)
                     if sess is None:
+                        self.close_connection = True
                         self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Admin authentication or CSRF token required"})
                         return
 
@@ -1718,9 +1795,11 @@ class BrainAPIServer:
                         try:
                             length = int(self.headers.get("Content-Length", "0"))
                         except ValueError:
+                            self.close_connection = True
                             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid Content-Length"})
                             return
                         if length <= 0 or length > 50 * 1024 * 1024:
+                            self.close_connection = True
                             self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "Bundle size invalid or >50MB"})
                             return
                         raw_bytes = self.rfile.read(length)

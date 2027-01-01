@@ -41,22 +41,22 @@ _SECRET_PATTERNS: list[tuple[re.Pattern[str], str]] = [
         ),
         "[REDACTED_API_KEY]",
     ),
-    # Authorization Bearer tokens
+    # Authorization Bearer tokens (case-insensitive per RFC 6750/9110, horizontal whitespace only)
     (
-        re.compile(r"(?<![A-Za-z0-9_-])Bearer\s+[A-Za-z0-9._~+/=-]{20,}(?![A-Za-z0-9._~+/=-])"),
+        re.compile(r"(?i)(?<![A-Za-z0-9_-])Bearer[ \t]+[A-Za-z0-9._~+/=-]{20,}(?![A-Za-z0-9._~+/=-])"),
         "Bearer [REDACTED_TOKEN]",
     ),
     # URL query string secrets (e.g. ?key=AQ.xxx / ?api_key=... / ?access_token=...)
     (
         re.compile(
-            r"(?i)([?&](?:api[_-]?key|apikey|access[_-]?token|token|secret|key)=)([A-Za-z0-9._~+/=-]{16,})"
+            r"(?i)([?&](?:api[_-]?key|apikey|access[_-]?token|token|secret|key)=)(?!\[REDACTED(?:_[A-Z_]+)?\])([A-Za-z0-9._~+/=-]{16,})"
         ),
         r"\1[REDACTED_SECRET]",
     ),
-    # Explicit key/secret/password assignments (ENV or JSON style, including prefixed ENV vars like BETTER_ME_API_KEY=...)
+    # Explicit key/secret/password assignments (ENV or JSON style, linear-time ReDoS-safe, idempotent)
     (
         re.compile(
-            r"(?i)((?:^|(?<=[\s\"'`({\[:,;]))(?:[A-Za-z0-9_-]{0,40}[_-])?(?:api[_-]?key|app[_-]?secret|client[_-]?secret|relay[_-]?secret|secret[_-]?key|access[_-]?token|refresh[_-]?token|bot[_-]?token|ntfy[_-]?token|setup[_-]?token|device[_-]?token|db[_-]?password|admin[_-]?password|password|passwd|private[_-]?key)(?![A-Za-z0-9_-])\s*[\"']?\s*[:=]\s*[\"']?)([^\s\"'`,;}{)]{8,})"
+            r"(?i)((?:^|(?<=[\s\"'`({\[:,;]))(?:[A-Za-z0-9_-]{0,40}[_-])?(?:api[_-]?key|app[_-]?secret|client[_-]?secret|relay[_-]?secret|secret[_-]?key|access[_-]?token|refresh[_-]?token|bot[_-]?token|ntfy[_-]?token|setup[_-]?token|device[_-]?token|db[_-]?password|admin[_-]?password|password|passwd|private[_-]?key)(?![A-Za-z0-9_-])(?:[\"'][ \t]*|[ \t]*)[:=][ \t]*[\"']?)(?!\[REDACTED(?:_[A-Z_]+)?\])([^\s\"'`,;}{)]{8,})"
         ),
         r"\1[REDACTED_SECRET]",
     ),

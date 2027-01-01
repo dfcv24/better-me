@@ -165,8 +165,14 @@ class BrainClient:
             method=method,
         )
         eff_timeout = self.timeout_sec if timeout_sec is None else max(2.0, float(timeout_sec))
+        # Refuse automatic redirects so Bearer tokens and payloads are never forwarded or downgraded to HTTP
+        class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+                raise urllib.error.HTTPError(req.full_url, code, f"Refused HTTP redirect to {newurl}", headers, fp)
+
+        opener = urllib.request.build_opener(_NoRedirectHandler())
         try:
-            with urllib.request.urlopen(req, timeout=eff_timeout) as resp:
+            with opener.open(req, timeout=eff_timeout) as resp:
                 raw_out = resp.read().decode("utf-8", errors="replace")
                 if not raw_out.strip():
                     return resp.status, {}
@@ -291,7 +297,10 @@ class BrainClient:
         note: str = "",
         deliver_after: str = "",
     ) -> dict[str, Any]:
-        url = f"{self._base_url()}/v1/outbox/{item_id}/feedback"
+        from urllib.parse import quote
+
+        safe_item_id = quote(str(item_id or "").strip(), safe="")
+        url = f"{self._base_url()}/v1/outbox/{safe_item_id}/feedback"
         status, body = self._request_json(
             "POST",
             url,
@@ -381,7 +390,12 @@ class BrainClient:
                     headers=self._headers(authenticated=True, extra=extra),
                     method="GET",
                 )
-                with urllib.request.urlopen(req, timeout=60) as resp:
+                class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+                    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+                        raise urllib.error.HTTPError(req.full_url, code, f"Refused HTTP redirect to {newurl}", headers, fp)
+
+                opener = urllib.request.build_opener(_NoRedirectHandler())
+                with opener.open(req, timeout=60) as resp:
                     backoff = max(0.2, float(reconnect_base_sec))
                     cur_id = ""
                     cur_event = "message"
@@ -393,6 +407,8 @@ class BrainClient:
                         line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
                         if not line:
                             if data_lines:
+                                if stop_event.is_set():
+                                    return
                                 raw_data = "\n".join(data_lines)
                                 try:
                                     parsed = json.loads(raw_data)
@@ -417,6 +433,8 @@ class BrainClient:
                         elif line.startswith("data:"):
                             data_lines.append(line[5:].lstrip())
             except urllib.error.HTTPError as exc:
+                if stop_event.is_set():
+                    return
                 if exc.code in (401, 403):
                     if on_auth_error:
                         on_auth_error(f"HTTP {exc.code}: device token invalid or revoked")
@@ -426,5 +444,7 @@ class BrainClient:
                 stop_event.wait(backoff)
                 backoff = min(60.0, backoff * 2)
             except Exception:  # noqa: BLE001
+                if stop_event.is_set():
+                    return
                 stop_event.wait(backoff)
                 backoff = min(60.0, backoff * 2)

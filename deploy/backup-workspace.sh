@@ -70,7 +70,9 @@ restic backup "${WORKSPACE_DIR}" \
   --exclude "**/*.db-wal" \
   --exclude "**/*.db-shm" \
   --exclude "**/*.sqlite-wal" \
-  --exclude "**/*.sqlite-shm"
+  --exclude "**/*.sqlite-shm" \
+  --exclude "**/*.sqlite3-wal" \
+  --exclude "**/*.sqlite3-shm"
 
 # Keep 14 daily, 8 weekly, 12 monthly encrypted snapshots
 restic forget --keep-daily 14 --keep-weekly 8 --keep-monthly 12 --prune

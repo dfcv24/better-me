@@ -68,6 +68,8 @@ def _opt_str(
     if not isinstance(val, str):
         raise ProtocolValidationError(f"Field {key!r} must be a string")
     out = _collapse_newlines(val) if single_line else val.strip()
+    if not out:
+        return default
     if max_len > 0 and len(out) > max_len:
         out = out[:max_len]
     return out
@@ -105,6 +107,9 @@ def build_pairing_uri(brain_url: str, pair_code: str) -> str:
     clean_code = (pair_code or "").strip()
     if not clean_url or not clean_code:
         raise ProtocolValidationError("brain_url and pair_code must be non-empty")
+    parsed = urlparse(clean_url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ProtocolValidationError(f"Invalid brain_url (expected http:// or https:// with hostname): {clean_url!r}")
     return f"bm://pair?url={quote(clean_url, safe='')}&code={quote(clean_code, safe='')}"
 
 
@@ -190,14 +195,17 @@ def validate_pair_request(raw: Any) -> dict[str, Any]:
 def _validate_single_chat_message(msg: Any) -> dict[str, Any]:
     if not isinstance(msg, dict):
         raise ProtocolValidationError("Each chat message must be an object")
-    text = str(msg.get("text") or "").strip()
+    raw_text = msg.get("text")
+    if not isinstance(raw_text, str):
+        raise ProtocolValidationError("Chat message 'text' must be a string")
+    text = raw_text.strip()
     if not text:
         raise ProtocolValidationError("Chat message text must not be empty")
-    ts = _opt_str(msg, "ts", _now_iso(), max_len=64)
-    sender_id = _opt_str(msg, "sender_id", "", max_len=160)
-    sender_name = _opt_str(msg, "sender_name", sender_id or "Unknown", max_len=120)
-    msg_id = _opt_str(msg, "msg_id", "", max_len=160)
-    server_id = _opt_str(msg, "server_id", "", max_len=160)
+    ts = _opt_str(msg, "ts", _now_iso(), max_len=64, single_line=True)
+    sender_id = _opt_str(msg, "sender_id", "", max_len=160, single_line=True)
+    sender_name = _opt_str(msg, "sender_name", sender_id or "Unknown", max_len=120, single_line=True)
+    msg_id = _opt_str(msg, "msg_id", "", max_len=160, single_line=True)
+    server_id = _opt_str(msg, "server_id", "", max_len=160, single_line=True)
     if not server_id and msg_id.startswith("s:") and len(msg_id) > 2:
         server_id = msg_id[2:]
     return {
@@ -208,7 +216,7 @@ def _validate_single_chat_message(msg: Any) -> dict[str, Any]:
         "sender_name": sender_name,
         "is_self": bool(msg.get("is_self", False)),
         "is_mention_me": bool(msg.get("is_mention_me", False)),
-        "reply_to": _opt_str(msg, "reply_to", "", max_len=240),
+        "reply_to": _opt_str(msg, "reply_to", "", max_len=240, single_line=True),
         "text": text,
     }
 
@@ -222,22 +230,28 @@ def validate_chat_batch(raw: Any) -> dict[str, Any]:
     is_group = bool(raw.get("is_group", False))
     member_count = _opt_int(raw, "member_count", 0)
     is_bootstrap = bool(raw.get("is_bootstrap", False))
-    sensitivity = _opt_str(raw, "sensitivity", "normal", max_len=32).lower()
+    sensitivity = _opt_str(raw, "sensitivity", "normal", max_len=32, single_line=True).lower()
     if sensitivity not in VALID_SENSITIVITIES:
         raise ProtocolValidationError(f"Invalid sensitivity {sensitivity!r}")
 
     days_out: list[dict[str, Any]] = []
+    total_msgs = 0
     if "days" in raw and raw["days"] is not None:
         raw_days = raw["days"]
         if not isinstance(raw_days, list) or not raw_days:
             raise ProtocolValidationError("'days' must be a non-empty list")
+        if len(raw_days) > 366:
+            raise ProtocolValidationError("Chat batch exceeds max 366 days per request")
         for day_obj in raw_days:
             if not isinstance(day_obj, dict):
                 raise ProtocolValidationError("Each entry in 'days' must be an object")
-            d_label = _req_str(day_obj, "date_label", max_len=32)
+            d_label = _req_str(day_obj, "date_label", max_len=32, single_line=True)
             raw_msgs = day_obj.get("messages")
             if not isinstance(raw_msgs, list) or not raw_msgs:
                 raise ProtocolValidationError(f"Day {d_label!r} must have a non-empty 'messages' list")
+            total_msgs += len(raw_msgs)
+            if total_msgs > 10_000:
+                raise ProtocolValidationError("Chat batch exceeds max 10000 messages per request")
             days_out.append(
                 {
                     "date_label": d_label,
@@ -248,13 +262,15 @@ def validate_chat_batch(raw: Any) -> dict[str, Any]:
         raw_msgs = raw.get("messages")
         if not isinstance(raw_msgs, list) or not raw_msgs:
             raise ProtocolValidationError("Chat batch must include a non-empty 'messages' or 'days' list")
+        if len(raw_msgs) > 10_000:
+            raise ProtocolValidationError("Chat batch exceeds max 10000 messages per request")
         msgs = [_validate_single_chat_message(m) for m in raw_msgs]
-        date_label = _opt_str(raw, "date_label", "", max_len=32)
+        date_label = _opt_str(raw, "date_label", "", max_len=32, single_line=True)
         if not date_label:
             date_label = msgs[-1]["ts"][:10] if len(msgs[-1]["ts"]) >= 10 else _now_iso()[:10]
         days_out.append({"date_label": date_label, "messages": msgs})
 
-    batch_id = _opt_str(raw, "batch_id", "", max_len=200)
+    batch_id = _opt_str(raw, "batch_id", "", max_len=200, single_line=True)
     if not batch_id:
         h = hashlib.sha256()
         h.update(f"{channel}|{chat_id}|{days_out[-1]['date_label']}|{len(days_out)}".encode("utf-8"))
@@ -280,7 +296,10 @@ def _validate_single_event(raw: Any) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ProtocolValidationError("Each event must be a JSON object")
     source = _req_str(raw, "source", max_len=120, single_line=True)
-    content = str(raw.get("content") or "").strip()
+    raw_content = raw.get("content")
+    if not isinstance(raw_content, str):
+        raise ProtocolValidationError("Event 'content' must be a string")
+    content = raw_content.strip()
     if not content:
         raise ProtocolValidationError("Event 'content' must not be empty")
     kind = _opt_str(raw, "kind", "note", max_len=40, single_line=True).lower()
@@ -296,7 +315,7 @@ def _validate_single_event(raw: Any) -> dict[str, Any]:
     title = _opt_str(raw, "title", source, max_len=200, single_line=True)
     tags = _opt_str_list(raw, "tags", max_items=32, single_line=True)
     metadata = raw.get("metadata") if isinstance(raw.get("metadata"), dict) else {}
-    event_id = _opt_str(raw, "event_id", "", max_len=200)
+    event_id = _opt_str(raw, "event_id", "", max_len=200, single_line=True)
     if not event_id:
         h = hashlib.sha256()
         h.update(f"{source}|{actor}|{timestamp[:16]}|{content}".encode("utf-8"))

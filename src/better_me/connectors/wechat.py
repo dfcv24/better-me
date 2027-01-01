@@ -878,7 +878,9 @@ class WeChatConnector:
         state = self.load_sync_state()
         info = self._probe_info()
         probed_wxid = str(info.get("active_wxid") or "").strip()
-        raw_self_wxid = str(info.get("raw_active_wxid") or state.get("raw_self_wxid") or "").strip()
+        raw_self_wxid = str(
+            info.get("raw_active_wxid") or state.get("self_raw_wxid") or state.get("raw_self_wxid") or ""
+        ).strip()
         is_canonical = bool(info.get("self_wxid_canonical")) if probed_wxid else bool(state.get("self_wxid_canonical"))
         self_wxid = probed_wxid or str(state.get("self_wxid") or "").strip()
         if not probed_wxid and not is_canonical:
@@ -1309,7 +1311,7 @@ class WeChatConnector:
         cutoff_ts = int(time.time() - hours * 3600) if hours > 0 else 0
         sync_st = self.load_sync_state()
         self_wxid = str(sync_st.get("self_wxid") or "")
-        raw_self_wxid = str(sync_st.get("raw_self_wxid") or "")
+        raw_self_wxid = str(sync_st.get("self_raw_wxid") or sync_st.get("raw_self_wxid") or "")
         allow_strip = not bool(sync_st.get("self_wxid_canonical", False))
         filtered = [m for m in raw_msgs if isinstance(m, dict) and (_extract_msg_ts(m) >= cutoff_ts or cutoff_ts == 0)]
         by_sid = {

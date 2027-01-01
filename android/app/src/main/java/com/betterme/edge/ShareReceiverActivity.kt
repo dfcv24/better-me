@@ -9,15 +9,21 @@ import com.betterme.edge.data.OfflineQueue
 import com.betterme.edge.net.BrainClient
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 /**
  * Transparent Share Intent receiver: lets users share text/links from WeChat, Chrome, etc. straight to Better Me Brain.
+ * Finishes immediately after local SQLite enqueue so the host app is never blocked while Brain is unreachable.
  */
 class ShareReceiverActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        if (savedInstanceState != null || intent?.action != Intent.ACTION_SEND) {
+            finish()
+            return
+        }
 
         val sharedText = intent?.getStringExtra(Intent.EXTRA_TEXT)?.trim().orEmpty()
         val subject = intent?.getStringExtra(Intent.EXTRA_SUBJECT)?.trim().orEmpty()
@@ -26,22 +32,25 @@ class ShareReceiverActivity : ComponentActivity() {
             return
         }
 
-        val prefs = EdgePrefs(this)
-        val queue = OfflineQueue(this)
+        val appCtx = applicationContext
+        val prefs = EdgePrefs(appCtx)
+        val queue = OfflineQueue.getInstance(appCtx)
         val client = BrainClient(prefs)
 
-        CoroutineScope(Dispatchers.IO).launch {
-            val sent = client.enqueueAndFlushNote(
+        Toast.makeText(appCtx, "Saving to Better Me Brain...", Toast.LENGTH_SHORT).show()
+        finish()
+
+        shareScope.launch {
+            client.enqueueAndFlushNote(
                 queue = queue,
                 source = "mobile:android_share",
                 title = subject.ifBlank { "Shared from Android" },
                 content = sharedText,
             )
-            withContext(Dispatchers.Main) {
-                val msg = if (sent) "Sent to Better Me Brain" else "Queued offline for Better Me Brain"
-                Toast.makeText(applicationContext, msg, Toast.LENGTH_SHORT).show()
-                finish()
-            }
         }
+    }
+
+    companion object {
+        private val shareScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     }
 }

@@ -13,14 +13,20 @@ from better_me.workspace import Workspace, atomic_write_text
 
 
 def parse_frontmatter(text: str) -> tuple[dict[str, Any], str]:
-    """Parse simple YAML-like frontmatter delimited by --- lines."""
-    if not text.startswith("---\n"):
+    """Parse simple YAML-like frontmatter delimited by --- lines (supports LF and CRLF)."""
+    norm = text.replace("\r\n", "\n").replace("\r", "\n")
+    if not norm.startswith("---\n"):
         return {}, text
-    end = text.find("\n---\n", 4)
+    end = norm.find("\n---\n", 4)
+    body_offset = 5
     if end == -1:
-        return {}, text
-    raw_meta = text[4:end]
-    body = text[end + 5 :]
+        if norm.endswith("\n---"):
+            end = len(norm) - 4
+            body_offset = 4
+        else:
+            return {}, text
+    raw_meta = norm[4:end]
+    body = norm[end + body_offset :]
     meta: dict[str, Any] = {}
     for line in raw_meta.splitlines():
         if ":" not in line:

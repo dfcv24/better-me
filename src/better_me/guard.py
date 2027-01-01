@@ -126,9 +126,11 @@ def enforce_pa_provenance_header(content: str, *, rel_path: str) -> str:
     """Ensure every artifact written under outputs/ carries explicit actor=pa provenance."""
     if not rel_path.lower().startswith("outputs/"):
         return content
-    stripped = content.lstrip()
+    stripped = content.replace("\r\n", "\n").replace("\r", "\n").lstrip()
     if stripped.startswith("---\n"):
         end_idx = stripped.find("\n---\n", 4)
+        if end_idx == -1 and stripped.endswith("\n---"):
+            end_idx = len(stripped) - 4
         if end_idx != -1:
             fm_lines = [ln.strip().lower() for ln in stripped[4:end_idx].splitlines()]
             if any(ln == "actor: pa" for ln in fm_lines):
@@ -165,8 +167,8 @@ def _is_forbidden_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     )
 
 
-def validate_public_http_url(url: str) -> str:
-    """Block SSRF attempts targeting localhost, link-local metadata endpoints, or private networks."""
+def resolve_public_http_url(url: str) -> tuple[str, str]:
+    """Validate URL against SSRF rules and return (safe_url, pinned_public_ip) to prevent DNS rebinding."""
     raw = url.strip()
     parsed = urlparse(raw)
     if parsed.scheme not in ("http", "https"):
@@ -186,7 +188,7 @@ def validate_public_http_url(url: str) -> str:
     if ip_obj is not None:
         if _is_forbidden_ip(ip_obj):
             raise PermissionDeniedError(f"Blocked SSRF to non-public IP address: {host!r}")
-        return raw
+        return raw, str(ip_obj)
 
     # DNS resolution check (reject if ANY resolved address is private/loopback/link-local)
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
@@ -195,6 +197,7 @@ def validate_public_http_url(url: str) -> str:
     except socket.gaierror as exc:
         raise ValueError(f"Could not resolve hostname {host!r}: {exc}") from exc
 
+    first_valid_ip = ""
     for _, _, _, _, sockaddr in infos:
         addr_str = sockaddr[0]
         try:
@@ -205,4 +208,14 @@ def validate_public_http_url(url: str) -> str:
             raise PermissionDeniedError(
                 f"Blocked SSRF: hostname {host!r} resolved to non-public IP {addr_str!r}."
             )
-    return raw
+        if not first_valid_ip:
+            first_valid_ip = str(resolved_ip)
+    if not first_valid_ip:
+        raise ValueError(f"Could not resolve any valid IP for hostname {host!r}")
+    return raw, first_valid_ip
+
+
+def validate_public_http_url(url: str) -> str:
+    """Block SSRF attempts targeting localhost, link-local metadata endpoints, or private networks."""
+    safe_url, _ = resolve_public_http_url(url)
+    return safe_url

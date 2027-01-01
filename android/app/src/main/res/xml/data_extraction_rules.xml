@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="sharedpref" path="better_me_edge_prefs.xml" />
+        <exclude domain="database" path="better_me_edge_queue.db" />
+        <exclude domain="database" path="better_me_edge_queue.db-wal" />
+        <exclude domain="database" path="better_me_edge_queue.db-shm" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="sharedpref" path="better_me_edge_prefs.xml" />
+        <exclude domain="database" path="better_me_edge_queue.db" />
+        <exclude domain="database" path="better_me_edge_queue.db-wal" />
+        <exclude domain="database" path="better_me_edge_queue.db-shm" />
+    </device-transfer>
+</data-extraction-rules>

@@ -274,6 +274,8 @@ def main() -> int:
         backup = apps_dir / f".{APP_NAME}.backup.{os.getpid()}"
         if staging.exists():
             shutil.rmtree(staging)
+        if backup.exists():
+            shutil.rmtree(backup)
         shutil.copytree(built, staging, symlinks=True)
         try:
             if dest.exists():

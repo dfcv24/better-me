@@ -300,7 +300,7 @@ def send_ntfy_notification(
     if not target:
         return False
     poster = http_post or _default_http_post
-    priority = "4" if item.urgency == "high" else ("3" if item.urgency == "medium" else "2")
+    priority = "4" if item.urgency == "high" else ("3" if item.urgency == "normal" else "2")
     clean_title = " ".join(str(item.title or "").replace("\r", " ").replace("\n", " ").split())
     ascii_title = clean_title.encode("ascii", errors="ignore").decode("ascii").strip()
     header_title = f"Better Me: {ascii_title}"[:120] if ascii_title else "Better Me"

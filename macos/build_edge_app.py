@@ -84,6 +84,7 @@ final class EdgeAppDelegate: NSObject, NSApplicationDelegate {
             "/opt/homebrew/bin/python3.12",
             "/usr/local/bin/python3.12",
             "/opt/homebrew/bin/python3",
+            "/usr/local/bin/python3",
             "/usr/bin/python3",
         ].compactMap { $0 }
         for c in candidates {
@@ -247,7 +248,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Build self-contained Better Me Edge.app (and optional .dmg).")
     parser.add_argument("--project-root", default=str(Path(__file__).resolve().parent.parent))
     parser.add_argument("--output-dir", default=str(Path(__file__).resolve().parent.parent / "dist"))
-    parser.add_argument("--sign-identity", default=os.environ.get("BETTER_ME_SIGN_IDENTITY", "-"))
+    parser.add_argument("--sign-identity", default=(os.environ.get("BETTER_ME_SIGN_IDENTITY") or "-").strip() or "-")
     parser.add_argument("--dmg", action="store_true", help="Also package BetterMe-Edge-macos.dmg.")
     args = parser.parse_args()
 

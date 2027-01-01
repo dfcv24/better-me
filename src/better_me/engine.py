@@ -314,13 +314,28 @@ class BetterMeEngine:
             total_redacted += cnt
             return out
 
+        blocked: list[str] = []
+
         def read_and_hash(rel: str) -> str:
             path = self.workspace.root / rel
             raw_bytes = path.read_bytes() if path.is_file() else b""
             hot_hashes[rel] = hashlib.sha256(raw_bytes).hexdigest() if raw_bytes or path.is_file() else ""
-            return clean(raw_bytes.decode("utf-8", errors="replace"))
+            raw_str = raw_bytes.decode("utf-8", errors="replace")
+            meta, _ = parse_frontmatter(raw_str)
+            privacy = check_privacy_for_model(meta, is_local_model=self.config.is_local_model, rel_path=rel)
+            if not privacy.allowed:
+                blocked.append(rel)
+                return privacy.redacted_notice
+            return clean(raw_str)
 
-        identity_text = clean(self.workspace.read_text("identity.md"))
+        identity_raw = self.workspace.read_text("identity.md")
+        id_meta, _ = parse_frontmatter(identity_raw)
+        id_privacy = check_privacy_for_model(id_meta, is_local_model=self.config.is_local_model, rel_path="identity.md")
+        if not id_privacy.allowed:
+            blocked.append("identity.md")
+            identity_text = id_privacy.redacted_notice
+        else:
+            identity_text = clean(identity_raw)
         threads_text = read_and_hash("threads.md")
 
         memory_sections: dict[str, str] = {}
@@ -333,6 +348,15 @@ class BetterMeEngine:
             if rel.count("/") == 1:
                 memory_sections[rel] = read_and_hash(rel)
             elif not rel.startswith("memory/people/"):
+                if not self.config.is_local_model:
+                    topic_path = self.workspace.root / rel
+                    try:
+                        t_meta, _ = parse_frontmatter(topic_path.read_text(encoding="utf-8", errors="replace")[:4096])
+                        if not check_privacy_for_model(t_meta, is_local_model=False, rel_path=rel).allowed:
+                            blocked.append(rel)
+                            continue
+                    except OSError:
+                        pass
                 cold_topic_files.append(rel)
 
         realtime_paths, bootstrap_paths = self.workspace.classify_inbox()
@@ -354,7 +378,6 @@ class BetterMeEngine:
             inbox_lane = "bootstrap" if (bootstrap_paths and not realtime_paths) else ""
 
         inbox_items: list[dict[str, str]] = []
-        blocked: list[str] = []
         used_chars = 0
         for path in candidate_paths:
             if max_inbox_items is not None and len(inbox_items) >= max_inbox_items:
@@ -559,6 +582,22 @@ class BetterMeEngine:
 
         if estimate_messages_tokens(compacted) >= threshold:
             compacted = self._trim_oversized_tool_payloads(compacted, target_tokens=int(threshold * 0.7))
+        # If pinned head + tail still exceed threshold, drop tail groups so compaction actually shrinks context
+        if estimate_messages_tokens(compacted) >= threshold and tail_groups:
+            compacted = [system_msg]
+            for grp in pinned_head:
+                compacted.extend(grp)
+            compacted.append(
+                {
+                    "role": "user",
+                    "content": (
+                        "[上下文自动压缩摘要 — 上下文已达到压缩阈值，以上历史过程已收敛为本检查点，请基于此继续完成任务，不要重复已执行的写入操作]\n\n"
+                        + summary_text
+                    ),
+                }
+            )
+            if estimate_messages_tokens(compacted) >= threshold:
+                compacted = self._trim_oversized_tool_payloads(compacted, target_tokens=int(threshold * 0.7))
         return compacted, compact_usage
 
     @staticmethod
@@ -610,6 +649,7 @@ class BetterMeEngine:
         final_text = ""
 
         threshold = self.config.compact_threshold_tokens
+        next_compact_at = threshold
         reported_prompt_tokens = 0
         est_at_last_report = 0
 
@@ -624,12 +664,15 @@ class BetterMeEngine:
                 if reported_prompt_tokens > 0
                 else est_now
             )
-            if effective_tokens >= threshold and len(messages) > 2:
+            if effective_tokens >= next_compact_at and len(messages) > 2:
                 messages, compact_usage = self._compact_messages(messages, pin_first_user=pin_first_user)
                 agg_usage = merge_usage(agg_usage, compact_usage)
                 compactions += 1
                 reported_prompt_tokens = 0
                 est_at_last_report = 0
+                post_est = estimate_messages_tokens(messages)
+                # Prevent tight re-compaction loops if irreducible messages remain >= threshold
+                next_compact_at = threshold if post_est < threshold else post_est + max(2000, int(threshold * 0.1))
 
             steps_used += 1
             resp = self.llm.chat(messages, tools, temperature=self.config.temperature)
@@ -875,10 +918,11 @@ class BetterMeEngine:
                 )
                 self.workspace.snapshot(f"worker({job_id}): async background task finished")
             except Exception as exc:  # noqa: BLE001
+                safe_exc, _ = sanitize_for_model(str(exc), is_local_model=False)
                 ob = self.workspace.create_outbox_item(
                     kind="deliverable",
                     title=f"后台调研异常中断（{job_id}）",
-                    body=f"任务：{task.strip()[:200]}\n错误：{exc}",
+                    body=f"任务：{task.strip()[:200]}\n错误：{safe_exc}",
                     urgency="normal",
                     deliver_after="",
                 )
@@ -894,7 +938,7 @@ class BetterMeEngine:
                         "tool_steps": [],
                         "files_modified": [],
                         "outbox_actions": [f"queue_outbox_item({ob.id})"],
-                        "summary": f"异步后台调研异常中断：{task.strip()[:120]}\n错误：{exc}"[:1000],
+                        "summary": f"异步后台调研异常中断：{task.strip()[:120]}\n错误：{safe_exc}"[:1000],
                     },
                 )
 

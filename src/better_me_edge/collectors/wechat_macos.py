@@ -33,9 +33,17 @@ _SELF_LABELS = {"我", "me", "self", "owner"}
 
 def _default_cmd_runner(args: list[str], timeout: int = 90) -> tuple[int, str, str]:
     try:
-        proc = subprocess.run(args, capture_output=True, text=True, timeout=timeout, check=False)
+        proc = subprocess.run(
+            args,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
+        )
         return proc.returncode, proc.stdout or "", proc.stderr or ""
-    except (subprocess.TimeoutExpired, OSError) as exc:
+    except (subprocess.TimeoutExpired, OSError, UnicodeError) as exc:
         return 1, "", str(exc)
 
 
@@ -225,8 +233,8 @@ class WeChatMacOSEdgeCollector:
             if not text_raw:
                 return None
             clean_text, _ = redact_secrets(text_raw)
-            reply_raw = str(m.get("reply_to") or "").strip()[:200]
-            clean_reply = redact_secrets(reply_raw)[0] if reply_raw else ""
+            reply_raw = str(m.get("reply_to") or "").strip()
+            clean_reply = redact_secrets(reply_raw)[0][:200] if reply_raw else ""
             sender_id = str(m.get("sender_wxid") or m.get("sender_id") or m.get("sender") or "").strip()
             sender_name = str(m.get("sender_name") or m.get("sender") or sender_id or ("我" if m.get("is_sender") else chat_name)).strip()
             is_self = bool(
@@ -360,8 +368,10 @@ class WeChatMacOSEdgeCollector:
                     for chat_id, b in by_chat.items():
                         sorted_days = [{"date_label": d, "messages": b["by_day"][d]} for d in sorted(b["by_day"].keys())]
                         total_msgs = sum(len(d["messages"]) for d in sorted_days)
+                        first_mid = sorted_days[0]["messages"][0]["msg_id"]
+                        last_mid = sorted_days[-1]["messages"][-1]["msg_id"]
                         sig = hashlib.sha256(
-                            f"wechat|{chat_id}|{sorted_days[-1]['date_label']}|{b['max_ts']}|{total_msgs}".encode("utf-8")
+                            f"wechat|{chat_id}|{sorted_days[-1]['date_label']}|{b['max_ts']}|{total_msgs}|{first_mid}|{last_mid}".encode("utf-8")
                         ).hexdigest()[:12]
                         batch_id = f"wechat:{chat_id}:{sorted_days[-1]['date_label']}:{sig}"
                         payload = {
@@ -481,8 +491,10 @@ class WeChatMacOSEdgeCollector:
 
                 sorted_days = [{"date_label": d, "messages": by_day[d]} for d in sorted(by_day.keys())]
                 total_msgs = sum(len(d["messages"]) for d in sorted_days)
+                first_mid = sorted_days[0]["messages"][0]["msg_id"]
+                last_mid = sorted_days[-1]["messages"][-1]["msg_id"]
                 sig = hashlib.sha256(
-                    f"wechat|{chat_id}|{sorted_days[-1]['date_label']}|{max_seen_ts}|{total_msgs}".encode("utf-8")
+                    f"wechat|{chat_id}|{sorted_days[-1]['date_label']}|{max_seen_ts}|{total_msgs}|{first_mid}|{last_mid}".encode("utf-8")
                 ).hexdigest()[:12]
                 batch_id = f"wechat:{chat_id}:{sorted_days[-1]['date_label']}:{sig}"
 
@@ -506,10 +518,14 @@ class WeChatMacOSEdgeCollector:
         if seen_dirty:
             self.store.set_kv("wechat_seen_msg_keys", json.dumps(seen_list[-4000:], ensure_ascii=False))
 
-        # Enqueue contact metadata + verified self_identity snapshot ONLY when signature changes
+        # Enqueue contact metadata + verified self_identity snapshot ONLY when full signature changes
         if contacts_seen or self_wxid:
+            contact_rows = [
+                (cid, c.get("display_name", ""), c.get("remark", ""))
+                for cid, c in sorted(contacts_seen.items())
+            ]
             contact_sig = hashlib.sha256(
-                f"{self_wxid}|{self.config.wechat_sensitivity}|{len(contacts_seen)}|{sorted(contacts_seen.keys())[:20]}".encode("utf-8")
+                json.dumps([self_wxid, self.config.wechat_sensitivity, contact_rows], ensure_ascii=False).encode("utf-8")
             ).hexdigest()[:12]
             if self.store.get_kv("wechat_last_contacts_sig", "") != contact_sig:
                 contact_payload: dict[str, Any] = {

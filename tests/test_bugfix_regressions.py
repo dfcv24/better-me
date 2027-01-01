@@ -24,6 +24,7 @@ from better_me.channels import TelegramChannel, send_ntfy_notification
 from better_me.cli import _build_parser
 from better_me.config import Config
 from better_me.connectors.feishu import FeishuConnector, _extract_message_text
+from better_me.engine import BetterMeEngine
 from better_me.guard import (
     PermissionDeniedError,
     check_pa_write_allowed,
@@ -35,6 +36,7 @@ from better_me.index import TimelineIndex
 from better_me.ingest import ingest_file, ingest_text, parse_frontmatter
 from better_me.llm import AnthropicClient, GeminiClient, LLMError, OpenAICompatClient
 from better_me.people import PeopleGraph
+from better_me.qr import encode_qr_matrix
 from better_me.relay import FeishuRelayCore
 from better_me.replay import run_chronological_replay
 from better_me.scheduler import deliver_due_outbox
@@ -51,7 +53,12 @@ from better_me_edge.mcp_server import ReadOnlyEdgeMCPServer
 from better_me_edge.queue import EdgeStore
 from better_me_edge.runner import EdgeRunner
 from better_me_protocol.redact import redact_secrets
-from better_me_protocol.schema import ProtocolValidationError, validate_chat_batch, validate_query_search_request
+from better_me_protocol.schema import (
+    ProtocolValidationError,
+    build_pairing_uri,
+    validate_chat_batch,
+    validate_query_search_request,
+)
 
 
 class TestSecurityAndPrivacyRegressions(unittest.TestCase):
@@ -944,6 +951,254 @@ class TestPass2HardeningRegressions(unittest.TestCase):
         self.assertEqual(reports[0]["ingested_count"], 1)
         self.assertEqual(reports[1]["day"], "2026-05-02")
         self.assertEqual(reports[1]["ingested_count"], 1)
+
+
+class TestPass3HardeningRegressions(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.ws = Workspace(self.root / "ws")
+        self.ws.init()
+        self.cloud_cfg = Config(provider="mock", model="mock-1", is_local_model=False, workspace_dir=self.ws.root)
+        self.local_cfg = Config(provider="mock", model="mock-1", is_local_model=True, workspace_dir=self.ws.root)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_pass3_qr_timing_patterns_intact_across_payloads(self) -> None:
+        for payload in (
+            "hello",
+            "bm://pair?url=https%3A%2F%2Fbrain.example.com&code=ABCD-EFGH",
+            "bm://pair?url=https%3A%2F%2F203-0-113-10.sslip.io%3A8790&code=1234-5678&extra=" + "a" * 160,
+        ):
+            mat = encode_qr_matrix(payload)
+            size = len(mat)
+            # ISO/IEC 18004 timing patterns at row 6 and col 6 must alternate dark/light including (6,8) & (8,6)
+            self.assertTrue(mat[6][8], f"(6,8) timing module corrupted for len={len(payload)}")
+            self.assertTrue(mat[8][6], f"(8,6) timing module corrupted for len={len(payload)}")
+            for i in range(8, size - 8):
+                expected = i % 2 == 0
+                self.assertEqual(mat[6][i], expected, f"horizontal timing broken at (6,{i})")
+                self.assertEqual(mat[i][6], expected, f"vertical timing broken at ({i},6)")
+
+    def test_pass3_redaction_linear_time_redos_bearer_ci_and_idempotent(self) -> None:
+        t0 = time.monotonic()
+        _, cnt = redact_secrets("password" + " " * 30_000 + "!")
+        elapsed = time.monotonic() - t0
+        self.assertEqual(cnt, 0)
+        self.assertLess(elapsed, 0.5, f"ReDoS regression: took {elapsed:.2f}s")
+
+        red_b, cnt_b = redact_secrets("Authorization: bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9")
+        self.assertEqual(cnt_b, 1)
+        self.assertNotIn("eyJhbGciOiJI", red_b)
+
+        # Second pass must be idempotent (count == 0)
+        red2, cnt2 = redact_secrets("password=[REDACTED_SECRET]")
+        self.assertEqual(cnt2, 0)
+        self.assertEqual(red2, "password=[REDACTED_SECRET]")
+
+    def test_pass3_crlf_frontmatter_and_hot_context_local_only_guard(self) -> None:
+        meta, body = parse_frontmatter("---\r\nsensitivity: local_only\r\n---\r\nSecret CRLF\r\n")
+        self.assertEqual(meta.get("sensitivity"), "local_only")
+        self.assertIn("Secret CRLF", body)
+
+        (self.ws.root / "identity.md").write_text("---\r\nsensitivity: local_only\r\n---\r\nTOP_SECRET_ID\r\n", encoding="utf-8")
+        (self.ws.root / "threads.md").write_text("---\nsensitivity: local_only\n---\nTOP_SECRET_THREAD\n", encoding="utf-8")
+        (self.ws.memory_dir / "self.md").write_text("---\r\nsensitivity: local_only\r\n---\r\nTOP_SECRET_SELF\r\n", encoding="utf-8")
+        topics = self.ws.memory_dir / "topics"
+        topics.mkdir(parents=True, exist_ok=True)
+        (topics / "private_medical.md").write_text("---\nsensitivity: local_only\n---\nMEDICAL\n", encoding="utf-8")
+
+        eng = BetterMeEngine(self.ws, self.cloud_cfg)
+        id_txt, mem_secs, cold_topics, threads_txt, _, blocked, _, _, _, _ = eng._collect_hot_context()
+        self.assertNotIn("TOP_SECRET_ID", id_txt)
+        self.assertNotIn("TOP_SECRET_THREAD", threads_txt)
+        self.assertNotIn("TOP_SECRET_SELF", mem_secs.get("memory/self.md", ""))
+        self.assertNotIn("memory/topics/private_medical.md", cold_topics)
+        self.assertIn("identity.md", blocked)
+        self.assertIn("threads.md", blocked)
+        self.assertIn("memory/self.md", blocked)
+
+    def test_pass3_setup_provider_switch_config_validation_and_env_empty_shadow(self) -> None:
+        env_path = self.root / ".env"
+        env_path.write_text(
+            "BETTER_ME_PROVIDER=openai_compat\n"
+            "BETTER_ME_BASE_URL=https://api.openai.com/v1\n"
+            "BETTER_ME_API_KEY=sk-existing-secret-1234567890\n",
+            encoding="utf-8",
+        )
+        # Empty os.environ placeholder (like Docker env_file) must NOT shadow saved .env values
+        with patch.dict(os.environ, {"BETTER_ME_API_KEY": "", "BETTER_ME_EDGE_FALLBACK_MIN": "notanint"}, clear=True):
+            cfg = Config.load(env_file=env_path)
+        self.assertEqual(cfg.api_key, "sk-existing-secret-1234567890")
+        self.assertEqual(cfg.edge_fallback_minutes, 5)
+
+        svc = BrainAPIService(self.ws, cfg, env_file=env_path)
+        # Non-integer BETTER_ME_EDGE_FALLBACK_MIN must be rejected with 400
+        st_bad_int, _ = svc.setup.handle_save_config({"BETTER_ME_EDGE_FALLBACK_MIN": "5.5"})
+        self.assertEqual(int(st_bad_int), 400)
+
+        # Changing BETTER_ME_BASE_URL host without providing API key must be rejected with 400
+        st_exfil, _ = svc.setup.handle_save_config({"BETTER_ME_BASE_URL": "https://evil.example/v1"})
+        self.assertEqual(int(st_exfil), 400)
+
+        # Switching provider to gemini in test-llm with blank base_url must use Gemini official base URL (not OpenAI!)
+        captured: list[Config] = []
+
+        class _FakeClient:
+            def chat(self, _msgs, tools=None):
+                return type("R", (), {"content": "OK"})()
+
+        def _fake_create(test_cfg: Config):
+            captured.append(test_cfg)
+            return _FakeClient()
+
+        with patch("better_me.setup_ui.create_llm_client", side_effect=_fake_create):
+            st_ok, body_ok = svc.setup.handle_test_llm(
+                {
+                    "BETTER_ME_PROVIDER": "gemini",
+                    "BETTER_ME_MODEL": "gemini-2.5-pro",
+                    "BETTER_ME_BASE_URL": "",
+                    "BETTER_ME_API_KEY": "AIzaFakeKeyForTest12345678901234",
+                }
+            )
+        self.assertEqual(int(st_ok), 200, body_ok)
+        self.assertEqual(captured[0].base_url, "https://generativelanguage.googleapis.com")
+
+        # build_pairing_uri rejects scheme-less brain_url
+        with self.assertRaises(ProtocolValidationError):
+            build_pairing_uri("brain.example.com", "ABCD-EFGH")
+
+    def test_pass3_sse_real_event_id_restart_replay_ntfy_normal_and_people_stats(self) -> None:
+        b1 = EdgeStreamBroker()
+        q1, _ = b1.subscribe("dev1")
+        b1.publish("outbox_push", {"id": "o1"})
+        real_eid = q1.get(timeout=1.0)[0]
+        b1.unsubscribe("dev1", q1)
+        self.assertFalse(real_eid.startswith("cursor_"))
+
+        # Brain restarts -> new broker with different boot_id must still replay buffered events for real_eid!
+        b2 = EdgeStreamBroker()
+        b2.publish("outbox_push", {"id": "o2"})
+        q2, replayed, _ = b2.subscribe_with_cursor("dev1", last_event_id=real_eid)
+        try:
+            self.assertEqual([ev[2]["id"] for ev in replayed], ["o2"])
+        finally:
+            b2.unsubscribe("dev1", q2)
+
+        # ntfy normal urgency maps to priority "3" (not low "2")
+        seen_headers: list[dict[str, str]] = []
+
+        def fake_post(_url: str, _body: bytes, hdrs: dict[str, str], _timeout: float) -> tuple[int, str]:
+            seen_headers.append(hdrs)
+            return 200, "ok"
+
+        item = OutboxItem(id="obx_ntfy_norm", kind="reminder", title="Hi", body="Body", urgency="normal")
+        self.assertTrue(send_ntfy_notification("https://ntfy.sh/test", item, http_post=fake_post))
+        self.assertEqual(seen_headers[0]["Priority"], "3")
+
+        # PeopleGraph.stats(is_local_model=False) excludes relations involving local_only entities
+        pg = PeopleGraph(self.ws)
+        e_sec, _ = pg.upsert_person(canonical_name="隐秘", identities={"wechat_id": ["wx_h1"]}, sensitivity="local_only")
+        e_pub, _ = pg.upsert_person(canonical_name="公开", identities={"wechat_id": ["wx_p1"]}, sensitivity="normal")
+        pg.link_relation(from_person=e_pub.id, to_person=e_sec.id, relation_type="friend", is_local_model=True)
+        self.assertEqual(pg.stats(is_local_model=True)["relations_count"], 1)
+        self.assertEqual(pg.stats(is_local_model=False)["relations_count"], 0)
+
+    def test_pass3_edge_collectors_collision_truncation_pem_and_mcp_batch(self) -> None:
+        cfg = EdgeConfig.load(self.root / "edge_p3")
+        store = EdgeStore(cfg.db_path)
+
+        # Two Claude files with identical stem in different subdirs must NOT collide or wipe each other
+        cl_root = self.root / "claude"
+        (cl_root / "projA").mkdir(parents=True)
+        (cl_root / "projB").mkdir(parents=True)
+        pem_block = "-----BEGIN PRIVATE KEY-----\n" + ("A" * 2600) + "\n-----END PRIVATE KEY-----"
+        (cl_root / "projA" / "agent-1.jsonl").write_text(
+            json.dumps({"type": "user", "message": {"content": "Check key: " + pem_block}}) + "\n",
+            encoding="utf-8",
+        )
+        (cl_root / "projB" / "agent-1.jsonl").write_text(
+            json.dumps({"type": "user", "message": {"content": "Second project task"}}) + "\n",
+            encoding="utf-8",
+        )
+        collector = AgentLogsCollector(cfg, store, codex_root=self.root / "cx", antigravity_root=self.root / "ag", claude_root=cl_root)
+        res = collector.collect(now_ts=1000.0, flush_all=True)
+        self.assertEqual(res["flushed_events"], 2)
+        items = store.due_items(limit=10)
+        self.assertEqual(len(items), 2)
+        combined_payload = json.dumps([i.payload for i in items], ensure_ascii=False)
+        self.assertNotIn("BEGIN PRIVATE KEY", combined_payload)
+        self.assertNotIn("AAAAAAAAAA", combined_payload)
+
+        # Truncate projB file to 0 bytes -> cursor must reset so subsequent in-place write is NOT skipped
+        p_b = cl_root / "projB" / "agent-1.jsonl"
+        p_b.write_text("", encoding="utf-8")
+        collector.collect(now_ts=1100.0, flush_all=False)
+        p_b.write_text(json.dumps({"type": "user", "message": {"content": "After zero truncate"}}) + "\n", encoding="utf-8")
+        res2 = collector.collect(now_ts=1200.0, flush_all=True)
+        self.assertEqual(res2["flushed_events"], 1)
+
+        # WeChat same-second distinct messages & contact remark edit
+        wx_cfg = EdgeConfig.load(self.root / "edge_wx_p3")
+        wx_cfg.enable_wechat = True
+        wx_store = EdgeStore(wx_cfg.db_path)
+        fixed_ts = int(time.time()) - 5
+        tick = [1]
+
+        def fake_wx(cmd: list[str], _timeout: int = 30) -> tuple[int, str, str]:
+            if "info" in cmd:
+                return 0, "Active WXID: wxid_me\nKeys File: /tmp/k (exists: True)\n", ""
+            if "sync" in cmd:
+                return 0, "ok", ""
+            if "timeline" in cmd:
+                sid = "5001" if tick[0] == 1 else "5002"
+                txt = "msg one" if tick[0] == 1 else "msg two same second"
+                return 0, json.dumps(
+                    {
+                        "messages": [
+                            {
+                                "server_id": sid,
+                                "session": "wxid_c1",
+                                "session_display_name": "老王",
+                                "is_group": False,
+                                "sender_wxid": "wxid_c1",
+                                "sender_name": "老王",
+                                "create_time": fixed_ts,
+                                "content": txt,
+                            }
+                        ],
+                        "has_more": False,
+                    }
+                ), ""
+            if "crm" in cmd:
+                remark = "老王V1" if tick[0] == 1 else "老王V2"
+                return 0, json.dumps([{"username": "wxid_c1", "remark": remark, "nick_name": "老王"}]), ""
+            return 0, "[]", ""
+
+        wx = WeChatMacOSEdgeCollector(wx_cfg, wx_store, cmd_runner=fake_wx)
+        wx.collect(lookback_hours=24)
+        tick[0] = 2
+        wx.collect(lookback_hours=24)
+        wx_items = wx_store.due_items(limit=20)
+        chat_batches = [i for i in wx_items if i.endpoint == "/v1/ingest/chat_batch"]
+        contact_batches = [i for i in wx_items if i.endpoint == "/v1/ingest/contacts"]
+        self.assertEqual(len(chat_batches), 2, "Same-second second message must NOT collide on batch_id")
+        self.assertEqual(len(contact_batches), 2, "Contact remark edit must trigger updated contact_sig")
+
+        # MCP serve_stdio handles JSON-RPC batch and invalid non-object JSON
+        mcp = ReadOnlyEdgeMCPServer(BrainClient(cfg))
+        in_buf = io.StringIO(
+            json.dumps([{"jsonrpc": "2.0", "id": 1, "method": "ping"}, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}])
+            + "\n"
+            + "123\n"
+        )
+        out_buf = io.StringIO()
+        mcp.serve_stdio(stdin=in_buf, stdout=out_buf)
+        lines = [json.loads(ln) for ln in out_buf.getvalue().splitlines() if ln.strip()]
+        self.assertIsInstance(lines[0], list)
+        self.assertEqual(len(lines[0]), 2)
+        self.assertEqual(lines[1]["error"]["code"], -32600)
 
 
 if __name__ == "__main__":

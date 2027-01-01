@@ -182,8 +182,10 @@ def _draw_function_patterns(version: int) -> tuple[list[list[bool]], list[list[b
                 for dc in range(-2, 3):
                     _set_func(r + dr, c + dc, max(abs(dr), abs(dc)) != 1)
 
-    # Reserve format info areas + fixed dark module
+    # Reserve format info areas + fixed dark module (preserve timing pattern at row/col 6!)
     for i in range(9):
+        if i == 6:
+            continue
         _set_func(8, i, False)
         _set_func(i, 8, False)
     for i in range(8):

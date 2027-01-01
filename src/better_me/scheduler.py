@@ -193,15 +193,22 @@ def deliver_due_outbox(
             else bool(notification_router.should_deliver_external(edge_notified_devices=edge_notified))
         )
 
-        # Guard against Edge disconnecting in the narrow TOCTOU window after claim: revert to pending instead of dropping
+        # Guard against Edge disconnecting in the narrow TOCTOU window after claim: revert only if still 'delivered' on disk
         if notification_router is not None and not edge_notified and not allow_external and not macos_notify:
             with workspace.file_lock("outbox"):
-                item.status = "pending"
-                item.delivered_at = ""
-                atomic_write_text(
-                    workspace._outbox_item_path(item.id),
-                    json.dumps(item.to_dict(), ensure_ascii=False, indent=2),
-                )
+                item_path = workspace._outbox_item_path(item.id)
+                if item_path.is_file():
+                    try:
+                        fresh = OutboxItem(**json.loads(item_path.read_text(encoding="utf-8")))
+                    except (OSError, json.JSONDecodeError, TypeError, ValueError):
+                        fresh = None
+                    if fresh is not None and fresh.status == "delivered":
+                        fresh.status = "pending"
+                        fresh.delivered_at = ""
+                        atomic_write_text(
+                            item_path,
+                            json.dumps(fresh.to_dict(), ensure_ascii=False, indent=2),
+                        )
             continue
 
         action_path = _extract_output_path(workspace, item.body)
@@ -386,28 +393,29 @@ def _spawn_connector_chat_thread(
             safe_send_err, _ = redact_secrets(str(send_exc))
             print(f"[{now_iso}] [{connector.name} chat] failed to send reply: {safe_send_err}", flush=True)
 
-    if connector.supports_realtime_listener():
-        def _push_main() -> None:
-            backoff = 3.0
-            while not stop_event.is_set():
-                print(f"[{connector.name} realtime] starting push/WebSocket listener...", flush=True)
-                started_at = time.monotonic()
-                try:
-                    connector.start_realtime_listener(lambda m: _handle_incoming(m["text"]))
+    def _run_push_loop() -> None:
+        backoff = 3.0
+        while not stop_event.is_set():
+            _refresh_runtime()
+            print(f"[{connector.name} realtime] starting push/WebSocket listener...", flush=True)
+            started_at = time.monotonic()
+            try:
+                connector.start_realtime_listener(lambda m: _handle_incoming(m["text"]))
+                return
+            except Exception as exc:  # noqa: BLE001
+                safe_exc, _ = redact_secrets(str(exc))
+                if (time.monotonic() - started_at) > 60.0:
+                    backoff = 3.0
+                print(
+                    f"[{connector.name} realtime] stopped with error (retrying in {int(backoff)}s): {safe_exc}",
+                    flush=True,
+                )
+                if stop_event.wait(backoff):
                     return
-                except Exception as exc:  # noqa: BLE001
-                    safe_exc, _ = redact_secrets(str(exc))
-                    if (time.monotonic() - started_at) > 60.0:
-                        backoff = 3.0
-                    print(
-                        f"[{connector.name} realtime] stopped with error (retrying in {int(backoff)}s): {safe_exc}",
-                        flush=True,
-                    )
-                    if stop_event.wait(backoff):
-                        return
-                    backoff = min(60.0, backoff * 2.0)
+                backoff = min(60.0, backoff * 2.0)
 
-        t = threading.Thread(target=_push_main, name=f"{connector.name}-ws", daemon=True)
+    if connector.supports_realtime_listener():
+        t = threading.Thread(target=_run_push_loop, name=f"{connector.name}-ws", daemon=True)
         t.start()
         return t
 
@@ -419,6 +427,10 @@ def _spawn_connector_chat_thread(
 
     def _poll_main() -> None:
         while not stop_event.is_set():
+            _refresh_runtime()
+            if connector.supports_realtime_listener():
+                _run_push_loop()
+                return
             if connector.is_ready():
                 try:
                     incoming = connector.poll_realtime_messages()
@@ -426,7 +438,8 @@ def _spawn_connector_chat_thread(
                         combined = "\n".join(m["text"] for m in incoming)
                         _handle_incoming(combined)
                 except Exception as exc:  # noqa: BLE001
-                    print(f"[{connector.name} chat] error: {exc}", flush=True)
+                    safe_exc, _ = redact_secrets(str(exc))
+                    print(f"[{connector.name} chat] error: {safe_exc}", flush=True)
             stop_event.wait(max(1, poll_seconds))
 
     t = threading.Thread(target=_poll_main, name=f"{connector.name}-poll", daemon=True)
@@ -940,7 +953,7 @@ def run_daemon(
             display_host = "127.0.0.1" if actual_host in ("0.0.0.0", "::", "") else actual_host
             print(
                 f"[better-me brain] FIRST-TIME SETUP URL (token pre-filled): "
-                f"http://{display_host}:{actual_port}/setup?token={setup_tok}",
+                f"http://{display_host}:{actual_port}/setup#token={setup_tok}",
                 flush=True,
             )
             print(

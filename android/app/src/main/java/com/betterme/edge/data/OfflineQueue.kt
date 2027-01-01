@@ -16,7 +16,12 @@ data class QueuedEvent(
 /**
  * Lightweight native SQLite offline queue so notes/shared items survive subway/airplane drops.
  */
-class OfflineQueue(context: Context) : SQLiteOpenHelper(context.applicationContext, DB_NAME, null, DB_VERSION) {
+class OfflineQueue private constructor(context: Context) : SQLiteOpenHelper(context.applicationContext, DB_NAME, null, DB_VERSION) {
+    override fun onConfigure(db: SQLiteDatabase) {
+        super.onConfigure(db)
+        db.enableWriteAheadLogging()
+    }
+
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
             """
@@ -36,6 +41,7 @@ class OfflineQueue(context: Context) : SQLiteOpenHelper(context.applicationConte
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
 
+    @Synchronized
     fun enqueue(endpoint: String, eventKey: String, payloadJson: String): Boolean {
         val cv = ContentValues().apply {
             put("endpoint", endpoint)
@@ -55,6 +61,7 @@ class OfflineQueue(context: Context) : SQLiteOpenHelper(context.applicationConte
         return rowId != -1L
     }
 
+    @Synchronized
     fun dueItems(limit: Int = 20): List<QueuedEvent> {
         val now = System.currentTimeMillis()
         val list = mutableListOf<QueuedEvent>()
@@ -77,10 +84,12 @@ class OfflineQueue(context: Context) : SQLiteOpenHelper(context.applicationConte
         return list
     }
 
+    @Synchronized
     fun markSent(id: Long) {
         writableDatabase.delete("outbox_queue", "id = ?", arrayOf(id.toString()))
     }
 
+    @Synchronized
     fun markRetry(id: Long, currentAttempts: Int, error: String) {
         val nextAttempts = currentAttempts + 1
         val backoffSec = BACKOFF_STEPS.getOrElse(nextAttempts - 1) { BACKOFF_STEPS.last() }
@@ -92,6 +101,7 @@ class OfflineQueue(context: Context) : SQLiteOpenHelper(context.applicationConte
         writableDatabase.update("outbox_queue", cv, "id = ?", arrayOf(id.toString()))
     }
 
+    @Synchronized
     fun markDeadLetter(id: Long, error: String) {
         val cv = ContentValues().apply {
             put("status", "dead_letter")
@@ -100,6 +110,12 @@ class OfflineQueue(context: Context) : SQLiteOpenHelper(context.applicationConte
         writableDatabase.update("outbox_queue", cv, "id = ?", arrayOf(id.toString()))
     }
 
+    @Synchronized
+    fun clearAll() {
+        writableDatabase.delete("outbox_queue", null, null)
+    }
+
+    @Synchronized
     fun pendingCount(): Int {
         readableDatabase.rawQuery("SELECT COUNT(*) FROM outbox_queue WHERE status = 'pending'", null).use { c ->
             return if (c.moveToFirst()) c.getInt(0) else 0
@@ -110,5 +126,13 @@ class OfflineQueue(context: Context) : SQLiteOpenHelper(context.applicationConte
         private const val DB_NAME = "better_me_edge_queue.db"
         private const val DB_VERSION = 1
         private val BACKOFF_STEPS = longArrayOf(5, 15, 60, 300, 600)
+
+        @Volatile
+        private var instance: OfflineQueue? = null
+
+        fun getInstance(context: Context): OfflineQueue =
+            instance ?: synchronized(this) {
+                instance ?: OfflineQueue(context.applicationContext).also { instance = it }
+            }
     }
 }

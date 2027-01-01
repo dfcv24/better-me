@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import html
+import http.client
 import json
 import re
+import socket
+import ssl
 from typing import Any, Callable
 import urllib.error
 import urllib.parse
@@ -20,6 +23,7 @@ from better_me.guard import (
     check_pa_write_allowed,
     check_privacy_for_model,
     enforce_pa_provenance_header,
+    resolve_public_http_url,
     safe_resolve,
     sanitize_for_model,
     validate_public_http_url,
@@ -31,12 +35,42 @@ from better_me.voice import sample_user_messages
 from better_me.workspace import Workspace, atomic_write_text
 
 
-class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Validate every HTTP redirect destination against SSRF rules."""
+def _make_pinned_opener(pinned_hosts: dict[str, str]) -> urllib.request.OpenerDirector:
+    """Build a urllib opener that disables env proxies, validates redirects, and connects to pinned public IPs."""
 
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
-        validate_public_http_url(newurl)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+    class _PinnedHTTPConnection(http.client.HTTPConnection):
+        def connect(self) -> None:
+            target_ip = pinned_hosts.get((self.host or "").strip().lower(), self.host)
+            self.sock = socket.create_connection((target_ip, self.port), self.timeout, self.source_address)
+
+    class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+        def connect(self) -> None:
+            target_ip = pinned_hosts.get((self.host or "").strip().lower(), self.host)
+            raw_sock = socket.create_connection((target_ip, self.port), self.timeout, self.source_address)
+            self.sock = self._context.wrap_socket(raw_sock, server_hostname=self.host)
+
+    class _PinnedHTTPHandler(urllib.request.HTTPHandler):
+        def http_open(self, req: urllib.request.Request):  # type: ignore[override]
+            return self.do_open(_PinnedHTTPConnection, req)
+
+    class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+        def https_open(self, req: urllib.request.Request):  # type: ignore[override]
+            return self.do_open(_PinnedHTTPSConnection, req, context=ssl.create_default_context())
+
+    class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+            _, ip = resolve_public_http_url(newurl)
+            h = (urllib.parse.urlparse(newurl).hostname or "").strip().lower()
+            if h:
+                pinned_hosts[h] = ip
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        _PinnedHTTPHandler(),
+        _PinnedHTTPSHandler(),
+        _SafeRedirectHandler(),
+    )
 
 
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
@@ -739,9 +773,11 @@ class ToolExecutor:
         except FileNotFoundError as exc:
             return {"ok": False, "status": "not_found", "error": str(exc)}
         except TypeError as exc:
-            return {"ok": False, "status": "invalid_arguments", "error": str(exc)}
+            err_msg, _ = sanitize_for_model(str(exc), is_local_model=self.config.is_local_model)
+            return {"ok": False, "status": "invalid_arguments", "error": err_msg}
         except Exception as exc:  # noqa: BLE001
-            return {"ok": False, "status": "error", "error": str(exc)}
+            err_msg, _ = sanitize_for_model(str(exc), is_local_model=self.config.is_local_model)
+            return {"ok": False, "status": "error", "error": err_msg}
 
     def _tool_list_workspace_files(self, rel_dir: str = ".") -> dict[str, Any]:
         files = self.workspace.list_files(rel_dir)
@@ -778,7 +814,9 @@ class ToolExecutor:
             return {"ok": False, "status": "privacy_blocked", "content": privacy.redacted_notice}
         self._seen_hashes[norm_rel] = hashlib.sha256(raw_bytes).hexdigest()
 
-        lines = raw.splitlines()
+        # Sanitize full file BEFORE line-range or char slicing so multiline PEM keys / secrets spanning cut boundaries never leak
+        sanitized_raw, redacted = sanitize_for_model(raw, is_local_model=self.config.is_local_model)
+        lines = sanitized_raw.splitlines()
         total_lines = len(lines)
         truncated = False
 
@@ -796,7 +834,6 @@ class ToolExecutor:
             if len(selected) > 60_000:
                 selected = selected[:60_000] + "\n\n... [line range truncated at 60000 chars — request a narrower line range]"
                 truncated = True
-            safe_text, redacted = sanitize_for_model(selected, is_local_model=self.config.is_local_model)
             return {
                 "ok": True,
                 "path": rel_path,
@@ -804,21 +841,20 @@ class ToolExecutor:
                 "end_line": e,
                 "total_lines": total_lines,
                 "truncated": truncated or e < total_lines or s > 1,
-                "content": safe_text,
+                "content": selected,
                 "secrets_redacted": redacted,
             }
 
-        body = raw
+        body = sanitized_raw
         if len(body) > 30000:
             body = body[:30000] + f"\n\n... [truncated at 30000 chars; file has {total_lines} lines — pass start_line/end_line to inspect further]"
             truncated = True
-        safe_text, redacted = sanitize_for_model(body, is_local_model=self.config.is_local_model)
         return {
             "ok": True,
             "path": rel_path,
             "total_lines": total_lines,
             "truncated": truncated,
-            "content": safe_text,
+            "content": body,
             "secrets_redacted": redacted,
         }
 
@@ -1194,9 +1230,13 @@ class ToolExecutor:
                     "Do not fabricate web contents; call report_missing_capability if this blocks a task."
                 ),
             }
-        safe_url = validate_public_http_url(url)
+        safe_url, pinned_ip = resolve_public_http_url(url)
+        pinned_hosts: dict[str, str] = {}
+        host_key = (urllib.parse.urlparse(safe_url).hostname or "").strip().lower()
+        if host_key:
+            pinned_hosts[host_key] = pinned_ip
         try:
-            opener = urllib.request.build_opener(_SafeRedirectHandler())
+            opener = _make_pinned_opener(pinned_hosts)
             req = urllib.request.Request(safe_url, headers={"User-Agent": "BetterMe/0.1 (Mozilla/5.0 compatible)"})
             with opener.open(req, timeout=20) as resp:
                 raw = resp.read(300_000).decode("utf-8", errors="replace")
@@ -1204,8 +1244,9 @@ class ToolExecutor:
             cleaned = re.sub(r"(?s)<[^>]+>", "\n", cleaned)
             cleaned = html.unescape(cleaned)
             lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
-            text_out = "\n".join(lines)[:12000]
-            safe_preview, redacted = sanitize_for_model(text_out, is_local_model=self.config.is_local_model)
+            text_all = "\n".join(lines)
+            safe_all, redacted = sanitize_for_model(text_all, is_local_model=self.config.is_local_model)
+            safe_preview = safe_all[:12000]
             return {
                 "ok": True,
                 "url": safe_url,
@@ -1216,11 +1257,12 @@ class ToolExecutor:
         except PermissionDeniedError:
             raise
         except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+            safe_err, _ = sanitize_for_model(str(exc), is_local_model=self.config.is_local_model)
             return {
                 "ok": False,
                 "status": "capability_missing",
                 "capability": "web_fetch",
-                "error": f"Failed to fetch URL: {exc}",
+                "error": f"Failed to fetch URL: {safe_err}",
             }
 
     def _tool_web_search(self, query: str, limit: int = 5) -> dict[str, Any]:

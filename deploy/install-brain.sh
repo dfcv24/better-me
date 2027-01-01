@@ -109,9 +109,9 @@ print_launch_url() {
   echo ""
   if [[ -n "$tok" ]]; then
     echo "👉 Open this link in your browser to finish the 3-step setup (Password → LLM → Pair Edge):"
-    echo "   ${base_url}/setup?token=${tok}"
+    echo "   ${base_url}/setup#token=${tok}"
     echo ""
-    echo "   (The one-time token is auto-filled and burned as soon as you set your admin password.)"
+    echo "   (The one-time token is auto-filled from URL fragment and burned as soon as you set your admin password.)"
   else
     echo "👉 Open Setup & Pairing Dashboard:"
     echo "   ${base_url}/setup"
@@ -134,7 +134,15 @@ if [[ "$MODE" == "native" ]]; then
   fi
   echo "[3/3] Registering background service (brain)..."
   PYTHONPATH=src .venv/bin/python -m better_me.cli service install brain
-  print_launch_url "http://$(detect_lan_ip):${B_PORT}" "native"
+  NATIVE_HOST="$(grep -E '^BETTER_ME_BRAIN_HOST=' .env 2>/dev/null | tail -n1 | cut -d= -f2- | tr -d "\"'[:space:]" || true)"
+  NATIVE_PORT="$(grep -E '^BETTER_ME_BRAIN_PORT=' .env 2>/dev/null | tail -n1 | cut -d= -f2- | tr -d "\"'[:space:]" || true)"
+  NATIVE_HOST="${NATIVE_HOST:-127.0.0.1}"
+  NATIVE_PORT="${NATIVE_PORT:-${B_PORT}}"
+  if [[ "$NATIVE_HOST" == "0.0.0.0" || "$NATIVE_HOST" == "::" ]]; then
+    print_launch_url "http://$(detect_lan_ip):${NATIVE_PORT}" "native"
+  else
+    print_launch_url "http://${NATIVE_HOST}:${NATIVE_PORT}" "native"
+  fi
   exit 0
 fi
 
@@ -160,8 +168,9 @@ fi
 # Zero-domain auto-HTTPS via free sslip.io + Caddy Let's Encrypt
 if [[ "$AUTO_HTTPS" == "true" && -z "${BRAIN_DOMAIN:-}" ]]; then
   PUB_IP="$(curl -4fsSL --max-time 8 https://api.ipify.org 2>/dev/null || curl -4fsSL --max-time 8 https://ifconfig.me 2>/dev/null || true)"
-  if [[ -z "$PUB_IP" ]]; then
-    echo "Could not auto-detect public IPv4. Set BRAIN_DOMAIN manually or use --profile easytier / tailscale." >&2
+  PUB_IP="$(printf '%s' "$PUB_IP" | tr -d '[:space:]')"
+  if [[ ! "$PUB_IP" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]; then
+    echo "Could not auto-detect valid public IPv4 (got '${PUB_IP}'). Set BRAIN_DOMAIN manually or use --profile easytier / tailscale." >&2
     exit 1
   fi
   export BRAIN_DOMAIN="${PUB_IP//./-}.sslip.io"
@@ -183,7 +192,15 @@ if [[ -n "$PROFILE" ]]; then
       # Fail fast if 80/443 is already occupied by another web server (e.g. existing Nginx)
       CADDY_RUNNING="$("${DOCKER_CMD[@]}" ps --filter 'name=^better-me-caddy$' --filter 'status=running' -q 2>/dev/null || true)"
       if [[ -z "$CADDY_RUNNING" ]]; then
-        BUSY_PORTS="$(python3 - <<'PY' 2>/dev/null || true
+        BUSY_PORTS=""
+        if command -v ss >/dev/null 2>&1; then
+          for p in 80 443; do
+            if ss -H -ltn "sport = :${p}" 2>/dev/null | grep -q .; then
+              BUSY_PORTS="${BUSY_PORTS:+${BUSY_PORTS},}${p}"
+            fi
+          done
+        elif command -v python3 >/dev/null 2>&1; then
+          BUSY_PORTS="$(python3 - <<'PY' 2>/dev/null || true
 import socket
 busy = []
 for p in (80, 443):
@@ -205,6 +222,7 @@ for p in (80, 443):
 print(",".join(busy))
 PY
 )"
+        fi
         if [[ -n "$BUSY_PORTS" ]]; then
           echo "ERROR: Port(s) ${BUSY_PORTS} already in use on this host (likely existing Nginx / Apache / web server)." >&2
           echo "       Do NOT use --profile caddy / --auto-https when 80/443 are already occupied." >&2
@@ -244,8 +262,8 @@ echo "[2/2] Waiting for Brain Setup UI to come online..."
 
 case "$PROFILE" in
   caddy)      BRAIN_URL="https://${BRAIN_DOMAIN}" ;;
-  easytier)   BRAIN_URL="http://${EASYTIER_IP:-10.144.144.10}:${B_PORT}" ;;
-  tailscale)  BRAIN_URL="http://${TS_HOSTNAME:-better-me-brain}:${B_PORT}" ;;
+  easytier)   BRAIN_URL="http://${EASYTIER_IP:-10.144.144.10}:8790" ;;
+  tailscale)  BRAIN_URL="http://${TS_HOSTNAME:-better-me-brain}:8790" ;;
   *)
     if [[ "${BRAIN_BIND_IP:-127.0.0.1}" == "0.0.0.0" ]]; then
       BRAIN_URL="http://$(detect_lan_ip):${B_PORT}"
@@ -263,7 +281,7 @@ if [[ "$PROFILE" == "easytier" ]]; then
 elif [[ -n "${SSH_CONNECTION:-}" && -z "$PROFILE" && "${BRAIN_BIND_IP:-127.0.0.1}" == "127.0.0.1" ]]; then
   echo ""
   echo "💡 Running over SSH on loopback 127.0.0.1:${B_PORT}:"
-  echo "   - If you already use Nginx/reverse proxy on this host, open https://<your-domain>/setup?token=..."
+  echo "   - If you already use Nginx/reverse proxy on this host, open https://<your-domain>/setup#token=..."
   echo "   - Or temporarily tunnel from your laptop: ssh -N -L ${B_PORT}:127.0.0.1:${B_PORT} $(whoami)@<server-ip>"
   echo "   - See docs/advanced-deploy.md for Nginx SSE config, frp, Tailscale, and Cloudflare Tunnel."
 fi

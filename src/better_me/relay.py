@@ -23,6 +23,7 @@ from typing import Any
 from urllib.parse import parse_qs, quote, urlparse
 
 from better_me.config import Config
+from better_me_protocol.redact import redact_secrets
 from better_me.connectors.feishu import (
     BytesHttpCallable,
     FEISHU_API_BASE,
@@ -618,7 +619,8 @@ def serve_feishu_relay(
             except RelayAuthError as exc:
                 self._send_json({"error": str(exc)}, status=401)
             except Exception as exc:  # noqa: BLE001
-                self._send_json({"error": str(exc)}, status=500)
+                safe_err, _ = redact_secrets(str(exc))
+                self._send_json({"error": safe_err[:240]}, status=500)
 
         def do_POST(self) -> None:
             parsed = urlparse(self.path)
@@ -654,9 +656,11 @@ def serve_feishu_relay(
             except RelayAuthError as exc:
                 self._send_json({"error": str(exc)}, status=401)
             except ValueError as exc:
-                self._send_json({"error": str(exc)}, status=400)
+                safe_err, _ = redact_secrets(str(exc))
+                self._send_json({"error": safe_err[:240]}, status=400)
             except Exception as exc:  # noqa: BLE001
-                self._send_json({"error": str(exc)}, status=500)
+                safe_err, _ = redact_secrets(str(exc))
+                self._send_json({"error": safe_err[:240]}, status=500)
 
     server = ThreadingHTTPServer((host, port), RelayHandler)
     server.daemon_threads = True

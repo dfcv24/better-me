@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.Uri
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
@@ -37,6 +38,8 @@ class BrainStreamService : Service() {
     private var streamJob: Job? = null
     @Volatile
     private var activeCall: Call? = null
+    @Volatile
+    private var isDestroyedFlag: Boolean = false
 
     private lateinit var prefs: EdgePrefs
     private lateinit var queue: OfflineQueue
@@ -44,37 +47,62 @@ class BrainStreamService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        isDestroyedFlag = false
         prefs = EdgePrefs(this)
-        queue = OfflineQueue(this)
+        queue = OfflineQueue.getInstance(this)
         client = BrainClient(prefs)
         ensureChannels()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
+        val action = intent?.action
+        if (action == ACTION_STOP) {
             stopSelf()
             return START_NOT_STICKY
         }
-        val notif = buildForegroundNotification("Connecting to Brain...")
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            ServiceCompat.startForeground(
-                this,
-                FG_NOTIFICATION_ID,
-                notif,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-            )
-        } else {
-            startForeground(FG_NOTIFICATION_ID, notif)
+
+        val initialLabel = when (EdgeLiveState.state.value.status) {
+            "connected" -> "Connected to Brain"
+            "auth_error" -> "Device token revoked — please re-pair"
+            else -> "Connecting to Brain..."
+        }
+        val notif = buildForegroundNotification(initialLabel)
+        val startedFg = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                ServiceCompat.startForeground(
+                    this,
+                    FG_NOTIFICATION_ID,
+                    notif,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING
+                )
+            } else {
+                startForeground(FG_NOTIFICATION_ID, notif)
+            }
+            true
+        }.getOrDefault(false)
+
+        if (!startedFg) {
+            stopSelf()
+            return START_NOT_STICKY
         }
 
-        if (streamJob == null || streamJob?.isActive != true) {
+        if (action == ACTION_RESTART) {
+            restartStreamLoop()
+        } else if (streamJob == null || streamJob?.isActive != true) {
             startStreamLoop()
         }
         return START_STICKY
     }
 
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        // Android 15 safety guard: stop cleanly instead of throwing RemoteServiceException
+        stopSelf(startId)
+    }
+
     override fun onDestroy() {
+        isDestroyedFlag = true
         activeCall?.cancel()
+        activeCall = null
         scope.cancel()
         EdgeLiveState.setStatus("disconnected")
         super.onDestroy()
@@ -82,10 +110,18 @@ class BrainStreamService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    private fun restartStreamLoop() {
+        activeCall?.cancel()
+        activeCall = null
+        streamJob?.cancel()
+        streamJob = null
+        startStreamLoop()
+    }
+
     private fun startStreamLoop() {
         streamJob = scope.launch {
             var backoffMs = 2_000L
-            while (isActive) {
+            while (isActive && !isDestroyedFlag) {
                 if (!prefs.isPaired) {
                     EdgeLiveState.setStatus("disconnected")
                     updateForegroundNotification("Not paired yet")
@@ -95,20 +131,30 @@ class BrainStreamService : Service() {
                 EdgeLiveState.setStatus("connecting")
                 updateForegroundNotification("Connecting...")
 
-                // Flush any offline queued notes/shares whenever reconnecting
+                // Flush any offline queued notes/shares/feedback whenever reconnecting
                 runCatching { client.flushQueue(queue) }
+                if (!isActive || isDestroyedFlag) break
 
                 val code = runCatching {
                     client.streamOnce(
-                        onCallCreated = { call -> activeCall = call },
+                        onCallCreated = { call ->
+                            activeCall = call
+                            if (isDestroyedFlag || !isActive) {
+                                call.cancel()
+                            }
+                        },
                         onEvent = { _, eventName, data ->
-                            backoffMs = 2_000L
-                            EdgeLiveState.setStatus("connected")
-                            updateForegroundNotification("Connected to Brain")
-                            handleSseEvent(eventName, data)
+                            if (!isDestroyedFlag && isActive) {
+                                backoffMs = 2_000L
+                                EdgeLiveState.setStatus("connected")
+                                updateForegroundNotification("Connected to Brain")
+                                handleSseEvent(eventName, data)
+                            }
                         }
                     )
                 }.getOrElse { 0 }
+
+                if (!isActive || isDestroyedFlag) break
 
                 if (code == 401 || code == 403) {
                     EdgeLiveState.setStatus("auth_error")
@@ -188,6 +234,7 @@ class BrainStreamService : Service() {
     }
 
     private fun updateForegroundNotification(statusText: String) {
+        if (isDestroyedFlag) return
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.notify(FG_NOTIFICATION_ID, buildForegroundNotification(statusText))
     }
@@ -203,11 +250,13 @@ class BrainStreamService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
+        val encodedItem = Uri.encode(itemId)
         val acceptPi = PendingIntent.getBroadcast(
             this,
-            notifId xor 0x11,
+            notifId * 2,
             Intent(this, FeedbackReceiver::class.java).apply {
                 action = FeedbackReceiver.ACTION_FEEDBACK
+                data = Uri.parse("betterme://feedback/$encodedItem/accept")
                 putExtra(FeedbackReceiver.EXTRA_ITEM_ID, itemId)
                 putExtra(FeedbackReceiver.EXTRA_ACTION, "accept")
             },
@@ -215,9 +264,10 @@ class BrainStreamService : Service() {
         )
         val dismissPi = PendingIntent.getBroadcast(
             this,
-            notifId xor 0x22,
+            notifId * 2 + 1,
             Intent(this, FeedbackReceiver::class.java).apply {
                 action = FeedbackReceiver.ACTION_FEEDBACK
+                data = Uri.parse("betterme://feedback/$encodedItem/dismiss")
                 putExtra(FeedbackReceiver.EXTRA_ITEM_ID, itemId)
                 putExtra(FeedbackReceiver.EXTRA_ACTION, "dismiss")
             },
@@ -250,6 +300,7 @@ class BrainStreamService : Service() {
         const val CHANNEL_PUSH = "better_me_push"
         const val FG_NOTIFICATION_ID = 1001
         const val ACTION_STOP = "com.betterme.edge.ACTION_STOP"
+        const val ACTION_RESTART = "com.betterme.edge.ACTION_RESTART"
 
         fun notifIdFor(itemId: String): Int = 2000 + (itemId.hashCode() and 0x7FFF)
 
@@ -258,9 +309,21 @@ class BrainStreamService : Service() {
             context.startForegroundService(intent)
         }
 
+        fun restart(context: Context) {
+            val intent = Intent(context, BrainStreamService::class.java).apply { action = ACTION_RESTART }
+            context.startForegroundService(intent)
+        }
+
         fun stop(context: Context) {
             val intent = Intent(context, BrainStreamService::class.java).apply { action = ACTION_STOP }
             context.startService(intent)
+        }
+
+        fun cancelAllPushNotifications(context: Context) {
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            for (card in EdgeLiveState.state.value.pushes) {
+                nm.cancel(notifIdFor(card.itemId))
+            }
         }
     }
 }

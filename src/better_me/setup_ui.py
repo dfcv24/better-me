@@ -464,7 +464,42 @@ class SetupController:
     def handle_save_config(self, payload: Any) -> tuple[int, dict[str, Any]]:
         if not isinstance(payload, dict):
             return HTTPStatus.BAD_REQUEST, {"error": "Expected JSON object"}
+        cfg = self.current_config()
         updates = {str(k): str(v) for k, v in payload.items() if isinstance(k, str)}
+
+        # Validate numeric & enum fields so bad values never brick Config.load() or /setup
+        if "BETTER_ME_EDGE_FALLBACK_MIN" in updates and updates["BETTER_ME_EDGE_FALLBACK_MIN"].strip() != "":
+            try:
+                fb_min = int(updates["BETTER_ME_EDGE_FALLBACK_MIN"].strip())
+                if fb_min < 0 or fb_min > 10080:
+                    raise ValueError
+            except ValueError:
+                return HTTPStatus.BAD_REQUEST, {"error": "BETTER_ME_EDGE_FALLBACK_MIN must be an integer (0-10080)."}
+        if "BETTER_ME_BRAIN_PORT" in updates and updates["BETTER_ME_BRAIN_PORT"].strip() != "":
+            try:
+                bp = int(updates["BETTER_ME_BRAIN_PORT"].strip())
+                if bp < 1 or bp > 65535:
+                    raise ValueError
+            except ValueError:
+                return HTTPStatus.BAD_REQUEST, {"error": "BETTER_ME_BRAIN_PORT must be an integer (1-65535)."}
+        if "BETTER_ME_NOTIFY_POLICY" in updates and updates["BETTER_ME_NOTIFY_POLICY"].strip() != "":
+            pol = updates["BETTER_ME_NOTIFY_POLICY"].strip().lower()
+            if pol not in ("edge_only", "edge_then_fallback", "always_external"):
+                return HTTPStatus.BAD_REQUEST, {"error": "Invalid BETTER_ME_NOTIFY_POLICY."}
+        if "BETTER_ME_BASE_URL" in updates:
+            new_base = updates["BETTER_ME_BASE_URL"].strip().rstrip("/")
+            if new_base:
+                parsed_new = urlparse(new_base)
+                if parsed_new.scheme not in ("http", "https") or not parsed_new.hostname:
+                    return HTTPStatus.BAD_REQUEST, {"error": "Invalid BETTER_ME_BASE_URL (expected http:// or https://)."}
+                old_host = (urlparse(cfg.base_url or "").hostname or "").strip().lower()
+                new_host = (parsed_new.hostname or "").strip().lower()
+                provided_key = updates.get("BETTER_ME_API_KEY", "").strip()
+                if cfg.api_key and not provided_key and old_host and new_host != old_host:
+                    return HTTPStatus.BAD_REQUEST, {
+                        "error": "Provide BETTER_ME_API_KEY explicitly when changing BETTER_ME_BASE_URL host.",
+                    }
+
         written = update_dotenv_file(self.env_file, updates, sync_environ=True)
         if written and self.on_config_saved is not None:
             try:
@@ -476,25 +511,40 @@ class SetupController:
     def handle_test_llm(self, payload: Any) -> tuple[int, dict[str, Any]]:
         cfg = self.current_config()
         overrides = payload if isinstance(payload, dict) else {}
+        eff_provider = str(overrides.get("BETTER_ME_PROVIDER") or cfg.provider).strip().lower() or cfg.provider
+        default_base_by_provider = {
+            "openai_compat": "https://api.openai.com/v1",
+            "anthropic": "https://api.anthropic.com",
+            "gemini": "https://generativelanguage.googleapis.com",
+            "mock": "",
+        }
         req_base_url = str(overrides.get("BETTER_ME_BASE_URL") or "").strip().rstrip("/")
-        eff_base_url = req_base_url or cfg.base_url
+        if req_base_url:
+            eff_base_url = req_base_url
+        elif eff_provider == cfg.provider:
+            eff_base_url = (cfg.base_url or "").strip().rstrip("/")
+        else:
+            eff_base_url = default_base_by_provider.get(eff_provider, "")
         if eff_base_url:
             parsed_base = urlparse(eff_base_url)
             if parsed_base.scheme not in ("http", "https") or not parsed_base.hostname:
                 return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid BETTER_ME_BASE_URL"}
         provided_key = str(overrides.get("BETTER_ME_API_KEY") or "").strip()
-        # Never forward the stored server API key to a different overridden base_url (prevents SSRF/key exfiltration)
+        # Never forward the stored server API key to a different provider or base_url host (prevents SSRF/key exfiltration)
+        stored_base = (cfg.base_url or "").strip().rstrip("/")
         if provided_key:
             eff_api_key = provided_key
-        elif not req_base_url or req_base_url == (cfg.base_url or "").strip().rstrip("/"):
+        elif eff_provider == cfg.provider and (not req_base_url or req_base_url == stored_base):
             eff_api_key = cfg.api_key
+        elif eff_provider == "mock":
+            eff_api_key = ""
         else:
             return HTTPStatus.BAD_REQUEST, {
                 "ok": False,
-                "error": "Provide BETTER_ME_API_KEY explicitly when testing a different BETTER_ME_BASE_URL.",
+                "error": "Provide BETTER_ME_API_KEY explicitly when testing a different provider or BETTER_ME_BASE_URL.",
             }
         test_cfg = Config(
-            provider=str(overrides.get("BETTER_ME_PROVIDER") or cfg.provider),
+            provider=eff_provider,
             model=str(overrides.get("BETTER_ME_MODEL") or cfg.model),
             api_key=eff_api_key,
             base_url=eff_base_url,
@@ -887,11 +937,18 @@ let CSRF = "";
 let WIZARD_STEP = 0; // 0 = dashboard/login, 1/2/3 = linear wizard steps
 const LAST_URI = { wiz: "", dash: "" };
 
-// Auto-fill one-time setup_token from ?token=... and immediately scrub it from browser URL bar
+// Auto-fill one-time setup_token from #token=... (preferred) or ?token=... and immediately scrub URL bar
 (function consumeUrlToken() {
   try {
-    const params = new URLSearchParams(window.location.search);
-    const tok = (params.get("token") || "").trim();
+    let tok = "";
+    if (window.location.hash && window.location.hash.length > 1) {
+      const hparams = new URLSearchParams(window.location.hash.slice(1));
+      tok = (hparams.get("token") || "").trim();
+    }
+    if (!tok) {
+      const params = new URLSearchParams(window.location.search);
+      tok = (params.get("token") || "").trim();
+    }
     if (tok) {
       document.getElementById("setupToken").value = tok;
       document.getElementById("tokenAutoBadge").classList.remove("hide");
@@ -901,6 +958,27 @@ const LAST_URI = { wiz: "", dash: "" };
     }
   } catch (_e) {}
 })();
+
+// Clear/swap default Base URL when switching provider so Gemini/Anthropic never inherit OpenAI's default URL
+const PROVIDER_DEFAULT_URLS = {
+  openai_compat: "https://api.openai.com/v1",
+  gemini: "https://generativelanguage.googleapis.com",
+  anthropic: "https://api.anthropic.com",
+};
+function bindProviderBaseUrlSync(prefix) {
+  const sel = document.getElementById(prefix + "BETTER_ME_PROVIDER");
+  const baseEl = document.getElementById(prefix + "BETTER_ME_BASE_URL");
+  if (!sel || !baseEl) return;
+  sel.addEventListener("change", () => {
+    const cur = (baseEl.value || "").trim().replace(new RegExp("/+$"), "");
+    const knownDefaults = Object.values(PROVIDER_DEFAULT_URLS);
+    if (!cur || knownDefaults.includes(cur)) {
+      baseEl.value = PROVIDER_DEFAULT_URLS[sel.value] || "";
+    }
+  });
+}
+bindProviderBaseUrlSync("wiz_");
+bindProviderBaseUrlSync("cfg_");
 
 function revealTokenInput() {
   document.getElementById("tokenFieldWrap").classList.remove("hide");
@@ -985,6 +1063,12 @@ function applyView(initialized, authenticated) {
 
 async function loadState() {
   const r = await api("/setup/api/state");
+  if (!r.ok) {
+    const errText = (r.data && r.data.error) ? r.data.error : ("HTTP " + r.status);
+    const el = document.getElementById("cfgMsg") || document.getElementById("loginMsg") || document.getElementById("initMsg");
+    if (el) { el.className = "msg err"; el.textContent = "Failed to load Brain state: " + errText; }
+    return;
+  }
   applyView(!!r.data.initialized, !!r.data.authenticated);
   if (!r.data.authenticated) return;
   CSRF = r.data.csrf_token || "";

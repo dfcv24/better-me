@@ -26,9 +26,8 @@ services:
       - BETTER_ME_BRAIN_HOST=0.0.0.0
       - BETTER_ME_BRAIN_PORT=8790
       - BETTER_ME_ADMIN_PASSWORD=${BETTER_ME_ADMIN_PASSWORD:-}
-    env_file:
-      - path: ../.env
-        required: false
+    # NOTE: Do NOT use `env_file: ../.env` here — Docker bakes env_file into immutable
+    # container Config.Env, which would shadow /app/.env settings saved via /setup after restart.
     ports:
       # Safe default: bind to 127.0.0.1 (or set BRAIN_BIND_IP=0.0.0.0 for trusted LAN)
       - "${BRAIN_BIND_IP:-127.0.0.1}:${BRAIN_PORT:-8790}:8790"

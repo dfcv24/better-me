@@ -43,4 +43,8 @@ object EdgeLiveState {
             cur.copy(pushes = cur.pushes.filterNot { it.itemId == itemId })
         }
     }
+
+    fun reset() {
+        _state.value = LiveStreamSnapshot()
+    }
 }

@@ -33,11 +33,13 @@ def _file_identity(st: os.stat_result) -> str:
     dev = getattr(st, "st_dev", 0)
     if ino:
         return f"{dev}:{ino}"
-    return f"sz:{st.st_size}:{int(st.st_ctime)}"
+    # Avoid st_size here — size changes on every append and would falsely trigger rotation
+    return f"ct:{int(getattr(st, 'st_ctime', 0))}"
 
 
 def _compact_text(text: str, *, max_chars: int) -> str:
-    clean = (text or "").strip()
+    # Always redact secrets BEFORE truncating so PEM footers / long keys spanning cuts never leak
+    clean, _ = redact_secrets((text or "").strip())
     if len(clean) <= max_chars:
         return clean
     head = int(max_chars * 0.65)
@@ -334,7 +336,8 @@ class AgentLogsCollector:
 
             if role == "user" and text:
                 if not user_title_hint:
-                    user_title_hint = " ".join(text.splitlines()).strip()[:50]
+                    redacted_user_line, _ = redact_secrets(" ".join(text.splitlines()).strip())
+                    user_title_hint = redacted_user_line[:50]
                 lines.append(f"### 【我】{ts_tag}")
                 lines.append(text)
                 lines.append("")
@@ -401,7 +404,8 @@ class AgentLogsCollector:
             mtime = st.st_mtime
 
             cur_fid, committed_offset, _ = self.store.get_file_cursor(file_path_str)
-            draft_key = f"{tool_name}:{session_id}"
+            path_sig = hashlib.sha256(file_path_str.encode("utf-8")).hexdigest()[:8]
+            draft_key = f"{tool_name}:{session_id}:{path_sig}"
             draft = self.store.get_draft(draft_key)
             proj_kv_key = f"agent_project:{file_path_str}"
 
@@ -420,6 +424,8 @@ class AgentLogsCollector:
                 if draft is not None:
                     self.store.delete_draft(draft_key)
                     draft = None
+                # Reset persisted cursor even when size == 0 so subsequent in-place rewrites never skip bytes
+                self.store.set_file_cursor(file_path_str, file_id=fid, byte_offset=0, mtime=mtime)
                 self.store.set_kv(proj_kv_key, "")
 
             read_offset = committed_offset
@@ -438,6 +444,8 @@ class AgentLogsCollector:
             scanned += 1
             new_offset = read_offset
             new_entries: list[dict[str, Any]] = []
+            cur_user_turns = sum(1 for e in entries if e.get("role") == "user" and e.get("text"))
+            cur_chars = sum(len(str(e.get("text") or "")) for e in entries)
             try:
                 with path.open("rb") as fh:
                     fh.seek(read_offset)
@@ -463,6 +471,12 @@ class AgentLogsCollector:
                             project_path = self._pick_stricter_project_path(project_path, hint)
                         if entry is not None:
                             new_entries.append(entry)
+                            if entry.get("role") == "user" and entry.get("text"):
+                                cur_user_turns += 1
+                            cur_chars += len(str(entry.get("text") or ""))
+                            # Split large existing transcripts cleanly to avoid HTTP 413 dead-lettering
+                            if cur_user_turns >= _FLUSH_MAX_USER_TURNS or cur_chars >= _FLUSH_MAX_DRAFT_CHARS:
+                                break
             except OSError:
                 continue
 

@@ -177,6 +177,16 @@ class ReadOnlyEdgeMCPServer:
         }
 
     def serve_stdio(self, *, stdin: TextIO | None = None, stdout: TextIO | None = None) -> None:
+        if stdin is None and hasattr(sys.stdin, "reconfigure"):
+            try:
+                sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+        if stdout is None and hasattr(sys.stdout, "reconfigure"):
+            try:
+                sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
         in_stream = stdin or sys.stdin
         out_stream = stdout or sys.stdout
         for raw_line in in_stream:
@@ -190,7 +200,28 @@ class ReadOnlyEdgeMCPServer:
                 out_stream.write(json.dumps(err, ensure_ascii=False) + "\n")
                 out_stream.flush()
                 continue
+            if isinstance(msg, list):
+                if not msg:
+                    err = {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}}
+                    out_stream.write(json.dumps(err, ensure_ascii=False) + "\n")
+                    out_stream.flush()
+                    continue
+                batch_res: list[dict[str, Any]] = []
+                for item in msg:
+                    if not isinstance(item, dict):
+                        batch_res.append({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}})
+                        continue
+                    r = self.handle_message(item)
+                    if r is not None:
+                        batch_res.append(r)
+                if batch_res:
+                    out_stream.write(json.dumps(batch_res, ensure_ascii=False) + "\n")
+                    out_stream.flush()
+                continue
             if not isinstance(msg, dict):
+                err = {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}}
+                out_stream.write(json.dumps(err, ensure_ascii=False) + "\n")
+                out_stream.flush()
                 continue
             resp = self.handle_message(msg)
             if resp is not None:

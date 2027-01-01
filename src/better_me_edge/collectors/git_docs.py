@@ -118,7 +118,10 @@ class GitDocsCollector:
                     diff_base = ""
 
             rc_log, log_out = _run_git(repo, log_args)
-            if rc_log != 0 or not log_out:
+            if rc_log != 0:
+                # Transient git failure/lock — do NOT advance git_head so commits are not permanently skipped
+                continue
+            if not log_out:
                 self.store.set_kv(kv_key, head)
                 continue
 
@@ -139,6 +142,15 @@ class GitDocsCollector:
             if not commits:
                 self.store.set_kv(kv_key, head)
                 continue
+
+            # Resolve diff base for multi-commit backfill / post-rebase windows so commits 2..N are not dropped
+            if not diff_base and len(commits) > 1:
+                oldest_hash = commits[-1]["hash"]
+                rc_parent, parent_hash = _run_git(repo, ["rev-parse", "--verify", f"{oldest_hash}~1"])
+                if rc_parent == 0 and parent_hash:
+                    diff_base = parent_hash.strip()
+                else:
+                    diff_base = oldest_hash
 
             # Collect touched file stats (zero source code bodies)
             if diff_base:
@@ -161,7 +173,9 @@ class GitDocsCollector:
                 else:
                     rc_d, d_txt = _run_git(repo, ["show", "--unified=1", "--format=", head, "--", df])
                 if rc_d == 0 and d_txt:
-                    clipped = d_txt[:budget]
+                    # Redact secrets BEFORE clipping so partial PEM keys / tokens never leak
+                    safe_diff, _ = redact_secrets(d_txt)
+                    clipped = safe_diff[:budget]
                     doc_excerpts.append(f"### 文档变更：{df}\n```diff\n{clipped}\n```")
                     budget -= len(clipped)
 
@@ -178,7 +192,8 @@ class GitDocsCollector:
             for c in commits:
                 lines.append(f"- `{c['short']}` [{c['date'][:16]}] {c['author']}: {c['subject']}")
             if stat_out:
-                lines.extend(["", "## 变更文件统计", "```text", stat_out[:2000], "```"])
+                safe_stat, _ = redact_secrets(stat_out)
+                lines.extend(["", "## 变更文件统计", "```text", safe_stat[:2000], "```"])
             if doc_excerpts:
                 lines.extend(["", "## 关键文档变更摘要", *doc_excerpts])
 
@@ -187,8 +202,8 @@ class GitDocsCollector:
             sensitivity = "local_only" if rule.policy == "local_only" else "normal"
             range_sig = hashlib.sha256(f"{repo}|{last_head}|{head}".encode("utf-8")).hexdigest()[:12]
             event_id = f"evt_git_{repo_name[:16]}_{range_sig}"
-            title_raw = f"{repo_name}: {commits[0]['subject']}"[:120]
-            clean_title, _ = redact_secrets(title_raw)
+            clean_title, _ = redact_secrets(f"{repo_name}: {commits[0]['subject']}")
+            clean_title = clean_title[:120]
 
             payload = {
                 "events": [

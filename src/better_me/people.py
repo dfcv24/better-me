@@ -1863,17 +1863,27 @@ class PeopleGraph:
         self.sync_index()
         with closing(self._connect()) as conn:
             rows = conn.execute("SELECT raw_json, interaction_count, last_contact_epoch FROM people").fetchall()
-            rel_count = int(conn.execute("SELECT COUNT(*) FROM relations").fetchone()[0])
+            rel_rows = conn.execute("SELECT from_id, to_id FROM relations").fetchall()
 
         circles: dict[str, int] = {}
         visible: list[dict[str, Any]] = []
+        visible_ids: set[str] = {"self"}
         for r in rows:
             d = json.loads(r["raw_json"])
             if not self._entity_allowed(d, is_local_model=is_local_model):
                 continue
             visible.append(d)
+            visible_ids.add(str(d.get("id") or ""))
             for c in d.get("circles") or []:
                 circles[c] = circles.get(c, 0) + 1
+
+        if is_local_model:
+            rel_count = len(rel_rows)
+        else:
+            rel_count = sum(
+                1 for rr in rel_rows
+                if str(rr["from_id"]) in visible_ids and str(rr["to_id"]) in visible_ids
+            )
 
         visible.sort(
             key=lambda d: (int(d.get("interaction_count") or 0), _parse_iso_epoch(d.get("last_contact_at", ""))),

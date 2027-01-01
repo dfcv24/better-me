@@ -564,6 +564,13 @@ def install_app_service(
 
     # Validate Better Me.app executable exists BEFORE unloading existing working services
     plist_data = build_app_plist(project_root=project_root, workspace=workspace, app_bundle=app_bundle)
+    if runner is _run_launchctl:
+        app_exe = Path(plist_data["ProgramArguments"][0])
+        if not app_exe.is_file():
+            raise FileNotFoundError(
+                f"Better Me.app executable not found at {app_exe}. "
+                "Build and install it first: `.venv/bin/python macos/build_app.py --install`"
+            )
 
     # Unload and remove individual raw-Python LaunchAgents (including deprecated serve)
     for legacy in _LEGACY_SERVICE_NAMES:

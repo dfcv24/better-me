@@ -206,12 +206,26 @@ class EdgeLocalUIServer:
             raw = (host_hdr or "").strip().lower()
             if not raw:
                 return True
-            parsed = urlparse(f"http://{raw}")
-            return (parsed.hostname or "") in ("127.0.0.1", "localhost", "::1")
+            try:
+                parsed = urlparse(f"http://{raw}")
+                host = parsed.hostname or ""
+                _ = parsed.port
+            except ValueError:
+                return False
+            return host in ("127.0.0.1", "localhost", "::1")
 
-        def _is_same_origin_loopback(url_hdr: str) -> bool:
-            parsed = urlparse((url_hdr or "").strip())
-            return parsed.scheme == "http" and (parsed.hostname or "").lower() in ("127.0.0.1", "localhost", "::1")
+        def _is_same_origin_loopback(url_hdr: str, expected_port: int) -> bool:
+            try:
+                parsed = urlparse((url_hdr or "").strip())
+                host = (parsed.hostname or "").lower()
+                port = parsed.port
+            except ValueError:
+                return False
+            if parsed.scheme != "http" or host not in ("127.0.0.1", "localhost", "::1"):
+                return False
+            if expected_port > 0 and port is not None and port != expected_port:
+                return False
+            return True
 
         class _Handler(BaseHTTPRequestHandler):
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -229,12 +243,13 @@ class EdgeLocalUIServer:
                 if not _is_loopback_host(self.headers.get("Host") or ""):
                     self._send_json(HTTPStatus.FORBIDDEN, {"error": "Invalid Host header (DNS rebinding blocked)"})
                     return False
+                bound_port = int(self.server.server_address[1]) if getattr(self, "server", None) else 0
                 origin = (self.headers.get("Origin") or "").strip()
-                if origin and not _is_same_origin_loopback(origin):
+                if origin and not _is_same_origin_loopback(origin, bound_port):
                     self._send_json(HTTPStatus.FORBIDDEN, {"error": "Cross-origin request blocked"})
                     return False
                 referer = (self.headers.get("Referer") or "").strip()
-                if referer and not _is_same_origin_loopback(referer):
+                if referer and not _is_same_origin_loopback(referer, bound_port):
                     self._send_json(HTTPStatus.FORBIDDEN, {"error": "Cross-origin referer blocked"})
                     return False
                 if is_post:
@@ -301,6 +316,7 @@ class EdgeLocalUIServer:
                 if path == "/api/pair":
                     uri = str(body.get("uri") or "").strip()
                     dev_name = str(body.get("device_name") or "").strip()
+                    prev_dev_name = runner.config.device_name
                     if dev_name:
                         runner.config.device_name = dev_name
                     try:
@@ -309,6 +325,7 @@ class EdgeLocalUIServer:
                         safe = {k: v for k, v in res.items() if k != "device_token"}
                         self._send_json(HTTPStatus.OK, safe)
                     except (BrainClientError, ValueError) as exc:
+                        runner.config.device_name = prev_dev_name
                         self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                     return
                 if path == "/api/project":

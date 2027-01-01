@@ -52,6 +52,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -68,7 +69,9 @@ import com.betterme.edge.net.BrainClient
 import com.betterme.edge.service.BrainStreamService
 import com.betterme.edge.service.EdgeLiveState
 import com.betterme.edge.service.PushCard
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private val DarkPalette = darkColorScheme(
     primary = Color(0xFF58A6FF),
@@ -81,6 +84,10 @@ private val DarkPalette = darkColorScheme(
 
 private data class ChatBubble(val isUser: Boolean, val text: String)
 
+private object ChatSessionHolder {
+    val messages = mutableStateListOf<ChatBubble>()
+}
+
 class MainActivity : ComponentActivity() {
     private val incomingPairUri = mutableStateOf("")
     private val notifPermLauncher = registerForActivityResult(
@@ -91,6 +98,7 @@ class MainActivity : ComponentActivity() {
         val data = intent?.data ?: return
         if (data.scheme == "bm" && data.host == "pair") {
             incomingPairUri.value = data.toString()
+            intent.data = null
         }
     }
 
@@ -102,7 +110,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        handleIncomingIntent(intent)
+        if (savedInstanceState == null) {
+            handleIncomingIntent(intent)
+        }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val granted = ContextCompat.checkSelfPermission(
@@ -114,12 +124,10 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        val prefs = EdgePrefs(this)
-        val queue = OfflineQueue(this)
+        val appCtx = applicationContext
+        val prefs = EdgePrefs(appCtx)
+        val queue = OfflineQueue.getInstance(appCtx)
         val client = BrainClient(prefs)
-        if (prefs.isPaired) {
-            runCatching { BrainStreamService.start(this) }
-        }
 
         setContent {
             MaterialTheme(colorScheme = DarkPalette) {
@@ -144,9 +152,23 @@ private fun EdgeAppRoot(
     incomingPairUri: String = "",
     onConsumeIncomingPairUri: () -> Unit = {},
 ) {
+    val context = LocalContext.current
     val live by EdgeLiveState.state.collectAsState()
-    var selectedTab by remember { mutableIntStateOf(if (prefs.isPaired && incomingPairUri.isBlank()) 0 else 2) }
-    val chatMessages = remember { mutableStateListOf<ChatBubble>() }
+    var selectedTab by rememberSaveable { mutableIntStateOf(if (incomingPairUri.isNotBlank()) 2 else 0) }
+    var initializedTab by rememberSaveable { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        val pairedNow = withContext(Dispatchers.IO) { prefs.isPaired }
+        if (pairedNow) {
+            runCatching { BrainStreamService.start(context) }
+        }
+        if (!initializedTab) {
+            initializedTab = true
+            if (!pairedNow || incomingPairUri.isNotBlank()) {
+                selectedTab = 2
+            }
+        }
+    }
 
     LaunchedEffect(incomingPairUri) {
         if (incomingPairUri.isNotBlank()) {
@@ -223,8 +245,9 @@ private fun EdgeAppRoot(
             when (selectedTab) {
                 0 -> ChatScreen(
                     client = client,
+                    queue = queue,
                     pushes = live.pushes,
-                    messages = chatMessages,
+                    messages = ChatSessionHolder.messages,
                     onNeedPair = { selectedTab = 2 }
                 )
                 1 -> QuickNoteScreen(client = client, queue = queue)
@@ -243,12 +266,13 @@ private fun EdgeAppRoot(
 @Composable
 private fun ChatScreen(
     client: BrainClient,
+    queue: OfflineQueue,
     pushes: List<PushCard>,
     messages: MutableList<ChatBubble>,
     onNeedPair: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
-    var input by remember { mutableStateOf("") }
+    var input by rememberSaveable { mutableStateOf("") }
     var sending by remember { mutableStateOf(false) }
 
     Column(modifier = Modifier.fillMaxSize().padding(12.dp)) {
@@ -270,15 +294,15 @@ private fun ChatScreen(
                             Spacer(Modifier.height(10.dp))
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Button(onClick = {
+                                    EdgeLiveState.removePush(card.itemId)
                                     scope.launch {
-                                        client.sendFeedback(card.itemId, "accept", "via Android app")
-                                        EdgeLiveState.removePush(card.itemId)
+                                        client.sendFeedback(card.itemId, "accept", "via Android app", fallbackQueue = queue)
                                     }
                                 }) { Text("Approve / 确认") }
                                 OutlinedButton(onClick = {
+                                    EdgeLiveState.removePush(card.itemId)
                                     scope.launch {
-                                        client.sendFeedback(card.itemId, "dismiss", "via Android app")
-                                        EdgeLiveState.removePush(card.itemId)
+                                        client.sendFeedback(card.itemId, "dismiss", "via Android app", fallbackQueue = queue)
                                     }
                                 }) { Text("Dismiss / 忽略") }
                             }
@@ -365,10 +389,14 @@ private fun ChatScreen(
 @Composable
 private fun QuickNoteScreen(client: BrainClient, queue: OfflineQueue) {
     val scope = rememberCoroutineScope()
-    var title by remember { mutableStateOf("") }
-    var content by remember { mutableStateOf("") }
+    var title by rememberSaveable { mutableStateOf("") }
+    var content by rememberSaveable { mutableStateOf("") }
     var statusMsg by remember { mutableStateOf("") }
-    var pending by remember { mutableIntStateOf(queue.pendingCount()) }
+    var pending by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(Unit) {
+        pending = withContext(Dispatchers.IO) { queue.pendingCount() }
+    }
 
     Column(
         modifier = Modifier
@@ -406,7 +434,7 @@ private fun QuickNoteScreen(client: BrainClient, queue: OfflineQueue) {
                     content = ""
                     scope.launch {
                         val sentNow = client.enqueueAndFlushNote(queue, "mobile:android_note", t, c)
-                        pending = queue.pendingCount()
+                        pending = withContext(Dispatchers.IO) { queue.pendingCount() }
                         statusMsg = if (sentNow) "Sent to Brain!" else "Saved offline (pending: $pending)"
                     }
                 }
@@ -415,7 +443,7 @@ private fun QuickNoteScreen(client: BrainClient, queue: OfflineQueue) {
             OutlinedButton(onClick = {
                 scope.launch {
                     val n = client.flushQueue(queue)
-                    pending = queue.pendingCount()
+                    pending = withContext(Dispatchers.IO) { queue.pendingCount() }
                     statusMsg = "Flushed $n item(s); remaining pending: $pending"
                 }
             }) { Text("Sync Pending ($pending)") }
@@ -436,23 +464,37 @@ private fun BrainSettingsScreen(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var pairInput by remember { mutableStateOf("") }
-    var manualCode by remember { mutableStateOf("") }
-    var deviceName by remember { mutableStateOf(prefs.deviceName) }
+    var pairInput by rememberSaveable { mutableStateOf("") }
+    var manualCode by rememberSaveable { mutableStateOf("") }
+    var deviceName by rememberSaveable { mutableStateOf(prefs.deviceName) }
     var feedback by remember { mutableStateOf("") }
-    var isPaired by remember { mutableStateOf(prefs.isPaired) }
+    var isPaired by remember { mutableStateOf(false) }
+    var pairing by remember { mutableStateOf(false) }
+    var pendingCount by remember { mutableIntStateOf(0) }
     var healthText by remember { mutableStateOf("") }
+
+    LaunchedEffect(Unit) {
+        val (p, cnt) = withContext(Dispatchers.IO) { prefs.isPaired to queue.pendingCount() }
+        isPaired = p
+        pendingCount = cnt
+    }
 
     LaunchedEffect(incomingPairUri) {
         if (incomingPairUri.isNotBlank()) {
             pairInput = incomingPairUri
-            feedback = "Pairing URI loaded from QR / link — review URL and tap 'Pair with Brain'."
+            val parsedTarget = client.parsePairingUri(incomingPairUri)?.first
+            feedback = if (parsedTarget != null) {
+                "Pairing link loaded -> Target Brain: $parsedTarget. Review URL and tap 'Pair with Brain'."
+            } else {
+                "Pairing URI loaded from QR / link — review URL and tap 'Pair with Brain'."
+            }
             onConsumeIncomingPairUri()
         }
     }
 
     LaunchedEffect(isPaired) {
         if (isPaired) {
+            pendingCount = withContext(Dispatchers.IO) { queue.pendingCount() }
             val h = client.health()
             healthText = if (h.ok) {
                 "Brain OK (${h.latencyMs}ms · v${h.brainVersion} · inbox=${h.inboxPending})"
@@ -460,6 +502,10 @@ private fun BrainSettingsScreen(
                 "Brain unreachable: ${h.error}"
             }
         }
+    }
+
+    val decodedTargetUrl = remember(pairInput) {
+        if (pairInput.trim().startsWith("bm://pair")) client.parsePairingUri(pairInput)?.first else null
     }
 
     Column(
@@ -476,7 +522,7 @@ private fun BrainSettingsScreen(
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("Brain Connection", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
                 Text(
-                    if (isPaired) "URL: ${prefs.brainUrl}\nDevice ID: ${prefs.deviceId}\nOffline Queue: ${queue.pendingCount()}"
+                    if (isPaired) "URL: ${prefs.brainUrl}\nDevice ID: ${prefs.deviceId}\nOffline Queue: $pendingCount"
                     else "Not paired yet. Generate a pairing URI on your Brain's /setup page.",
                     fontSize = 12.sp,
                     color = Color(0xFF8B949E)
@@ -494,6 +540,16 @@ private fun BrainSettingsScreen(
             modifier = Modifier.fillMaxWidth(),
             maxLines = 3
         )
+        if (!decodedTargetUrl.isNullOrBlank()) {
+            val replaceWarn = if (isPaired && decodedTargetUrl != prefs.brainUrl) {
+                " (replaces current Brain ${prefs.brainUrl})"
+            } else ""
+            Text(
+                "Target Brain: $decodedTargetUrl$replaceWarn",
+                fontSize = 12.sp,
+                color = Color(0xFFD29922)
+            )
+        }
         OutlinedTextField(
             value = manualCode,
             onValueChange = { manualCode = it },
@@ -510,21 +566,31 @@ private fun BrainSettingsScreen(
         )
 
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            Button(onClick = {
-                prefs.deviceName = deviceName
-                scope.launch {
-                    val res = client.pairFromUriOrManual(pairInput, manualCode)
-                    if (res.ok) {
-                        isPaired = true
-                        pairInput = ""
-                        manualCode = ""
-                        feedback = "Paired! device_id=${res.deviceId}"
-                        runCatching { BrainStreamService.start(context) }
-                    } else {
-                        feedback = "Pair failed: ${res.error}"
+            Button(
+                enabled = !pairing && pairInput.isNotBlank(),
+                onClick = {
+                    pairing = true
+                    prefs.deviceName = deviceName
+                    scope.launch {
+                        val res = client.pairFromUriOrManual(
+                            pairInput,
+                            manualCode,
+                            queueToResetOnBrainChange = queue,
+                        )
+                        pairing = false
+                        if (res.ok) {
+                            isPaired = true
+                            pairInput = ""
+                            manualCode = ""
+                            pendingCount = withContext(Dispatchers.IO) { queue.pendingCount() }
+                            feedback = "Paired! device_id=${res.deviceId}"
+                            runCatching { BrainStreamService.restart(context) }
+                        } else {
+                            feedback = "Pair failed: ${res.error}"
+                        }
                     }
                 }
-            }) { Text("Pair with Brain") }
+            ) { Text(if (pairing) "Pairing..." else "Pair with Brain") }
 
             OutlinedButton(onClick = {
                 scope.launch {
@@ -550,11 +616,20 @@ private fun BrainSettingsScreen(
 
         if (isPaired) {
             OutlinedButton(onClick = {
-                runCatching { BrainStreamService.stop(context) }
-                prefs.clearPairing()
-                isPaired = false
-                healthText = ""
-                feedback = "Unpaired locally"
+                scope.launch {
+                    runCatching { BrainStreamService.cancelAllPushNotifications(context) }
+                    runCatching { BrainStreamService.stop(context) }
+                    withContext(Dispatchers.IO) {
+                        prefs.clearPairing()
+                        queue.clearAll()
+                    }
+                    EdgeLiveState.reset()
+                    ChatSessionHolder.messages.clear()
+                    isPaired = false
+                    pendingCount = 0
+                    healthText = ""
+                    feedback = "Unpaired locally (offline queue & state cleared)"
+                }
             }) { Text("Disconnect / Unpair", color = Color(0xFFF85149)) }
         }
 

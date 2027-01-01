@@ -92,7 +92,31 @@ class Config:
         file_env = _load_dotenv(env_file or Path(".env"))
 
         def get(name: str, default: str = "") -> str:
-            return os.environ.get(name, file_env.get(name, default))
+            env_val = os.environ.get(name)
+            if env_val is not None and env_val != "":
+                return env_val
+            file_val = file_env.get(name)
+            if file_val is not None and file_val != "":
+                return file_val
+            return default
+
+        def get_int(name: str, default: int) -> int:
+            raw_v = get(name, "").strip()
+            if not raw_v:
+                return default
+            try:
+                return int(raw_v)
+            except ValueError:
+                return default
+
+        def get_float(name: str, default: float) -> float:
+            raw_v = get(name, "").strip()
+            if not raw_v:
+                return default
+            try:
+                return float(raw_v)
+            except ValueError:
+                return default
 
         env_provider = (get("BETTER_ME_PROVIDER", "openai_compat") or "openai_compat").strip().lower()
         provider = (provider_override or env_provider).strip().lower() or "openai_compat"
@@ -135,11 +159,11 @@ class Config:
         )
         if not ws_raw:
             ws_raw = "./workspace"
-        context_limit_tokens = int(get("BETTER_ME_CONTEXT_LIMIT", "1000000") or "1000000")
-        compact_threshold_tokens = int(get("BETTER_ME_COMPACT_THRESHOLD", "750000") or "750000")
+        context_limit_tokens = max(4000, get_int("BETTER_ME_CONTEXT_LIMIT", 1_000_000))
+        compact_threshold_tokens = get_int("BETTER_ME_COMPACT_THRESHOLD", 750_000)
         if compact_threshold_tokens <= 0 or compact_threshold_tokens >= context_limit_tokens:
             compact_threshold_tokens = max(1000, int(context_limit_tokens * 0.75))
-        temperature = float(get("BETTER_ME_TEMPERATURE", "0.2") or "0.2")
+        temperature = get_float("BETTER_ME_TEMPERATURE", 0.2)
         thinking = _normalize_thinking(get("BETTER_ME_THINKING", ""))
         reasoning_effort = get("BETTER_ME_REASONING_EFFORT", "").strip().lower()
         enable_web_fetch = _as_bool(get("BETTER_ME_ENABLE_WEB_FETCH", "false"))
@@ -154,22 +178,22 @@ class Config:
         ).strip()
         feishu_sync_chats = get("FEISHU_SYNC_CHATS", "*").strip()
         feishu_extra_chat_ids = get("FEISHU_EXTRA_CHAT_IDS", "").strip()
-        feishu_sync_lookback_hours = int(get("FEISHU_SYNC_LOOKBACK_HOURS", "24") or "24")
-        idle_heartbeat_max_minutes = int(get("BETTER_ME_IDLE_HEARTBEAT_MAX_MIN", "240") or "240")
+        feishu_sync_lookback_hours = max(1, get_int("FEISHU_SYNC_LOOKBACK_HOURS", 24))
+        idle_heartbeat_max_minutes = max(1, get_int("BETTER_ME_IDLE_HEARTBEAT_MAX_MIN", 240))
         wechat_enabled = _as_bool(get("BETTER_ME_WECHAT_ENABLED", "false"))
         wechat_chatvault_bin = get("BETTER_ME_WECHAT_CHATVAULT_BIN", "").strip()
         wechat_chatvault_config = get("BETTER_ME_WECHAT_CHATVAULT_CONFIG", "").strip()
-        wechat_sync_lookback_hours = int(get("BETTER_ME_WECHAT_SYNC_LOOKBACK_HOURS", "24") or "24")
+        wechat_sync_lookback_hours = max(1, get_int("BETTER_ME_WECHAT_SYNC_LOOKBACK_HOURS", 24))
         wechat_exclude_noise = _as_bool(get("BETTER_ME_WECHAT_EXCLUDE_NOISE", "false"))
         wechat_sensitivity = (get("BETTER_ME_WECHAT_SENSITIVITY", "normal") or "normal").strip().lower()
         if wechat_sensitivity not in ("normal", "private", "local_only"):
             wechat_sensitivity = "normal"
         brain_api_host = (get("BETTER_ME_BRAIN_HOST", "127.0.0.1") or "127.0.0.1").strip()
-        brain_api_port = int(get("BETTER_ME_BRAIN_PORT", "8790") or "8790")
+        brain_api_port = max(1, min(65535, get_int("BETTER_ME_BRAIN_PORT", 8790)))
         notify_policy = (get("BETTER_ME_NOTIFY_POLICY", "edge_then_fallback") or "edge_then_fallback").strip().lower()
         if notify_policy not in ("edge_only", "edge_then_fallback", "always_external"):
             notify_policy = "edge_then_fallback"
-        edge_fallback_minutes = max(0, int(get("BETTER_ME_EDGE_FALLBACK_MIN", "5") or "5"))
+        edge_fallback_minutes = max(0, get_int("BETTER_ME_EDGE_FALLBACK_MIN", 5))
         telegram_bot_token = get("BETTER_ME_TELEGRAM_BOT_TOKEN", "").strip()
         telegram_chat_id = get("BETTER_ME_TELEGRAM_CHAT_ID", "").strip()
         telegram_api_base = (get("BETTER_ME_TELEGRAM_API_BASE", "https://api.telegram.org") or "https://api.telegram.org").strip().rstrip("/")

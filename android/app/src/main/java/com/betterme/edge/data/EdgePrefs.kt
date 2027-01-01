@@ -60,6 +60,20 @@ class EdgePrefs(context: Context) {
             }
         }
 
+    fun savePairing(url: String, devId: String, token: String): Boolean {
+        val cleanUrl = url.trim().trimEnd('/')
+        val cleanId = devId.trim()
+        val cleanTok = token.trim()
+        if (cleanUrl.isBlank() || cleanId.isBlank() || cleanTok.isBlank()) return false
+        val enc = encryptString(cleanTok) ?: return false
+        return prefs.edit()
+            .putString(KEY_BRAIN_URL, cleanUrl)
+            .putString(KEY_DEVICE_ID, cleanId)
+            .putString(KEY_TOKEN_ENC, enc)
+            .remove(KEY_LAST_SSE_ID)
+            .commit()
+    }
+
     val isPaired: Boolean
         get() = brainUrl.isNotBlank() && deviceToken.isNotBlank()
 
@@ -69,10 +83,10 @@ class EdgePrefs(context: Context) {
             .remove(KEY_DEVICE_ID)
             .remove(KEY_TOKEN_ENC)
             .remove(KEY_LAST_SSE_ID)
-            .apply()
+            .commit()
     }
 
-    private fun getOrCreateKey(): SecretKey {
+    private fun getOrCreateKey(): SecretKey = synchronized(KEYSTORE_LOCK) {
         val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
         val existing = ks.getKey(KEY_ALIAS, null) as? SecretKey
         if (existing != null) return existing
@@ -86,7 +100,7 @@ class EdgePrefs(context: Context) {
             .setKeySize(256)
             .build()
         keyGen.init(spec)
-        return keyGen.generateKey()
+        keyGen.generateKey()
     }
 
     private fun encryptString(plain: String): String? = runCatching {
@@ -112,6 +126,7 @@ class EdgePrefs(context: Context) {
     }.getOrNull()
 
     companion object {
+        private val KEYSTORE_LOCK = Any()
         private const val PREFS_NAME = "better_me_edge_prefs"
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val KEY_ALIAS = "better_me_edge_token_key"

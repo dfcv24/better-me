@@ -6,8 +6,11 @@ import com.betterme.edge.data.EdgePrefs
 import com.betterme.edge.data.OfflineQueue
 import com.betterme.edge.data.SecretRedactor
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.Call
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -17,6 +20,7 @@ import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.net.InetAddress
+import java.net.URLEncoder
 import java.time.OffsetDateTime
 import java.time.format.DateTimeFormatter
 import java.util.UUID
@@ -44,21 +48,10 @@ data class ChatResult(
 
 /**
  * Brain <-> Edge Protocol v1 HTTP + SSE client (OkHttp).
+ * Uses shared OkHttpClient pools, disables automatic redirects, enforces OkHttp-level URL security,
+ * and uses a 65s SSE read timeout matching Brain's 25s heartbeat to recover from half-open mobile sockets.
  */
 class BrainClient(private val prefs: EdgePrefs) {
-    private val jsonMedia = "application/json; charset=utf-8".toMediaType()
-
-    private val http: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(45, TimeUnit.SECONDS)
-        .writeTimeout(20, TimeUnit.SECONDS)
-        .build()
-
-    private val sseHttp: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(0, TimeUnit.MILLISECONDS) // Long-lived SSE stream
-        .build()
-
     fun parsePairingUri(uriStr: String): Pair<String, String>? {
         val trimmed = uriStr.trim()
         val parsed = runCatching { Uri.parse(trimmed) }.getOrNull() ?: return null
@@ -70,27 +63,43 @@ class BrainClient(private val prefs: EdgePrefs) {
     }
 
     fun isPrivateOrLoopbackUrl(url: String): Boolean {
-        val parsed = runCatching { Uri.parse(url.trim()) }.getOrNull() ?: return false
-        val host = parsed.host?.lowercase() ?: return false
+        val clean = url.trim()
+        if (clean.contains('\\')) return false
+        val parsed = clean.toHttpUrlOrNull() ?: return false
+        val host = parsed.host.lowercase()
+        if (host.isBlank()) return false
         if (host == "localhost" || host == "127.0.0.1" || host == "::1" || host.endsWith(".local") || host.endsWith(".ts.net")) {
             return true
         }
-        val addr = runCatching { InetAddress.getByName(host) }.getOrNull() ?: return false
-        if (addr.isLoopbackAddress || addr.isSiteLocalAddress || addr.isLinkLocalAddress) return true
-        val bytes = addr.address
-        // CGNAT 100.64.0.0/10 (Tailscale / EasyTier)
-        if (bytes.size == 4) {
-            val b0 = bytes[0].toInt() and 0xFF
-            val b1 = bytes[1].toInt() and 0xFF
-            if (b0 == 100 && b1 in 64..127) return true
+        // Check literal IPv4 directly (no DNS lookup -> immune to DNS rebinding)
+        val ipv4 = IPV4_LITERAL_RE.matchEntire(host)
+        if (ipv4 != null) {
+            val octets = (1..4).map { ipv4.groupValues[it].toIntOrNull() ?: return false }
+            if (octets.any { it !in 0..255 }) return false
+            val (b0, b1) = octets[0] to octets[1]
+            return b0 == 127 ||
+                b0 == 10 ||
+                (b0 == 172 && b1 in 16..31) ||
+                (b0 == 192 && b1 == 168) ||
+                (b0 == 169 && b1 == 254) ||
+                (b0 == 100 && b1 in 64..127) // CGNAT (Tailscale / EasyTier)
+        }
+        // Check literal IPv6 directly (contains ':' -> InetAddress parses without DNS)
+        if (host.contains(':')) {
+            val addr = runCatching { InetAddress.getByName(host) }.getOrNull() ?: return false
+            if (addr.isLoopbackAddress || addr.isLinkLocalAddress || addr.isSiteLocalAddress) return true
+            val bytes = addr.address
+            if (bytes.size == 16 && (bytes[0].toInt() and 0xFE) == 0xFC) return true // IPv6 ULA fc00::/7 (Tailscale IPv6)
         }
         return false
     }
 
     fun validateUrlSecurity(url: String): String? {
         val clean = url.trim().trimEnd('/')
-        val parsed = runCatching { Uri.parse(clean) }.getOrNull() ?: return "Invalid Brain URL"
-        val scheme = parsed.scheme?.lowercase() ?: return "Missing URL scheme"
+        if (clean.isBlank()) return "Missing Brain URL"
+        if (clean.contains('\\')) return "Invalid Brain URL"
+        val parsed = clean.toHttpUrlOrNull() ?: return "Invalid Brain URL (check scheme, host, and port)"
+        val scheme = parsed.scheme.lowercase()
         if (scheme != "http" && scheme != "https") return "URL must start with http:// or https://"
         if (scheme == "http" && !isPrivateOrLoopbackUrl(clean)) {
             return "Plaintext HTTP is only allowed for private LAN / Tailscale / EasyTier hosts. Use HTTPS for public domains."
@@ -98,7 +107,11 @@ class BrainClient(private val prefs: EdgePrefs) {
         return null
     }
 
-    suspend fun pairFromUriOrManual(uriOrUrl: String, manualCode: String = ""): PairResult =
+    suspend fun pairFromUriOrManual(
+        uriOrUrl: String,
+        manualCode: String = "",
+        queueToResetOnBrainChange: OfflineQueue? = null,
+    ): PairResult =
         withContext(Dispatchers.IO) {
             val (brainUrl, code) = if (uriOrUrl.trim().startsWith("bm://pair")) {
                 parsePairingUri(uriOrUrl) ?: return@withContext PairResult(false, error = "Invalid bm://pair URI")
@@ -120,13 +133,12 @@ class BrainClient(private val prefs: EdgePrefs) {
                 put("capabilities", JSONArray(listOf("mobile:note", "mobile:share", "notify:android")))
             }
 
-            val req = Request.Builder()
-                .url("$brainUrl/v1/pair")
-                .header("X-BetterMe-Protocol", "1")
-                .post(bodyJson.toString().toRequestBody(jsonMedia))
-                .build()
-
             runCatching {
+                val req = Request.Builder()
+                    .url("$brainUrl/v1/pair")
+                    .header("X-BetterMe-Protocol", "1")
+                    .post(bodyJson.toString().toRequestBody(JSON_MEDIA))
+                    .build()
                 http.newCall(req).execute().use { resp ->
                     val raw = resp.body?.string().orEmpty()
                     val obj = runCatching { JSONObject(raw) }.getOrNull()
@@ -138,9 +150,13 @@ class BrainClient(private val prefs: EdgePrefs) {
                     if (devId.isBlank() || token.isBlank()) {
                         return@withContext PairResult(false, error = "Brain returned incomplete pairing response")
                     }
-                    prefs.brainUrl = brainUrl
-                    prefs.deviceId = devId
-                    prefs.deviceToken = token
+                    val prevUrl = prefs.brainUrl
+                    if (!prefs.savePairing(brainUrl, devId, token)) {
+                        return@withContext PairResult(false, error = "Failed to encrypt and save device token in Android Keystore")
+                    }
+                    if (prevUrl.isNotBlank() && prevUrl != brainUrl) {
+                        queueToResetOnBrainChange?.clearAll()
+                    }
                     PairResult(true, deviceId = devId)
                 }
             }.getOrElse { exc ->
@@ -153,24 +169,28 @@ class BrainClient(private val prefs: EdgePrefs) {
         val secErr = validateUrlSecurity(prefs.brainUrl)
         if (secErr != null) return@withContext HealthResult(false, 0, error = secErr)
         val t0 = System.currentTimeMillis()
-        val req = Request.Builder()
-            .url("${prefs.brainUrl}/v1/health")
-            .header("Authorization", "Bearer ${prefs.deviceToken}")
-            .header("X-BetterMe-Protocol", "1")
-            .get()
-            .build()
         runCatching {
+            val req = Request.Builder()
+                .url("${prefs.brainUrl}/v1/health")
+                .header("Authorization", "Bearer ${prefs.deviceToken}")
+                .header("X-BetterMe-Protocol", "1")
+                .get()
+                .build()
             http.newCall(req).execute().use { resp ->
                 val ms = System.currentTimeMillis() - t0
                 val raw = resp.body?.string().orEmpty()
                 val obj = runCatching { JSONObject(raw) }.getOrNull()
                 if (resp.isSuccessful && obj?.optString("status") == "ok") {
-                    HealthResult(
-                        ok = true,
-                        latencyMs = ms,
-                        brainVersion = obj.optString("brain_version"),
-                        inboxPending = obj.optInt("inbox_pending", 0),
-                    )
+                    if (obj.optString("device_id").isBlank()) {
+                        HealthResult(false, ms, error = "Device token invalid or revoked — please re-pair")
+                    } else {
+                        HealthResult(
+                            ok = true,
+                            latencyMs = ms,
+                            brainVersion = obj.optString("brain_version"),
+                            inboxPending = obj.optInt("inbox_pending", 0),
+                        )
+                    }
                 } else {
                     HealthResult(false, ms, error = obj?.optString("error")?.ifBlank { null } ?: "HTTP ${resp.code}")
                 }
@@ -189,14 +209,14 @@ class BrainClient(private val prefs: EdgePrefs) {
             put("text", text)
             put("session_hint", "android_edge")
         }
-        val req = Request.Builder()
-            .url("${prefs.brainUrl}/v1/chat")
-            .header("Authorization", "Bearer ${prefs.deviceToken}")
-            .header("X-BetterMe-Protocol", "1")
-            .post(payload.toString().toRequestBody(jsonMedia))
-            .build()
         runCatching {
-            http.newCall(req).execute().use { resp ->
+            val req = Request.Builder()
+                .url("${prefs.brainUrl}/v1/chat")
+                .header("Authorization", "Bearer ${prefs.deviceToken}")
+                .header("X-BetterMe-Protocol", "1")
+                .post(payload.toString().toRequestBody(JSON_MEDIA))
+                .build()
+            chatHttp.newCall(req).execute().use { resp ->
                 val raw = resp.body?.string().orEmpty()
                 val obj = runCatching { JSONObject(raw) }.getOrNull()
                 if (resp.isSuccessful && obj != null) {
@@ -210,28 +230,48 @@ class BrainClient(private val prefs: EdgePrefs) {
         }
     }
 
-    suspend fun sendFeedback(itemId: String, action: String, note: String = ""): Boolean =
+    suspend fun sendFeedback(
+        itemId: String,
+        action: String,
+        note: String = "",
+        fallbackQueue: OfflineQueue? = null,
+        shortTimeout: Boolean = false,
+    ): Boolean =
         withContext(Dispatchers.IO) {
-            if (!prefs.isPaired) return@withContext false
-            if (validateUrlSecurity(prefs.brainUrl) != null) return@withContext false
+            val cleanId = itemId.trim()
+            if (cleanId.isBlank() || cleanId.contains('/') || cleanId.contains("..")) return@withContext false
+            val encodedId = URLEncoder.encode(cleanId, "UTF-8")
+            val endpoint = "/v1/outbox/$encodedId/feedback"
             val payload = JSONObject().apply {
                 put("action", action)
                 put("note", note)
+            }.toString()
+
+            if (!prefs.isPaired || validateUrlSecurity(prefs.brainUrl) != null) {
+                fallbackQueue?.enqueue(endpoint, "fb:$cleanId:$action", payload)
+                return@withContext false
             }
-            val req = Request.Builder()
-                .url("${prefs.brainUrl}/v1/outbox/$itemId/feedback")
-                .header("Authorization", "Bearer ${prefs.deviceToken}")
-                .header("X-BetterMe-Protocol", "1")
-                .post(payload.toString().toRequestBody(jsonMedia))
-                .build()
-            runCatching {
-                http.newCall(req).execute().use { it.isSuccessful }
+
+            val clientToUse = if (shortTimeout) feedbackHttp else http
+            val ok = runCatching {
+                val req = Request.Builder()
+                    .url("${prefs.brainUrl}$endpoint")
+                    .header("Authorization", "Bearer ${prefs.deviceToken}")
+                    .header("X-BetterMe-Protocol", "1")
+                    .post(payload.toRequestBody(JSON_MEDIA))
+                    .build()
+                clientToUse.newCall(req).execute().use { it.isSuccessful }
             }.getOrDefault(false)
+
+            if (!ok) {
+                fallbackQueue?.enqueue(endpoint, "fb:$cleanId:$action", payload)
+            }
+            ok
         }
 
     fun buildEventPayload(source: String, title: String, content: String): Pair<String, String> {
         val cleanContent = SecretRedactor.redact(content.trim())
-        val cleanTitle = SecretRedactor.redact(title.trim().ifBlank { cleanContent.take(50) })
+        val cleanTitle = SecretRedactor.redact(title.trim()).ifBlank { cleanContent.take(50) }
         val eventId = "evt_android_${UUID.randomUUID().toString().replace("-", "").take(12)}"
         val nowIso = OffsetDateTime.now().format(DateTimeFormatter.ISO_OFFSET_DATE_TIME)
         val evt = JSONObject().apply {
@@ -259,39 +299,45 @@ class BrainClient(private val prefs: EdgePrefs) {
     ): Boolean = withContext(Dispatchers.IO) {
         val (eventId, payloadJson) = buildEventPayload(source, title, content)
         queue.enqueue("/v1/ingest/events", eventId, payloadJson)
-        flushQueue(queue) > 0
+        val sentKeys = flushQueueReturningKeys(queue)
+        eventId in sentKeys
     }
 
-    suspend fun flushQueue(queue: OfflineQueue): Int = withContext(Dispatchers.IO) {
-        if (!prefs.isPaired) return@withContext 0
-        if (validateUrlSecurity(prefs.brainUrl) != null) return@withContext 0
-        var sent = 0
-        for (item in queue.dueItems(20)) {
-            val req = Request.Builder()
-                .url("${prefs.brainUrl}${item.endpoint}")
-                .header("Authorization", "Bearer ${prefs.deviceToken}")
-                .header("X-BetterMe-Protocol", "1")
-                .post(item.payloadJson.toRequestBody(jsonMedia))
-                .build()
-            val code = runCatching {
-                http.newCall(req).execute().use { it.code }
-            }.getOrDefault(0)
+    suspend fun flushQueue(queue: OfflineQueue): Int = flushQueueReturningKeys(queue).size
 
-            when {
-                code in 200..299 -> {
-                    queue.markSent(item.id)
-                    sent++
+    private suspend fun flushQueueReturningKeys(queue: OfflineQueue): Set<String> = withContext(Dispatchers.IO) {
+        if (!prefs.isPaired) return@withContext emptySet()
+        if (validateUrlSecurity(prefs.brainUrl) != null) return@withContext emptySet()
+        flushMutex.withLock {
+            val sentKeys = mutableSetOf<String>()
+            for (item in queue.dueItems(20)) {
+                val code = runCatching {
+                    val req = Request.Builder()
+                        .url("${prefs.brainUrl}${item.endpoint}")
+                        .header("Authorization", "Bearer ${prefs.deviceToken}")
+                        .header("X-BetterMe-Protocol", "1")
+                        .post(item.payloadJson.toRequestBody(JSON_MEDIA))
+                        .build()
+                    http.newCall(req).execute().use { it.code }
+                }.getOrDefault(0)
+
+                when {
+                    code in 200..299 -> {
+                        queue.markSent(item.id)
+                        sentKeys.add(item.eventKey)
+                    }
+                    code == 401 || code == 403 -> break
+                    code in listOf(400, 413, 422) -> queue.markDeadLetter(item.id, "HTTP $code")
+                    else -> queue.markRetry(item.id, item.attempts, "HTTP $code")
                 }
-                code == 401 || code == 403 -> break
-                code in listOf(400, 413, 422) -> queue.markDeadLetter(item.id, "HTTP $code")
-                else -> queue.markRetry(item.id, item.attempts, "HTTP $code")
             }
+            sentKeys
         }
-        sent
     }
 
     /**
      * Blocking outbound SSE stream loop. Invoke inside a background coroutine/thread.
+     * Uses 65s read timeout (Brain pings every 25s) so half-open mobile sockets recover cleanly.
      */
     fun streamOnce(
         onCallCreated: (Call) -> Unit,
@@ -300,17 +346,20 @@ class BrainClient(private val prefs: EdgePrefs) {
         if (!prefs.isPaired) return 401
         if (validateUrlSecurity(prefs.brainUrl) != null) return 400
 
-        val builder = Request.Builder()
-            .url("${prefs.brainUrl}/v1/stream")
-            .header("Authorization", "Bearer ${prefs.deviceToken}")
-            .header("Accept", "text/event-stream")
-            .header("X-BetterMe-Protocol", "1")
-            .get()
-        if (prefs.lastSseEventId.isNotBlank()) {
-            builder.header("Last-Event-ID", prefs.lastSseEventId)
-        }
+        val req = runCatching {
+            val builder = Request.Builder()
+                .url("${prefs.brainUrl}/v1/stream")
+                .header("Authorization", "Bearer ${prefs.deviceToken}")
+                .header("Accept", "text/event-stream")
+                .header("X-BetterMe-Protocol", "1")
+                .get()
+            if (prefs.lastSseEventId.isNotBlank()) {
+                builder.header("Last-Event-ID", prefs.lastSseEventId)
+            }
+            builder.build()
+        }.getOrNull() ?: return 400
 
-        val call = sseHttp.newCall(builder.build())
+        val call = sseHttp.newCall(req)
         onCallCreated(call)
         call.execute().use { resp ->
             if (!resp.isSuccessful) return resp.code
@@ -323,6 +372,7 @@ class BrainClient(private val prefs: EdgePrefs) {
 
             while (true) {
                 val line = reader.readLine() ?: break
+                if (call.isCanceled()) break
                 if (line.isEmpty()) {
                     if (dataBuf.isNotEmpty()) {
                         val raw = dataBuf.toString().trim()
@@ -349,5 +399,34 @@ class BrainClient(private val prefs: EdgePrefs) {
             }
             return 200
         }
+    }
+
+    companion object {
+        private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
+        private val IPV4_LITERAL_RE = Regex("^(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})$")
+        private val flushMutex = Mutex()
+
+        private val http: OkHttpClient = OkHttpClient.Builder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(45, TimeUnit.SECONDS)
+            .writeTimeout(20, TimeUnit.SECONDS)
+            .build()
+
+        private val chatHttp: OkHttpClient = http.newBuilder()
+            .readTimeout(120, TimeUnit.SECONDS)
+            .build()
+
+        private val feedbackHttp: OkHttpClient = http.newBuilder()
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(6, TimeUnit.SECONDS)
+            .writeTimeout(5, TimeUnit.SECONDS)
+            .build()
+
+        private val sseHttp: OkHttpClient = http.newBuilder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(65, TimeUnit.SECONDS) // Brain emits ': ping' every 25s
+            .build()
     }
 }

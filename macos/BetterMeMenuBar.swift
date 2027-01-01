@@ -33,19 +33,20 @@ private func formatDotEnvValue(_ value: String) -> String {
         if !sanitized.contains("'") {
             return "'\(sanitized)'"
         }
-        let escaped = sanitized.replacingOccurrences(of: "\"", with: "")
-        return "\"\(escaped)\""
+        // Preserve values containing both single and double quotes verbatim (no silent char deletion)
+        return sanitized
     }
     return sanitized
 }
 
 /// Safely updates specified keys in `.env` while preserving comments, blank lines, and all untouched keys.
-/// Deduplicates updated keys and atomically writes with 0600 permissions (no world-readable window).
+/// Deduplicates updated keys, refuses to wipe existing `.env` on read errors, fsyncs, and atomically writes with 0600 permissions.
 private func saveDotEnvUpdates(at envURL: URL, exampleURL: URL, updates: [String: String]) throws {
     let fm = FileManager.default
     let baseText: String
-    if fm.fileExists(atPath: envURL.path), let existing = try? String(contentsOf: envURL, encoding: .utf8) {
-        baseText = existing
+    if fm.fileExists(atPath: envURL.path) {
+        // Never silently fall back to .env.example if an existing .env cannot be read
+        baseText = try String(contentsOf: envURL, encoding: .utf8)
     } else if fm.fileExists(atPath: exampleURL.path), let tmpl = try? String(contentsOf: exampleURL, encoding: .utf8) {
         baseText = tmpl
     } else {
@@ -89,14 +90,20 @@ private func saveDotEnvUpdates(at envURL: URL, exampleURL: URL, updates: [String
     guard fd >= 0 else {
         throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
     }
+    var fdClosed = false
+    let fh = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
     do {
-        let fh = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         try fh.write(contentsOf: Data(finalText.utf8))
+        try fh.synchronize()
         try fh.close()
+        fdClosed = true
         if rename(tmpURL.path, envURL.path) != 0 {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
     } catch {
+        if !fdClosed {
+            _ = Darwin.close(fd)
+        }
         unlink(tmpURL.path)
         throw error
     }
@@ -2856,7 +2863,21 @@ final class ManagedService {
         self.logURL = logURL
     }
 
-    var isRunning: Bool { queue.sync { process?.isRunning ?? false } }
+    private let runningLock = NSLock()
+    private var _isRunningCached = false
+
+    private func setRunningCached(_ value: Bool) {
+        runningLock.lock()
+        _isRunningCached = value
+        runningLock.unlock()
+    }
+
+    var isRunning: Bool {
+        runningLock.lock()
+        let v = _isRunningCached
+        runningLock.unlock()
+        return v
+    }
 
     func start() {
         queue.async { [weak self] in
@@ -2893,6 +2914,7 @@ final class ManagedService {
                 let isCurrent = (self.process === terminated)
                 if isCurrent {
                     self.process = nil
+                    self.setRunningCached(false)
                     try? self.logHandle?.close()
                     self.logHandle = nil
                 }
@@ -2913,17 +2935,30 @@ final class ManagedService {
             self.lastStartTime = Date()
             try proc.run()
             self.process = proc
+            self.setRunningCached(true)
             DispatchQueue.main.async { self.onStateChange?() }
         } catch {
+            self.setRunningCached(false)
             try? self.logHandle?.close()
             self.logHandle = nil
             appendAppLog(at: logURL, message: "[BetterMe.app] failed to start \(name): \(error)")
             DispatchQueue.main.async { self.onStateChange?() }
+            if self.shouldRun {
+                let delay = self.restartDelay
+                self.restartDelay = min(15.0, self.restartDelay * 2.0)
+                self.queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+                    guard let self, self.shouldRun else { return }
+                    self.launchLocked()
+                }
+            }
         }
     }
 
     private func terminateLocked() {
-        guard let p = process else { return }
+        guard let p = process else {
+            setRunningCached(false)
+            return
+        }
         if p.isRunning {
             p.terminate()
             let deadline = Date().addingTimeInterval(2.5)
@@ -2931,6 +2966,7 @@ final class ManagedService {
             if p.isRunning { kill(p.processIdentifier, SIGKILL) }
         }
         process = nil
+        setRunningCached(false)
         try? logHandle?.close()
         logHandle = nil
     }
@@ -2949,6 +2985,7 @@ final class BetterMeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     private var appLogURL: URL!
     private var relayPort: Int = 8780
     private let serviceLifecycleQueue = DispatchQueue(label: "com.better-me.service-lifecycle")
+    private var isShuttingDown: Bool = false
     private let servicesLock = NSLock()
     private var services: [ManagedService] = []
 
@@ -3015,7 +3052,7 @@ final class BetterMeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         refreshTimer?.invalidate()
         toastWatcher?.stop()
         cancelActiveOAuthProcess()
-        stopAllServices()
+        stopAllServices(markShutdown: true)
     }
 
     private func setupMainMenu() {
@@ -3219,7 +3256,24 @@ final class BetterMeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
 
     private func buildAndStartServices() {
-        stopAllServices()
+        serviceLifecycleQueue.sync {
+            self.buildAndStartServicesLocked()
+        }
+    }
+
+    private func buildAndStartServicesAsync(completion: (() -> Void)? = nil) {
+        serviceLifecycleQueue.async { [weak self] in
+            guard let self else { return }
+            self.buildAndStartServicesLocked()
+            if let completion {
+                DispatchQueue.main.async { completion() }
+            }
+        }
+    }
+
+    private func buildAndStartServicesLocked() {
+        if isShuttingDown { return }
+        stopAllServicesLocked()
 
         let dotenv = loadDotEnv(at: projectRoot.appendingPathComponent(".env"))
         let runtime = currentPythonAndEnv()
@@ -3270,7 +3324,14 @@ final class BetterMeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         updateServiceStatusUI()
     }
 
-    private func stopAllServices() {
+    private func stopAllServices(markShutdown: Bool = false) {
+        serviceLifecycleQueue.sync {
+            if markShutdown { self.isShuttingDown = true }
+            self.stopAllServicesLocked()
+        }
+    }
+
+    private func stopAllServicesLocked() {
         servicesLock.lock()
         let snapshot = services
         services = []
@@ -3376,7 +3437,7 @@ final class BetterMeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         let usr1Src = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: serviceLifecycleQueue)
         usr1Src.setEventHandler { [weak self] in
             guard let self else { return }
-            self.buildAndStartServices()
+            self.buildAndStartServicesLocked()
             DispatchQueue.main.async {
                 self.refreshLocalState()
             }
@@ -3869,27 +3930,40 @@ final class BetterMeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
                 try proc.run()
                 let timedOutLock = NSLock()
                 var didTimeout = false
+                var didExit = false
                 let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
                 timer.schedule(deadline: .now() + timeoutSec)
                 timer.setEventHandler {
                     timedOutLock.lock()
+                    if didExit {
+                        timedOutLock.unlock()
+                        return
+                    }
                     didTimeout = true
                     timedOutLock.unlock()
-                    if proc.isRunning {
+                    let pid = proc.processIdentifier
+                    if pid > 0 {
                         proc.terminate()
-                        let pid = proc.processIdentifier
+                        // Close pipe write-end reader unblock fallback after short grace if grandchild holds pipe
                         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2.0) {
-                            if proc.isRunning { kill(pid, SIGKILL) }
+                            timedOutLock.lock()
+                            let exited = didExit
+                            timedOutLock.unlock()
+                            if !exited {
+                                kill(pid, SIGKILL)
+                                try? pipe.fileHandleForReading.close()
+                            }
                         }
                     }
                 }
                 timer.resume()
-                let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                let data = (try? pipe.fileHandleForReading.readToEnd()) ?? Data()
                 proc.waitUntilExit()
-                timer.cancel()
                 timedOutLock.lock()
+                didExit = true
                 let timedOut = didTimeout
                 timedOutLock.unlock()
+                timer.cancel()
                 let text = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
                 return (proc.terminationStatus, text, timedOut)
             } catch {
@@ -4003,8 +4077,7 @@ final class BetterMeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         }
         activeTaskLabel = "重启服务"
         updateServiceStatusUI()
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            self?.buildAndStartServices()
+        buildAndStartServicesAsync { [weak self] in
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
                 guard let self else { return }
                 if self.activeTaskLabel == "重启服务" { self.activeTaskLabel = nil }
@@ -4017,7 +4090,7 @@ final class BetterMeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     @objc private func onQuit() {
         toastWatcher?.stop()
         cancelActiveOAuthProcess()
-        stopAllServices()
+        stopAllServices(markShutdown: true)
         NSApp.terminate(nil)
     }
 }

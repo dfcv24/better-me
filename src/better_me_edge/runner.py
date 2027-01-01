@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import signal
 import threading
 import time
 from typing import Any, Callable
@@ -192,6 +193,8 @@ class EdgeRunner:
             last_eid = self.store.get_kv("last_sse_event_id", "")
 
             def _handle_event(eid: str, ename: str, data: dict[str, Any]) -> None:
+                if composite_stop.is_set():
+                    return
                 self._auth_err_notified = False
                 if eid and not eid.startswith("init_"):
                     self.store.set_kv("last_sse_event_id", eid)
@@ -205,6 +208,8 @@ class EdgeRunner:
                     on_event(eid, ename, data)
 
             def _on_auth_err(msg: str) -> None:
+                if composite_stop.is_set():
+                    return
                 self.last_auth_error = msg
                 if not self._auth_err_notified:
                     self._auth_err_notified = True
@@ -241,7 +246,21 @@ class EdgeRunner:
 
     def run_forever(self, *, stop_event: threading.Event | None = None) -> None:
         stop = stop_event or threading.Event()
-        self._sse_stop = stop
+        with self._sse_lock:
+            if self._sse_stop is not None and self._sse_stop is not stop and self._sse_thread_stop is not None:
+                self._sse_thread_stop.set()
+                self._sse_thread = None
+                self._sse_thread_stop = None
+            self._sse_stop = stop
+
+        prev_sigterm = None
+        if threading.current_thread() is threading.main_thread() and hasattr(signal, "SIGTERM"):
+            try:
+                prev_sigterm = signal.getsignal(signal.SIGTERM)
+                signal.signal(signal.SIGTERM, lambda *_args: stop.set())
+            except (ValueError, OSError):
+                prev_sigterm = None
+
         sse_thread = self.start_notification_thread(stop)
         interval = max(5, int(self.config.sync_interval_seconds))
         print(
@@ -269,9 +288,20 @@ class EdgeRunner:
                 stop.wait(interval)
         except KeyboardInterrupt:
             stop.set()
-            if sse_thread is not None:
-                sse_thread.join(timeout=2.0)
-            print("\n[better-me-edge] stopped.")
+        finally:
+            stop.set()
+            with self._sse_lock:
+                if self._sse_thread_stop is not None:
+                    self._sse_thread_stop.set()
+                active_sse = self._sse_thread
+            if active_sse is not None and active_sse.is_alive():
+                active_sse.join(timeout=2.0)
+            if prev_sigterm is not None and threading.current_thread() is threading.main_thread():
+                try:
+                    signal.signal(signal.SIGTERM, prev_sigterm)
+                except (ValueError, OSError):
+                    pass
+            print("\n[better-me-edge] stopped.", flush=True)
 
     def doctor(self) -> dict[str, Any]:
         """Traffic-light self-check report (redacted & safe to copy into GitHub issues)."""

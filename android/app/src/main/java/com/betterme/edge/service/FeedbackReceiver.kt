@@ -5,6 +5,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import com.betterme.edge.data.EdgePrefs
+import com.betterme.edge.data.OfflineQueue
 import com.betterme.edge.net.BrainClient
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -12,6 +13,7 @@ import kotlinx.coroutines.launch
 
 /**
  * Handles Approve / Dismiss action clicks directly from Android notifications.
+ * Uses short broadcast-safe timeouts and falls back to OfflineQueue so feedback is never lost offline or causes ANR.
  */
 class FeedbackReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
@@ -24,11 +26,18 @@ class FeedbackReceiver : BroadcastReceiver() {
         nm.cancel(BrainStreamService.notifIdFor(itemId))
         EdgeLiveState.removePush(itemId)
 
+        val appCtx = context.applicationContext
         val pendingResult = goAsync()
         CoroutineScope(Dispatchers.IO).launch {
             try {
-                val client = BrainClient(EdgePrefs(context))
-                client.sendFeedback(itemId, fbAction, note = "via Android notification ($fbAction)")
+                val client = BrainClient(EdgePrefs(appCtx))
+                client.sendFeedback(
+                    itemId = itemId,
+                    action = fbAction,
+                    note = "via Android notification ($fbAction)",
+                    fallbackQueue = OfflineQueue.getInstance(appCtx),
+                    shortTimeout = true,
+                )
             } finally {
                 pendingResult.finish()
             }
