@@ -1,7 +1,9 @@
 package com.betterme.edge.net
 
+import android.content.Context
 import android.net.Uri
 import com.betterme.edge.BuildConfig
+import com.betterme.edge.R
 import com.betterme.edge.data.EdgePrefs
 import com.betterme.edge.data.OfflineQueue
 import com.betterme.edge.data.SecretRedactor
@@ -44,6 +46,7 @@ data class ChatResult(
     val ok: Boolean,
     val reply: String = "",
     val error: String = "",
+    val needsPair: Boolean = false,
 )
 
 /**
@@ -51,7 +54,8 @@ data class ChatResult(
  * Uses shared OkHttpClient pools, disables automatic redirects, enforces OkHttp-level URL security,
  * and uses a 65s SSE read timeout matching Brain's 25s heartbeat to recover from half-open mobile sockets.
  */
-class BrainClient(private val prefs: EdgePrefs) {
+class BrainClient(context: Context, private val prefs: EdgePrefs) {
+    private val appCtx = context.applicationContext
     fun parsePairingUri(uriStr: String): Pair<String, String>? {
         val trimmed = uriStr.trim()
         val parsed = runCatching { Uri.parse(trimmed) }.getOrNull() ?: return null
@@ -96,13 +100,13 @@ class BrainClient(private val prefs: EdgePrefs) {
 
     fun validateUrlSecurity(url: String): String? {
         val clean = url.trim().trimEnd('/')
-        if (clean.isBlank()) return "Missing Brain URL"
-        if (clean.contains('\\')) return "Invalid Brain URL"
-        val parsed = clean.toHttpUrlOrNull() ?: return "Invalid Brain URL (check scheme, host, and port)"
+        if (clean.isBlank()) return appCtx.getString(R.string.err_missing_brain_url)
+        if (clean.contains('\\')) return appCtx.getString(R.string.err_invalid_brain_url)
+        val parsed = clean.toHttpUrlOrNull() ?: return appCtx.getString(R.string.err_invalid_brain_url_detail)
         val scheme = parsed.scheme.lowercase()
-        if (scheme != "http" && scheme != "https") return "URL must start with http:// or https://"
+        if (scheme != "http" && scheme != "https") return appCtx.getString(R.string.err_url_scheme)
         if (scheme == "http" && !isPrivateOrLoopbackUrl(clean)) {
-            return "Plaintext HTTP is only allowed for private LAN / Tailscale / EasyTier hosts. Use HTTPS for public domains."
+            return appCtx.getString(R.string.err_plaintext_http)
         }
         return null
     }
@@ -114,12 +118,12 @@ class BrainClient(private val prefs: EdgePrefs) {
     ): PairResult =
         withContext(Dispatchers.IO) {
             val (brainUrl, code) = if (uriOrUrl.trim().startsWith("bm://pair")) {
-                parsePairingUri(uriOrUrl) ?: return@withContext PairResult(false, error = "Invalid bm://pair URI")
+                parsePairingUri(uriOrUrl) ?: return@withContext PairResult(false, error = appCtx.getString(R.string.err_invalid_pair_uri))
             } else {
                 uriOrUrl.trim().trimEnd('/') to manualCode.trim()
             }
             if (brainUrl.isBlank() || code.isBlank()) {
-                return@withContext PairResult(false, error = "Please provide a bm://pair URI or both Brain URL and Pair Code")
+                return@withContext PairResult(false, error = appCtx.getString(R.string.err_missing_pair_fields))
             }
             val secErr = validateUrlSecurity(brainUrl)
             if (secErr != null) return@withContext PairResult(false, error = secErr)
@@ -148,11 +152,11 @@ class BrainClient(private val prefs: EdgePrefs) {
                     val devId = obj.optString("device_id")
                     val token = obj.optString("device_token")
                     if (devId.isBlank() || token.isBlank()) {
-                        return@withContext PairResult(false, error = "Brain returned incomplete pairing response")
+                        return@withContext PairResult(false, error = appCtx.getString(R.string.err_incomplete_pair_response))
                     }
                     val prevUrl = prefs.brainUrl
                     if (!prefs.savePairing(brainUrl, devId, token)) {
-                        return@withContext PairResult(false, error = "Failed to encrypt and save device token in Android Keystore")
+                        return@withContext PairResult(false, error = appCtx.getString(R.string.err_keystore_save_failed))
                     }
                     if (prevUrl.isNotBlank() && prevUrl != brainUrl) {
                         queueToResetOnBrainChange?.clearAll()
@@ -160,12 +164,12 @@ class BrainClient(private val prefs: EdgePrefs) {
                     PairResult(true, deviceId = devId)
                 }
             }.getOrElse { exc ->
-                PairResult(false, error = exc.message ?: "Network error")
+                PairResult(false, error = exc.message ?: appCtx.getString(R.string.err_network))
             }
         }
 
     suspend fun health(): HealthResult = withContext(Dispatchers.IO) {
-        if (!prefs.isPaired) return@withContext HealthResult(false, 0, error = "Not paired")
+        if (!prefs.isPaired) return@withContext HealthResult(false, 0, error = appCtx.getString(R.string.err_not_paired))
         val secErr = validateUrlSecurity(prefs.brainUrl)
         if (secErr != null) return@withContext HealthResult(false, 0, error = secErr)
         val t0 = System.currentTimeMillis()
@@ -182,7 +186,7 @@ class BrainClient(private val prefs: EdgePrefs) {
                 val obj = runCatching { JSONObject(raw) }.getOrNull()
                 if (resp.isSuccessful && obj?.optString("status") == "ok") {
                     if (obj.optString("device_id").isBlank()) {
-                        HealthResult(false, ms, error = "Device token invalid or revoked — please re-pair")
+                        HealthResult(false, ms, error = appCtx.getString(R.string.err_token_invalid))
                     } else {
                         HealthResult(
                             ok = true,
@@ -196,12 +200,14 @@ class BrainClient(private val prefs: EdgePrefs) {
                 }
             }
         }.getOrElse { exc ->
-            HealthResult(false, System.currentTimeMillis() - t0, error = exc.message ?: "Unreachable")
+            HealthResult(false, System.currentTimeMillis() - t0, error = exc.message ?: appCtx.getString(R.string.err_unreachable))
         }
     }
 
     suspend fun chat(text: String): ChatResult = withContext(Dispatchers.IO) {
-        if (!prefs.isPaired) return@withContext ChatResult(false, error = "Please pair with your Brain first.")
+        if (!prefs.isPaired) {
+            return@withContext ChatResult(false, error = appCtx.getString(R.string.err_pair_first), needsPair = true)
+        }
         val secErr = validateUrlSecurity(prefs.brainUrl)
         if (secErr != null) return@withContext ChatResult(false, error = secErr)
 
@@ -222,11 +228,16 @@ class BrainClient(private val prefs: EdgePrefs) {
                 if (resp.isSuccessful && obj != null) {
                     ChatResult(true, reply = obj.optString("reply"))
                 } else {
-                    ChatResult(false, error = obj?.optString("error")?.ifBlank { null } ?: "HTTP ${resp.code}")
+                    val authFailed = resp.code == 401 || resp.code == 403
+                    ChatResult(
+                        ok = false,
+                        error = obj?.optString("error")?.ifBlank { null } ?: "HTTP ${resp.code}",
+                        needsPair = authFailed,
+                    )
                 }
             }
         }.getOrElse { exc ->
-            ChatResult(false, error = exc.message ?: "Network error")
+            ChatResult(false, error = exc.message ?: appCtx.getString(R.string.err_network))
         }
     }
 

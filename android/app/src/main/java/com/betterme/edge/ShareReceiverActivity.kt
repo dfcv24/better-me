@@ -35,16 +35,17 @@ class ShareReceiverActivity : ComponentActivity() {
         val appCtx = applicationContext
         val prefs = EdgePrefs(appCtx)
         val queue = OfflineQueue.getInstance(appCtx)
-        val client = BrainClient(prefs)
+        val client = BrainClient(appCtx, prefs)
 
-        Toast.makeText(appCtx, "Saving to Better Me Brain...", Toast.LENGTH_SHORT).show()
+        Toast.makeText(appCtx, getString(R.string.share_saving_toast), Toast.LENGTH_SHORT).show()
         finish()
 
+        val defaultTitle = getString(R.string.share_default_title)
         shareScope.launch {
             client.enqueueAndFlushNote(
                 queue = queue,
                 source = "mobile:android_share",
-                title = subject.ifBlank { "Shared from Android" },
+                title = subject.ifBlank { defaultTitle },
                 content = sharedText,
             )
         }

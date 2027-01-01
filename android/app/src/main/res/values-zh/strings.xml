@@ -1,0 +1,94 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Better Me Edge</string>
+    <string name="share_label">发送到 Better Me 大脑</string>
+
+    <!-- 顶栏与底部导航 -->
+    <string name="status_online_pocket">在线 · %1$d 条待讨论事项</string>
+    <string name="status_online_sse">在线 · 实时推送已连接</string>
+    <string name="status_connecting">正在连接大脑…</string>
+    <string name="status_auth_error">设备凭证已失效，请重新配对</string>
+    <string name="status_not_connected">未连接</string>
+    <string name="nav_chat">对话</string>
+    <string name="nav_note">速记</string>
+    <string name="nav_brain">大脑</string>
+
+    <!-- 对话页 -->
+    <string name="action_approve">确认</string>
+    <string name="action_dismiss">忽略</string>
+    <string name="chat_empty_title">已就绪，随时与 Better Me 大脑对话。</string>
+    <string name="chat_empty_desc">大脑主动推送的提醒与待确认草稿也会出现在这里及系统通知栏中，支持一键确认或忽略。</string>
+    <string name="chat_input_placeholder">向 Better Me 提问…</string>
+    <string name="chat_sending">…</string>
+    <string name="chat_send">发送</string>
+    <string name="chat_empty_reply">（空回复）</string>
+    <string name="chat_error_prefix">出错：%1$s</string>
+
+    <!-- 速记页 -->
+    <string name="note_screen_title">快速记录到大脑</string>
+    <string name="note_screen_desc">笔记会在本机先脱敏再发送，离线时自动缓存在本地队列。你也可以在任意 App 中通过系统分享发送到 Better Me。</string>
+    <string name="note_title_label">标题（可选）</string>
+    <string name="note_content_label">灵感 / 决定 / 会议要点</string>
+    <string name="note_btn_send">发送 / 入队</string>
+    <string name="note_btn_sync">同步待发送 (%1$d)</string>
+    <string name="note_status_sent">已发送到大脑！</string>
+    <string name="note_status_queued">已离线保存（待同步：%1$d）</string>
+    <string name="note_status_flushed">已同步 %1$d 条，剩余待发送：%2$d 条</string>
+
+    <!-- 大脑连接设置页 -->
+    <string name="brain_card_title">大脑连接</string>
+    <string name="brain_paired_info">地址：%1$s\n设备 ID：%2$s\n离线队列：%3$d</string>
+    <string name="brain_not_paired_hint">尚未配对。请在大脑的 /setup 页面生成配对码或二维码。</string>
+    <string name="brain_health_ok">大脑正常（%1$dms · v%2$s · 收件箱 %3$d 条）</string>
+    <string name="brain_health_ok_short">大脑正常（%1$dms · v%2$s）</string>
+    <string name="brain_health_unreachable">无法连接大脑：%1$s</string>
+    <string name="brain_health_failed">测试失败：%1$s</string>
+    <string name="brain_pair_link_loaded_target">已载入配对链接 -&gt; 目标大脑：%1$s。请核对地址后点击“配对大脑”。</string>
+    <string name="brain_pair_link_loaded_generic">已从二维码/链接载入配对信息，请核对地址后点击“配对大脑”。</string>
+    <string name="brain_pair_input_label">粘贴 bm://pair?… 配对链接（或大脑地址）</string>
+    <string name="brain_target_preview">目标大脑：%1$s</string>
+    <string name="brain_target_preview_replace">目标大脑：%1$s（将替换当前大脑 %2$s）</string>
+    <string name="brain_pair_code_label">配对码（若粘贴 bm://pair 链接则留空）</string>
+    <string name="brain_device_name_label">设备名称</string>
+    <string name="brain_btn_pairing">配对中…</string>
+    <string name="brain_btn_pair">配对大脑</string>
+    <string name="brain_btn_test_health">测试连接</string>
+    <string name="brain_btn_start_push">启动推送服务</string>
+    <string name="brain_btn_battery_settings">电池与后台设置</string>
+    <string name="brain_btn_unpair">断开 / 解除配对</string>
+    <string name="brain_pair_success">配对成功！设备 ID：%1$s</string>
+    <string name="brain_pair_failed">配对失败：%1$s</string>
+    <string name="brain_push_started">后台推送服务已启动</string>
+    <string name="brain_unpaired_feedback">已在本地解除配对（已清空离线队列与状态）</string>
+
+    <!-- 系统分享接收 -->
+    <string name="share_saving_toast">正在保存到 Better Me 大脑…</string>
+    <string name="share_default_title">来自 Android 的分享</string>
+
+    <!-- 后台推送服务与通知 -->
+    <string name="fg_status_connected">已连接到大脑</string>
+    <string name="fg_status_connecting">正在连接…</string>
+    <string name="fg_status_connecting_brain">正在连接大脑…</string>
+    <string name="fg_status_not_paired">尚未配对</string>
+    <string name="fg_status_auth_error">设备凭证已失效，请重新配对</string>
+    <string name="channel_connection_name">大脑连接状态</string>
+    <string name="channel_connection_desc">保持 Better Me 实时推送连接活跃的静默常驻通知</string>
+    <string name="channel_push_name">Better Me 主动提醒</string>
+    <string name="channel_push_desc">来自 Better Me 大脑的高价值提醒与待确认草稿</string>
+
+    <!-- 客户端错误提示 -->
+    <string name="err_missing_brain_url">缺少大脑地址</string>
+    <string name="err_invalid_brain_url">大脑地址格式无效</string>
+    <string name="err_invalid_brain_url_detail">大脑地址无效（请检查协议、主机名和端口）</string>
+    <string name="err_url_scheme">地址必须以 http:// 或 https:// 开头</string>
+    <string name="err_plaintext_http">明文 HTTP 仅允许用于内网 / Tailscale / EasyTier 地址，公网域名请使用 HTTPS。</string>
+    <string name="err_invalid_pair_uri">无效的 bm://pair 配对链接</string>
+    <string name="err_missing_pair_fields">请填写 bm://pair 配对链接，或同时填写大脑地址与配对码</string>
+    <string name="err_incomplete_pair_response">大脑返回的配对信息不完整</string>
+    <string name="err_keystore_save_failed">无法在 Android Keystore 中加密保存设备凭证</string>
+    <string name="err_network">网络错误</string>
+    <string name="err_not_paired">尚未配对</string>
+    <string name="err_token_invalid">设备凭证无效或已吊销，请重新配对</string>
+    <string name="err_unreachable">无法访问</string>
+    <string name="err_pair_first">请先配对你的大脑。</string>
+</resources>

@@ -59,6 +59,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -127,7 +128,7 @@ class MainActivity : ComponentActivity() {
         val appCtx = applicationContext
         val prefs = EdgePrefs(appCtx)
         val queue = OfflineQueue.getInstance(appCtx)
-        val client = BrainClient(prefs)
+        val client = BrainClient(appCtx, prefs)
 
         setContent {
             MaterialTheme(colorScheme = DarkPalette) {
@@ -201,12 +202,16 @@ private fun EdgeAppRoot(
                         )
                         Spacer(Modifier.width(10.dp))
                         Column {
-                            Text("Better Me Edge", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                            Text(stringResource(R.string.app_name), fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
                             val sub = when (live.status) {
-                                "connected" -> if (live.pocketCount > 0) "Online · ${live.pocketCount} pocket item(s)" else "Online · SSE Push Active"
-                                "connecting" -> "Connecting to Brain..."
-                                "auth_error" -> "Token revoked — re-pair required"
-                                else -> "Not connected"
+                                "connected" -> if (live.pocketCount > 0) {
+                                    stringResource(R.string.status_online_pocket, live.pocketCount)
+                                } else {
+                                    stringResource(R.string.status_online_sse)
+                                }
+                                "connecting" -> stringResource(R.string.status_connecting)
+                                "auth_error" -> stringResource(R.string.status_auth_error)
+                                else -> stringResource(R.string.status_not_connected)
                             }
                             Text(sub, fontSize = 11.sp, color = Color(0xFF8B949E))
                         }
@@ -220,19 +225,19 @@ private fun EdgeAppRoot(
                     selected = selectedTab == 0,
                     onClick = { selectedTab = 0 },
                     icon = { Text("💬", fontSize = 18.sp) },
-                    label = { Text("Chat") }
+                    label = { Text(stringResource(R.string.nav_chat)) }
                 )
                 NavigationBarItem(
                     selected = selectedTab == 1,
                     onClick = { selectedTab = 1 },
                     icon = { Text("📝", fontSize = 18.sp) },
-                    label = { Text("Note") }
+                    label = { Text(stringResource(R.string.nav_note)) }
                 )
                 NavigationBarItem(
                     selected = selectedTab == 2,
                     onClick = { selectedTab = 2 },
                     icon = { Text("🔗", fontSize = 18.sp) },
-                    label = { Text("Brain") }
+                    label = { Text(stringResource(R.string.nav_brain)) }
                 )
             }
         }
@@ -271,6 +276,7 @@ private fun ChatScreen(
     messages: MutableList<ChatBubble>,
     onNeedPair: () -> Unit,
 ) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var input by rememberSaveable { mutableStateOf("") }
     var sending by remember { mutableStateOf(false) }
@@ -298,13 +304,13 @@ private fun ChatScreen(
                                     scope.launch {
                                         client.sendFeedback(card.itemId, "accept", "via Android app", fallbackQueue = queue)
                                     }
-                                }) { Text("Approve / 确认") }
+                                }) { Text(stringResource(R.string.action_approve)) }
                                 OutlinedButton(onClick = {
                                     EdgeLiveState.removePush(card.itemId)
                                     scope.launch {
                                         client.sendFeedback(card.itemId, "dismiss", "via Android app", fallbackQueue = queue)
                                     }
-                                }) { Text("Dismiss / 忽略") }
+                                }) { Text(stringResource(R.string.action_dismiss)) }
                             }
                         }
                     }
@@ -318,10 +324,10 @@ private fun ChatScreen(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Column(modifier = Modifier.padding(16.dp)) {
-                            Text("Ready to chat with your Better Me Brain.", fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                            Text(stringResource(R.string.chat_empty_title), fontSize = 14.sp, fontWeight = FontWeight.Medium)
                             Spacer(Modifier.height(6.dp))
                             Text(
-                                "All proactive Brain pushes also arrive here and in your Android notification bar with instant Approve/Dismiss buttons.",
+                                stringResource(R.string.chat_empty_desc),
                                 fontSize = 12.sp,
                                 color = Color(0xFF8B949E)
                             )
@@ -355,7 +361,7 @@ private fun ChatScreen(
                 value = input,
                 onValueChange = { input = it },
                 modifier = Modifier.weight(1f),
-                placeholder = { Text("Ask Better Me...") },
+                placeholder = { Text(stringResource(R.string.chat_input_placeholder)) },
                 maxLines = 4
             )
             Spacer(Modifier.width(8.dp))
@@ -370,17 +376,17 @@ private fun ChatScreen(
                         val res = client.chat(prompt)
                         sending = false
                         if (res.ok) {
-                            messages.add(ChatBubble(false, res.reply.ifBlank { "(empty reply)" }))
+                            messages.add(ChatBubble(false, res.reply.ifBlank { context.getString(R.string.chat_empty_reply) }))
                         } else {
-                            messages.add(ChatBubble(false, "Error: ${res.error}"))
-                            if (res.error.contains("pair", ignoreCase = true)) {
+                            messages.add(ChatBubble(false, context.getString(R.string.chat_error_prefix, res.error)))
+                            if (res.needsPair) {
                                 onNeedPair()
                             }
                         }
                     }
                 }
             ) {
-                Text(if (sending) "..." else "Send")
+                Text(stringResource(if (sending) R.string.chat_sending else R.string.chat_send))
             }
         }
     }
@@ -388,6 +394,7 @@ private fun ChatScreen(
 
 @Composable
 private fun QuickNoteScreen(client: BrainClient, queue: OfflineQueue) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var title by rememberSaveable { mutableStateOf("") }
     var content by rememberSaveable { mutableStateOf("") }
@@ -405,23 +412,23 @@ private fun QuickNoteScreen(client: BrainClient, queue: OfflineQueue) {
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Text("Quick Capture to Brain", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+        Text(stringResource(R.string.note_screen_title), fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
         Text(
-            "Notes are redacted off-device and queued in local SQLite if offline. You can also share text from any app to Better Me Edge.",
+            stringResource(R.string.note_screen_desc),
             fontSize = 12.sp,
             color = Color(0xFF8B949E)
         )
         OutlinedTextField(
             value = title,
             onValueChange = { title = it },
-            label = { Text("Title (optional)") },
+            label = { Text(stringResource(R.string.note_title_label)) },
             modifier = Modifier.fillMaxWidth(),
             singleLine = true
         )
         OutlinedTextField(
             value = content,
             onValueChange = { content = it },
-            label = { Text("Thought / Decision / Meeting takeaway") },
+            label = { Text(stringResource(R.string.note_content_label)) },
             modifier = Modifier.fillMaxWidth().height(160.dp)
         )
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -435,18 +442,22 @@ private fun QuickNoteScreen(client: BrainClient, queue: OfflineQueue) {
                     scope.launch {
                         val sentNow = client.enqueueAndFlushNote(queue, "mobile:android_note", t, c)
                         pending = withContext(Dispatchers.IO) { queue.pendingCount() }
-                        statusMsg = if (sentNow) "Sent to Brain!" else "Saved offline (pending: $pending)"
+                        statusMsg = if (sentNow) {
+                            context.getString(R.string.note_status_sent)
+                        } else {
+                            context.getString(R.string.note_status_queued, pending)
+                        }
                     }
                 }
-            ) { Text("Send / Queue") }
+            ) { Text(stringResource(R.string.note_btn_send)) }
 
             OutlinedButton(onClick = {
                 scope.launch {
                     val n = client.flushQueue(queue)
                     pending = withContext(Dispatchers.IO) { queue.pendingCount() }
-                    statusMsg = "Flushed $n item(s); remaining pending: $pending"
+                    statusMsg = context.getString(R.string.note_status_flushed, n, pending)
                 }
-            }) { Text("Sync Pending ($pending)") }
+            }) { Text(stringResource(R.string.note_btn_sync, pending)) }
         }
         if (statusMsg.isNotBlank()) {
             Text(statusMsg, fontSize = 13.sp, color = Color(0xFF3FB950))
@@ -484,9 +495,9 @@ private fun BrainSettingsScreen(
             pairInput = incomingPairUri
             val parsedTarget = client.parsePairingUri(incomingPairUri)?.first
             feedback = if (parsedTarget != null) {
-                "Pairing link loaded -> Target Brain: $parsedTarget. Review URL and tap 'Pair with Brain'."
+                context.getString(R.string.brain_pair_link_loaded_target, parsedTarget)
             } else {
-                "Pairing URI loaded from QR / link — review URL and tap 'Pair with Brain'."
+                context.getString(R.string.brain_pair_link_loaded_generic)
             }
             onConsumeIncomingPairUri()
         }
@@ -497,9 +508,9 @@ private fun BrainSettingsScreen(
             pendingCount = withContext(Dispatchers.IO) { queue.pendingCount() }
             val h = client.health()
             healthText = if (h.ok) {
-                "Brain OK (${h.latencyMs}ms · v${h.brainVersion} · inbox=${h.inboxPending})"
+                context.getString(R.string.brain_health_ok, h.latencyMs, h.brainVersion, h.inboxPending)
             } else {
-                "Brain unreachable: ${h.error}"
+                context.getString(R.string.brain_health_unreachable, h.error)
             }
         }
     }
@@ -520,10 +531,13 @@ private fun BrainSettingsScreen(
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("Brain Connection", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                Text(stringResource(R.string.brain_card_title), fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
                 Text(
-                    if (isPaired) "URL: ${prefs.brainUrl}\nDevice ID: ${prefs.deviceId}\nOffline Queue: $pendingCount"
-                    else "Not paired yet. Generate a pairing URI on your Brain's /setup page.",
+                    if (isPaired) {
+                        stringResource(R.string.brain_paired_info, prefs.brainUrl, prefs.deviceId, pendingCount)
+                    } else {
+                        stringResource(R.string.brain_not_paired_hint)
+                    },
                     fontSize = 12.sp,
                     color = Color(0xFF8B949E)
                 )
@@ -536,16 +550,18 @@ private fun BrainSettingsScreen(
         OutlinedTextField(
             value = pairInput,
             onValueChange = { pairInput = it },
-            label = { Text("Paste bm://pair?... URI (or Brain URL)") },
+            label = { Text(stringResource(R.string.brain_pair_input_label)) },
             modifier = Modifier.fillMaxWidth(),
             maxLines = 3
         )
         if (!decodedTargetUrl.isNullOrBlank()) {
-            val replaceWarn = if (isPaired && decodedTargetUrl != prefs.brainUrl) {
-                " (replaces current Brain ${prefs.brainUrl})"
-            } else ""
+            val previewText = if (isPaired && decodedTargetUrl != prefs.brainUrl) {
+                stringResource(R.string.brain_target_preview_replace, decodedTargetUrl, prefs.brainUrl)
+            } else {
+                stringResource(R.string.brain_target_preview, decodedTargetUrl)
+            }
             Text(
-                "Target Brain: $decodedTargetUrl$replaceWarn",
+                previewText,
                 fontSize = 12.sp,
                 color = Color(0xFFD29922)
             )
@@ -553,14 +569,14 @@ private fun BrainSettingsScreen(
         OutlinedTextField(
             value = manualCode,
             onValueChange = { manualCode = it },
-            label = { Text("Pair Code (leave blank if using bm://pair URI)") },
+            label = { Text(stringResource(R.string.brain_pair_code_label)) },
             modifier = Modifier.fillMaxWidth(),
             singleLine = true
         )
         OutlinedTextField(
             value = deviceName,
             onValueChange = { deviceName = it },
-            label = { Text("Device Name") },
+            label = { Text(stringResource(R.string.brain_device_name_label)) },
             modifier = Modifier.fillMaxWidth(),
             singleLine = true
         )
@@ -583,35 +599,39 @@ private fun BrainSettingsScreen(
                             pairInput = ""
                             manualCode = ""
                             pendingCount = withContext(Dispatchers.IO) { queue.pendingCount() }
-                            feedback = "Paired! device_id=${res.deviceId}"
+                            feedback = context.getString(R.string.brain_pair_success, res.deviceId)
                             runCatching { BrainStreamService.restart(context) }
                         } else {
-                            feedback = "Pair failed: ${res.error}"
+                            feedback = context.getString(R.string.brain_pair_failed, res.error)
                         }
                     }
                 }
-            ) { Text(if (pairing) "Pairing..." else "Pair with Brain") }
+            ) { Text(stringResource(if (pairing) R.string.brain_btn_pairing else R.string.brain_btn_pair)) }
 
             OutlinedButton(onClick = {
                 scope.launch {
                     val h = client.health()
-                    healthText = if (h.ok) "Brain OK (${h.latencyMs}ms · v${h.brainVersion})" else "Failed: ${h.error}"
+                    healthText = if (h.ok) {
+                        context.getString(R.string.brain_health_ok_short, h.latencyMs, h.brainVersion)
+                    } else {
+                        context.getString(R.string.brain_health_failed, h.error)
+                    }
                 }
-            }) { Text("Test Health") }
+            }) { Text(stringResource(R.string.brain_btn_test_health)) }
         }
 
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             OutlinedButton(onClick = {
                 runCatching { BrainStreamService.start(context) }
-                feedback = "Background push stream started"
-            }) { Text("Start Push Service") }
+                feedback = context.getString(R.string.brain_push_started)
+            }) { Text(stringResource(R.string.brain_btn_start_push)) }
 
             OutlinedButton(onClick = {
                 val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
                     data = Uri.fromParts("package", context.packageName, null)
                 }
                 context.startActivity(intent)
-            }) { Text("Battery Settings") }
+            }) { Text(stringResource(R.string.brain_btn_battery_settings)) }
         }
 
         if (isPaired) {
@@ -628,9 +648,9 @@ private fun BrainSettingsScreen(
                     isPaired = false
                     pendingCount = 0
                     healthText = ""
-                    feedback = "Unpaired locally (offline queue & state cleared)"
+                    feedback = context.getString(R.string.brain_unpaired_feedback)
                 }
-            }) { Text("Disconnect / Unpair", color = Color(0xFFF85149)) }
+            }) { Text(stringResource(R.string.brain_btn_unpair), color = Color(0xFFF85149)) }
         }
 
         if (feedback.isNotBlank()) {

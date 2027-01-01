@@ -30,7 +30,7 @@ class FeedbackReceiver : BroadcastReceiver() {
         val pendingResult = goAsync()
         CoroutineScope(Dispatchers.IO).launch {
             try {
-                val client = BrainClient(EdgePrefs(appCtx))
+                val client = BrainClient(appCtx, EdgePrefs(appCtx))
                 client.sendFeedback(
                     itemId = itemId,
                     action = fbAction,

@@ -2,4 +2,93 @@
 <resources>
     <string name="app_name">Better Me Edge</string>
     <string name="share_label">Send to Better Me Brain</string>
+
+    <!-- Top bar & navigation -->
+    <string name="status_online_pocket">Online · %1$d pocket item(s)</string>
+    <string name="status_online_sse">Online · SSE Push Active</string>
+    <string name="status_connecting">Connecting to Brain…</string>
+    <string name="status_auth_error">Token revoked — re-pair required</string>
+    <string name="status_not_connected">Not connected</string>
+    <string name="nav_chat">Chat</string>
+    <string name="nav_note">Note</string>
+    <string name="nav_brain">Brain</string>
+
+    <!-- Chat screen -->
+    <string name="action_approve">Approve</string>
+    <string name="action_dismiss">Dismiss</string>
+    <string name="chat_empty_title">Ready to chat with your Better Me Brain.</string>
+    <string name="chat_empty_desc">All proactive Brain pushes also arrive here and in your Android notification bar with instant Approve/Dismiss buttons.</string>
+    <string name="chat_input_placeholder">Ask Better Me…</string>
+    <string name="chat_sending">…</string>
+    <string name="chat_send">Send</string>
+    <string name="chat_empty_reply">(empty reply)</string>
+    <string name="chat_error_prefix">Error: %1$s</string>
+
+    <!-- Quick note screen -->
+    <string name="note_screen_title">Quick Capture to Brain</string>
+    <string name="note_screen_desc">Notes are redacted off-device and queued in local SQLite if offline. You can also share text from any app to Better Me Edge.</string>
+    <string name="note_title_label">Title (optional)</string>
+    <string name="note_content_label">Thought / Decision / Meeting takeaway</string>
+    <string name="note_btn_send">Send / Queue</string>
+    <string name="note_btn_sync">Sync Pending (%1$d)</string>
+    <string name="note_status_sent">Sent to Brain!</string>
+    <string name="note_status_queued">Saved offline (pending: %1$d)</string>
+    <string name="note_status_flushed">Flushed %1$d item(s); remaining pending: %2$d</string>
+
+    <!-- Brain settings screen -->
+    <string name="brain_card_title">Brain Connection</string>
+    <string name="brain_paired_info">URL: %1$s\nDevice ID: %2$s\nOffline Queue: %3$d</string>
+    <string name="brain_not_paired_hint">Not paired yet. Generate a pairing URI on your Brain\'s /setup page.</string>
+    <string name="brain_health_ok">Brain OK (%1$dms · v%2$s · inbox=%3$d)</string>
+    <string name="brain_health_ok_short">Brain OK (%1$dms · v%2$s)</string>
+    <string name="brain_health_unreachable">Brain unreachable: %1$s</string>
+    <string name="brain_health_failed">Failed: %1$s</string>
+    <string name="brain_pair_link_loaded_target">Pairing link loaded -&gt; Target Brain: %1$s. Review URL and tap \'Pair with Brain\'.</string>
+    <string name="brain_pair_link_loaded_generic">Pairing URI loaded from QR / link — review URL and tap \'Pair with Brain\'.</string>
+    <string name="brain_pair_input_label">Paste bm://pair?… URI (or Brain URL)</string>
+    <string name="brain_target_preview">Target Brain: %1$s</string>
+    <string name="brain_target_preview_replace">Target Brain: %1$s (replaces current Brain %2$s)</string>
+    <string name="brain_pair_code_label">Pair Code (leave blank if using bm://pair URI)</string>
+    <string name="brain_device_name_label">Device Name</string>
+    <string name="brain_btn_pairing">Pairing…</string>
+    <string name="brain_btn_pair">Pair with Brain</string>
+    <string name="brain_btn_test_health">Test Health</string>
+    <string name="brain_btn_start_push">Start Push Service</string>
+    <string name="brain_btn_battery_settings">Battery Settings</string>
+    <string name="brain_btn_unpair">Disconnect / Unpair</string>
+    <string name="brain_pair_success">Paired! device_id=%1$s</string>
+    <string name="brain_pair_failed">Pair failed: %1$s</string>
+    <string name="brain_push_started">Background push stream started</string>
+    <string name="brain_unpaired_feedback">Unpaired locally (offline queue &amp; state cleared)</string>
+
+    <!-- Share receiver -->
+    <string name="share_saving_toast">Saving to Better Me Brain…</string>
+    <string name="share_default_title">Shared from Android</string>
+
+    <!-- Foreground service & notifications -->
+    <string name="fg_status_connected">Connected to Brain</string>
+    <string name="fg_status_connecting">Connecting…</string>
+    <string name="fg_status_connecting_brain">Connecting to Brain…</string>
+    <string name="fg_status_not_paired">Not paired yet</string>
+    <string name="fg_status_auth_error">Device token revoked — please re-pair</string>
+    <string name="channel_connection_name">Brain Connection Status</string>
+    <string name="channel_connection_desc">Silent persistent indicator keeping Better Me push stream alive</string>
+    <string name="channel_push_name">Better Me Alerts</string>
+    <string name="channel_push_desc">High-signal proactive reminders and approval drafts from Better Me Brain</string>
+
+    <!-- Client errors -->
+    <string name="err_missing_brain_url">Missing Brain URL</string>
+    <string name="err_invalid_brain_url">Invalid Brain URL</string>
+    <string name="err_invalid_brain_url_detail">Invalid Brain URL (check scheme, host, and port)</string>
+    <string name="err_url_scheme">URL must start with http:// or https://</string>
+    <string name="err_plaintext_http">Plaintext HTTP is only allowed for private LAN / Tailscale / EasyTier hosts. Use HTTPS for public domains.</string>
+    <string name="err_invalid_pair_uri">Invalid bm://pair URI</string>
+    <string name="err_missing_pair_fields">Please provide a bm://pair URI or both Brain URL and Pair Code</string>
+    <string name="err_incomplete_pair_response">Brain returned incomplete pairing response</string>
+    <string name="err_keystore_save_failed">Failed to encrypt and save device token in Android Keystore</string>
+    <string name="err_network">Network error</string>
+    <string name="err_not_paired">Not paired</string>
+    <string name="err_token_invalid">Device token invalid or revoked — please re-pair</string>
+    <string name="err_unreachable">Unreachable</string>
+    <string name="err_pair_first">Please pair with your Brain first.</string>
 </resources>
