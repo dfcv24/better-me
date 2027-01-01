@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 from better_me.brain_api import BrainAPIServer, BrainAPIService
 from better_me.config import Config
@@ -19,7 +20,7 @@ from better_me.workspace import Workspace
 from better_me_edge.client import BrainClient, InsecureBrainURLError
 from better_me_edge.collectors.agent_logs import AgentLogsCollector
 from better_me_edge.collectors.git_docs import GitDocsCollector
-from better_me_edge.collectors.wechat_macos import WeChatMacOSEdgeCollector
+from better_me_edge.collectors.wechat_macos import WeChatEdgeCollector, WeChatMacOSEdgeCollector
 from better_me_edge.config import EdgeConfig
 from better_me_edge.queue import EdgeStore
 from better_me_edge.runner import EdgeRunner
@@ -383,6 +384,67 @@ class TestEdgeFoundationAndCollectors(unittest.TestCase):
         self.assertIn("[REDACTED_CONN_URI]", msgs[0]["text"])
         self.assertNotIn("secret123", msgs[0]["text"])
         self.assertTrue(msgs[1]["is_self"])
+
+    def test_wechat_windows_4x_edge_collector_crlf_and_exe_discovery(self) -> None:
+        win_cfg = EdgeConfig.load(self.root / "edge_win")
+        win_cfg.platform_name = "windows"
+        win_cfg.enable_wechat = True
+        self.assertIn("wechat", win_cfg.enabled_capabilities())
+
+        fake_bin_dir = self.root / "fake_home" / ".local" / "bin"
+        fake_bin_dir.mkdir(parents=True)
+        fake_exe = fake_bin_dir / "chatvault-mcp.exe"
+        fake_exe.write_text("", encoding="utf-8")
+
+        def win_runner(args: list[str], _timeout: int) -> tuple[int, str, str]:
+            if "info" in args:
+                return (
+                    0,
+                    "Active WXID: wxid_win_a1b2\r\nKeys File: C:\\Users\\Alex\\.chatvault\\keys.json (exists: True)\r\n",
+                    "",
+                )
+            if "sync" in args:
+                return 0, "ok\r\n", ""
+            if "timeline" in args:
+                return (
+                    0,
+                    json.dumps(
+                        {
+                            "messages": [
+                                {
+                                    "server_id": "9901",
+                                    "create_time": int(datetime.now(timezone.utc).timestamp()) - 30,
+                                    "session": "wxid_alice",
+                                    "session_display_name": "Alice",
+                                    "sender_wxid": "wxid_alice",
+                                    "sender_name": "Alice",
+                                    "content": "Windows 微信 4.x 测试消息",
+                                }
+                            ],
+                            "has_more": False,
+                        },
+                        ensure_ascii=False,
+                    ),
+                    "",
+                )
+            if "crm" in args:
+                return 0, json.dumps({"contacts": [{"username": "wxid_alice", "display_name": "Alice", "remark": "产品"}]}, ensure_ascii=False), ""
+            return 0, "{}", ""
+
+        wx = WeChatEdgeCollector(win_cfg, self.store, cmd_runner=win_runner)
+        with (
+            patch("better_me_edge.collectors.wechat_macos.platform.system", return_value="Windows"),
+            patch("better_me_edge.collectors.wechat_macos.shutil.which", return_value=None),
+            patch("better_me_edge.collectors.wechat_macos.Path.home", return_value=self.root / "fake_home"),
+        ):
+            self.assertTrue(wx.is_supported_platform())
+            self.assertEqual(wx.resolve_binary(), str(fake_exe))
+            st = wx.status()
+            self.assertTrue(st["ready"])
+            self.assertEqual(st["active_wxid"], "wxid_win")
+            res = wx.collect(lookback_hours=24)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["messages_enqueued"], 1)
 
 
 class TestEndToEndEdgeToBrainLoop(unittest.TestCase):

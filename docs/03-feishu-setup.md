@@ -41,7 +41,7 @@ Better Me 通过**企业自建应用 + 用户 OAuth（`user_access_token` + `off
 2. 填入 `App ID` 与 `App Secret`（或高级用户手动写入根目录 `.env` 中的 `FEISHU_APP_ID` / `FEISHU_APP_SECRET`）并保存；
 3. 点击 **「去飞书授权 (OAuth)…」**（终端等价命令：`PYTHONPATH=src .venv/bin/python -m better_me.cli feishu auth`），本地会**按需临时监听 `127.0.0.1:8765` 回环回调**并自动打开浏览器；
 4. 飞书确认授权后，回调页面提示成功并立即关闭临时端口，菜单栏显示 **「飞书：已连接 · 你的名字」**（凭证仅保存在本地 `workspace/.state/feishu_tokens.json`，受 `.gitignore` 与代码层沙箱双重隔离，绝不进 Git、绝不暴露给 LLM）；
-5. 首次接入建议在配置向导或菜单栏启动 **「历史冷启动（默认过去 30 天）」**，由近及远分批消化历史消息并建立人物、项目与记忆底盘（自动还原真实姓名、`@` 提及、引用回复，并调用本地 Apple Vision OCR 识别截图）；
+5. 首次接入建议在配置向导或菜单栏启动 **「历史冷启动（默认过去 30 天）」**，由近及远分批消化历史消息并建立人物、项目与记忆底盘（自动还原真实姓名、`@` 提及与引用回复）；
 6. 之后直接在飞书里给 Better Me 机器人发私聊消息即可**秒级双向对话**（支持长连接自动重连或 3 秒轮询双模式，绝不被后台同步或冷启动阻塞）。
 
 > **服务托管提醒**：后台常驻服务统一由 macOS `launchd` 托管，变更配置或更新代码后请通过菜单栏「重启后台服务」或 `PYTHONPATH=src .venv/bin/python -m better_me.cli service restart` 重启，避免手工在前台另起 `cli daemon` 导致端口抢占或飞书消息重复回复。

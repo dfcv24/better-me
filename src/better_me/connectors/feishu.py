@@ -24,7 +24,6 @@ import zipfile
 from better_me.chat_policy import ChatPolicyStore, route_group_messages
 from better_me.config import Config
 from better_me.ingest import ingest_text
-from better_me.ocr import ocr_image_bytes
 from better_me.workspace import OutboxItem, Workspace, atomic_write_text
 
 
@@ -252,14 +251,6 @@ def _default_http_bytes(url: str, headers: dict[str, str]) -> bytes:
     req = urllib.request.Request(url, headers=headers, method="GET")
     with urllib.request.urlopen(req, timeout=25) as resp:
         return resp.read(5_000_000)
-
-
-def _extract_image_key(raw_content: str) -> str:
-    try:
-        obj = json.loads(raw_content) if raw_content else {}
-        return str(obj.get("image_key", "")).strip()
-    except json.JSONDecodeError:
-        return ""
 
 
 def _extract_file_info(raw_content: str) -> tuple[str, str]:
@@ -546,13 +537,11 @@ class FeishuConnector:
         *,
         http_fn: HttpCallable | None = None,
         bytes_http_fn: BytesHttpCallable | None = None,
-        ocr_fn: Callable[[bytes], str] | None = None,
     ) -> None:
         self.workspace = workspace
         self.config = config
         self._http: HttpCallable = http_fn or _default_http_json
         self._http_bytes: BytesHttpCallable = bytes_http_fn or _default_http_bytes
-        self._ocr_fn = ocr_fn
         self.on_inbox_event: Callable[[], None] | None = None
         self._tenant_token: str = ""
         self._tenant_expires_at: float = 0.0
@@ -1371,15 +1360,6 @@ class FeishuConnector:
                 continue
         return b""
 
-    def _ocr_message_image(self, message_id: str, image_key: str, *, token: str) -> str:
-        """Download a Feishu image attachment and run local Apple Vision OCR."""
-        raw_bytes = self._download_message_resource(message_id, image_key, resource_type="image", token=token)
-        if not raw_bytes:
-            return ""
-        if self._ocr_fn is not None:
-            return self._ocr_fn(raw_bytes)
-        return ocr_image_bytes(raw_bytes, cache_dir=self.state_dir)
-
     def _extract_message_file(self, message_id: str, file_key: str, file_name: str, *, token: str) -> str:
         """Download a Feishu file attachment (e.g. .md/.txt/.docx/.zip) and extract readable text safely."""
         raw_bytes = self._download_message_resource(message_id, file_key, resource_type="file", token=token)
@@ -1401,10 +1381,9 @@ class FeishuConnector:
         cursor_floor: int = 0,
         cursor_floor_ms: int = 0,
         seen_message_ids: set[str] | None = None,
-        max_ocr_images: int = 8,
         max_file_downloads: int = 5,
     ) -> tuple[list[str], int, int, int, int, list[str]]:
-        """Format Feishu message items with real names, @mentions, reply quotes, local OCR, and file extraction.
+        """Format Feishu message items with real names, @mentions, reply quotes, and file extraction.
 
         Uses millisecond cursor + message_id dedup so same-second messages are never skipped.
         Returns (lines, max_ts_sec, max_ts_ms, my_message_count, mentioned_me_count, included_msg_ids).
@@ -1420,7 +1399,6 @@ class FeishuConnector:
         max_ms = floor_ms
         my_message_count = 0
         mentioned_me_count = 0
-        ocr_used = 0
         files_used = 0
 
         for msg in items:
@@ -1458,15 +1436,7 @@ class FeishuConnector:
             msg_type = str(msg.get("msg_type", "text"))
             raw_body = str((msg.get("body") or {}).get("content", ""))
 
-            if msg_type == "image" and ocr_used < max_ocr_images:
-                img_key = _extract_image_key(raw_body)
-                ocr_txt = self._ocr_message_image(msg_id, img_key, token=token)
-                ocr_used += 1
-                if ocr_txt:
-                    text = f"[图片截图OCR] {ocr_txt}"
-                else:
-                    text = f"[image] {img_key}"
-            elif msg_type == "file" and files_used < max_file_downloads:
+            if msg_type == "file" and files_used < max_file_downloads:
                 file_key, file_name = _extract_file_info(raw_body)
                 file_txt = self._extract_message_file(msg_id, file_key, file_name, token=token)
                 files_used += 1
@@ -2691,11 +2661,7 @@ class FeishuConnector:
 
             msg_type = str(msg.get("msg_type", "text"))
             raw_body = str((msg.get("body") or {}).get("content", ""))
-            if msg_type == "image":
-                img_key = _extract_image_key(raw_body)
-                ocr_txt = self._ocr_message_image(msg_id, img_key, token=tenant_token)
-                text = f"[图片截图OCR] {ocr_txt}" if ocr_txt else f"[image] {img_key}"
-            elif msg_type == "file":
+            if msg_type == "file":
                 file_key, file_name = _extract_file_info(raw_body)
                 file_txt = self._extract_message_file(msg_id, file_key, file_name, token=tenant_token)
                 text = file_txt or _extract_message_text(msg_type, raw_body)
@@ -2873,7 +2839,7 @@ class FeishuConnector:
                     mitems = mdata.get("items") or []
                     if mitems:
                         lines, _, _, _, _, _ = self._format_messages_list(
-                            mitems, token=token, my_open_id=my_open_id, user_names=user_names, max_ocr_images=0
+                            mitems, token=token, my_open_id=my_open_id, user_names=user_names
                         )
                         hits.append(
                             {
@@ -3017,7 +2983,7 @@ class FeishuConnector:
             sort_type="ByCreateTimeDesc",
         )
         lines, _, _, _, _, _ = self._format_messages_list(
-            items, token=token, my_open_id=my_open_id, user_names=user_names, max_ocr_images=4
+            items, token=token, my_open_id=my_open_id, user_names=user_names
         )
         self.update_sync_state(lambda st: st.setdefault("user_names", {}).update(user_names))
         return {"ok": True, "chat_id": chat_id, "count": len(lines), "messages": "\n".join(lines[-limit:])}
@@ -3164,19 +3130,7 @@ class FeishuConnector:
 
             msg_type = str(msg.get("message_type") or msg.get("msg_type") or "text")
             raw_body = str(msg.get("content", ""))
-            if msg_type == "image":
-                img_key = _extract_image_key(raw_body)
-                ocr_txt = ""
-                if img_key:
-                    try:
-                        if self.uses_relay():
-                            ocr_txt = self._ocr_relay_dm_image(msg_id, img_key)
-                        else:
-                            ocr_txt = self._ocr_message_image(msg_id, img_key, token=self.get_tenant_token())
-                    except Exception:  # noqa: BLE001
-                        ocr_txt = ""
-                text = f"[图片截图OCR] {ocr_txt}" if ocr_txt else f"[image] {img_key}"
-            elif msg_type == "file" and not self.uses_relay():
+            if msg_type == "file" and not self.uses_relay():
                 file_key, file_name = _extract_file_info(raw_body)
                 file_txt = ""
                 if file_key:
@@ -3210,17 +3164,6 @@ class FeishuConnector:
             "create_sec": create_sec,
             "timestamp": datetime.fromtimestamp(create_sec, tz=timezone.utc).astimezone().isoformat(timespec="seconds"),
         }
-
-    def _ocr_relay_dm_image(self, message_id: str, image_key: str) -> str:
-        user_token = self.get_valid_user_token()
-        qs = urllib.parse.urlencode({"message_id": message_id, "image_key": image_key})
-        url = f"{self.config.feishu_relay_url}/api/dm/image?{qs}"
-        raw_bytes = self._http_bytes(url, self._relay_headers(user_token))
-        if not raw_bytes:
-            return ""
-        if self._ocr_fn is not None:
-            return self._ocr_fn(raw_bytes)
-        return ocr_image_bytes(raw_bytes, cache_dir=self.state_dir)
 
     def handle_ws_minute_event(self, event_payload: dict[str, Any]) -> dict[str, Any] | None:
         """Handle a `minutes.minute.generated_v1` push event by queueing and ingesting the recording."""

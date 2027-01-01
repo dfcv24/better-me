@@ -104,7 +104,7 @@ If you manage your domain on Cloudflare DNS and don't want to open ports 80/443:
 
 ## 5. Native Service Installation (No Docker)
 
-Ideal for **Home Mac mini** (uses macOS `launchd` + Apple Vision OCR) or bare-metal **Ubuntu** (uses `systemd --user` + RapidOCR):
+Ideal for **Home Mac mini** (uses macOS `launchd`) or bare-metal **Ubuntu** (uses `systemd --user`):
 
 ```bash
 bash deploy/install-brain.sh --native

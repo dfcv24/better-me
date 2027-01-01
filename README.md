@@ -150,10 +150,9 @@ Available strictly read-only tools:
 
 | Area | What's Included |
 |---|---|
-| **Edge Collectors** | Antigravity, Codex & Claude Code (95% noise stripping + lid-close-safe SQLite idle-window aggregation), whitelist Git commit & `docs/*.md` summaries (never uploads source code), macOS WeChat 4.x read-only (`chatvault-mcp`), plus [examples/custom_collector.py](examples/custom_collector.py) for any custom source |
+| **Edge Collectors** | Antigravity, Codex & Claude Code (95% noise stripping + lid-close-safe SQLite idle-window aggregation), whitelist Git commit & `docs/*.md` summaries (never uploads source code), macOS & Windows WeChat 4.x read-only (`chatvault-mcp`), plus [examples/custom_collector.py](examples/custom_collector.py) for any custom source |
 | **Brain Delivery** | **Official Edge native desktop push** (outbound SSE + `Last-Event-ID` replay + multi-device auto-dismiss) + optional **Telegram Bot** (two-way chat & inline approval buttons), **Feishu/Lark**, **Bark**, **ntfy**, and generic **Webhook** with `edge_only` / `edge_then_fallback` / `always_external` routing |
 | **Hard Security Gates** | Per-device SHA-256 hashed tokens (`bme_live_*`), dual-stage secret redaction (Edge off-device + Brain cloud LLM), `sensitivity: local_only` hard block, strict path write sandbox, Zip-Slip-proof `.bm-bundle` migration, and hard interception of all external actions into approval drafts |
-| **Cross-Platform OCR** | Apple Vision OCR on native macOS; local CPU RapidOCR (ONNX) on Linux & Docker |
 | **Evaluation** | Chronological blind replay without human prompts: `better-me replay examples/sample_replay.jsonl` |
 
 ---

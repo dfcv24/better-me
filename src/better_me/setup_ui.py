@@ -31,7 +31,6 @@ from better_me.bundle import BundleSecurityError, import_workspace_bundle
 from better_me.config import Config
 from better_me.connectors.feishu import FeishuConnector
 from better_me.llm import create_llm_client
-from better_me.ocr import detect_ocr_backend
 from better_me.qr import encode_qr_svg_path
 from better_me.workspace import Workspace, atomic_write_text, utc_now_iso
 from better_me_protocol.redact import redact_secrets
@@ -431,7 +430,6 @@ class SetupController:
             "candidate_urls": _detect_candidate_brain_urls(self.listen_port, request_host),
             "devices": self.registry.list_devices(),
             "status": {
-                "ocr_backend": detect_ocr_backend(),
                 "inbox_pending": len(self.workspace.list_inbox()),
                 "outbox_pending": len(self.workspace.list_outbox(status="pending")),
                 "feishu_ready": feishu.is_ready(),
@@ -1078,7 +1076,7 @@ async function loadState() {
     if (!document.getElementById("wizBrainUrlInput").value) document.getElementById("wizBrainUrlInput").value = u;
   }
   const st = r.data.status || {};
-  document.getElementById("statusPills").innerHTML = `<span class="pill ok">OCR: ${esc(st.ocr_backend)}</span> <span class="pill">inbox: ${esc(st.inbox_pending)}</span>`;
+  document.getElementById("statusPills").innerHTML = `<span class="pill">inbox: ${esc(st.inbox_pending)}</span> <span class="pill">outbox: ${esc(st.outbox_pending)}</span>`;
   const s = r.data.settings || {};
   for (const k of Object.keys(s)) {
     const el = document.getElementById("cfg_" + k);

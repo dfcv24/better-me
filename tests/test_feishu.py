@@ -276,7 +276,7 @@ class TestFeishuConnector(unittest.TestCase):
         self.assertIn("集团采购", all_inbox_text)
         self.assertNotIn("自己发出的消息应被忽略", all_inbox_text)
 
-    def test_mentions_reply_quotes_image_ocr_and_pa_investigation_tools(self) -> None:
+    def test_mentions_reply_quotes_image_placeholder_and_pa_investigation_tools(self) -> None:
         now_sec = int(time.time())
 
         def fake_http(method: str, url: str, headers: dict[str, str], payload: dict | None) -> dict:
@@ -321,7 +321,6 @@ class TestFeishuConnector(unittest.TestCase):
             self.cfg,
             http_fn=fake_http,
             bytes_http_fn=lambda url, hdrs: b"fake-png-bytes",
-            ocr_fn=lambda raw: "HTTP 200 小风车回调验签成功 入账 10000 元",
         )
         conn.save_tokens(
             {
@@ -339,7 +338,7 @@ class TestFeishuConnector(unittest.TestCase):
         self.assertIn("客观参与事实：共 2 条消息，我发言 0 条，提及 @我 1 次", ingested_text)
         self.assertIn("**小李**: 小风车还调不通 @我", ingested_text)
         self.assertIn("（回复 小李「小风车还调不通 @我」）", ingested_text)
-        self.assertIn("[图片截图OCR] HTTP 200 小风车回调验签成功 入账 10000 元", ingested_text)
+        self.assertIn("[image] img_err_001", ingested_text)
 
         doc_res = conn.read_doc_for_pa("https://myorg.feishu.cn/wiki/WikNode123")
         self.assertTrue(doc_res["ok"])

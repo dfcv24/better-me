@@ -2,7 +2,6 @@
 ARG BASE_IMAGE=python:3.12-slim
 FROM ${BASE_IMAGE}
 
-ARG INSTALL_OCR=true
 ARG INSTALL_FEISHU=true
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -17,9 +16,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       git \
       ca-certificates \
       gosu \
-      libgl1 \
-      libgomp1 \
-      libglib2.0-0 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
@@ -30,8 +26,7 @@ COPY deploy/entrypoint.sh /usr/local/bin/better-me-entrypoint.sh
 RUN chmod +x /usr/local/bin/better-me-entrypoint.sh
 
 RUN pip install --no-cache-dir . \
-    && if [ "$INSTALL_FEISHU" = "true" ]; then pip install --no-cache-dir "lark-oapi>=1.4"; fi \
-    && if [ "$INSTALL_OCR" = "true" ]; then pip install --no-cache-dir "rapidocr-onnxruntime>=1.3"; fi
+    && if [ "$INSTALL_FEISHU" = "true" ]; then pip install --no-cache-dir "lark-oapi>=1.4"; fi
 
 VOLUME ["/workspace"]
 EXPOSE 8790

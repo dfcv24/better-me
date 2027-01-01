@@ -107,7 +107,7 @@ class EdgeConfig:
             caps.extend(["agent:antigravity", "agent:codex", "agent:claude_code"])
         if self.enable_git_docs:
             caps.append("git")
-        if self.enable_wechat and self.platform_name == "macos":
+        if self.enable_wechat and self.platform_name in ("macos", "windows", "linux"):
             caps.append("wechat")
         if self.enable_notifications:
             caps.append("notify:desktop")
@@ -210,7 +210,7 @@ class EdgeConfig:
                 edge_home=home,
                 client_fingerprint=str(uuid.uuid4()),
                 device_name=socket.gethostname() or f"better-me-edge-{_detect_platform()}",
-                enable_wechat=(_detect_platform() == "macos"),
+                enable_wechat=(_detect_platform() in ("macos", "windows")),
             )
             return cfg
         try:
@@ -241,7 +241,7 @@ class EdgeConfig:
             allow_insecure_public_http=bool(raw.get("allow_insecure_public_http", False)),
             enable_agent_logs=bool(raw.get("enable_agent_logs", True)),
             enable_git_docs=bool(raw.get("enable_git_docs", True)),
-            enable_wechat=bool(raw.get("enable_wechat", _detect_platform() == "macos")),
+            enable_wechat=bool(raw.get("enable_wechat", _detect_platform() in ("macos", "windows"))),
             enable_notifications=bool(raw.get("enable_notifications", True)),
             wechat_chatvault_bin=str(raw.get("wechat_chatvault_bin") or "").strip(),
             wechat_chatvault_config=str(raw.get("wechat_chatvault_config") or "").strip(),

@@ -1,6 +1,6 @@
-"""macOS WeChat 4.x read-only Edge collector backed by `chatvault-mcp` CLI.
+"""Cross-platform WeChat 4.x read-only Edge collector (macOS & Windows) backed by `chatvault-mcp` CLI.
 
-Zero Brain/Workspace dependency: extracts structured messages & contacts from local WeChat DB,
+Zero Brain/Workspace dependency: extracts structured messages & contacts from local WeChat 4.x DB,
 redacts secrets off-device, and pushes standard Protocol v1 payloads into the Edge SQLite queue.
 All chat-policy routing & PeopleGraph merging happen strictly on the Brain side.
 """
@@ -11,11 +11,13 @@ from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import platform
 import re
 import shutil
 import subprocess
+import sys
 from typing import Any, Callable
 
 from better_me_edge.config import EdgeConfig
@@ -104,8 +106,12 @@ def _ts_to_iso(epoch: int) -> str:
     return datetime.fromtimestamp(epoch, tz=timezone.utc).astimezone().isoformat(timespec="seconds")
 
 
-class WeChatMacOSEdgeCollector:
-    """Strictly read-only macOS WeChat 4.x collector pushing Protocol v1 batches into EdgeStore."""
+_SUPPORTED_WECHAT_PLATFORMS = {"Darwin", "Windows", "Linux"}
+_CHATVAULT_INSTALL_HINT = "chatvault-mcp not installed (install via: uv tool install popcornnn-chatvault-mcp)"
+
+
+class WeChatEdgeCollector:
+    """Strictly read-only cross-platform WeChat 4.x collector (macOS & Windows) pushing Protocol v1 batches into EdgeStore."""
 
     def __init__(
         self,
@@ -120,21 +126,43 @@ class WeChatMacOSEdgeCollector:
         self._run: CmdRunner = cmd_runner or _default_cmd_runner
 
     def is_supported_platform(self) -> bool:
-        return self._custom_runner or platform.system() == "Darwin"
+        return self._custom_runner or platform.system() in _SUPPORTED_WECHAT_PLATFORMS
 
     def resolve_binary(self) -> str:
         configured = (self.config.wechat_chatvault_bin or "").strip()
         if configured:
             p = Path(configured).expanduser()
             return str(p) if p.is_file() else (shutil.which(configured) or "")
-        found = shutil.which("chatvault-mcp")
-        if found:
-            return found
-        for cand in (
-            Path.home() / ".local" / "bin" / "chatvault-mcp",
-            Path("/opt/homebrew/bin/chatvault-mcp"),
-            Path("/usr/local/bin/chatvault-mcp"),
-        ):
+
+        is_win = platform.system() == "Windows"
+        for name in (("chatvault-mcp.exe", "chatvault-mcp") if is_win else ("chatvault-mcp",)):
+            found = shutil.which(name)
+            if found:
+                return found
+
+        exe_name = "chatvault-mcp.exe" if is_win else "chatvault-mcp"
+        candidates: list[Path] = []
+        if sys.executable:
+            py_dir = Path(sys.executable).resolve().parent
+            candidates.append(py_dir / exe_name)
+        if is_win:
+            candidates.append(Path.home() / ".local" / "bin" / "chatvault-mcp.exe")
+            candidates.append(Path.home() / "scoop" / "shims" / "chatvault-mcp.exe")
+            local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+            if local_app_data:
+                candidates.append(Path(local_app_data) / "Programs" / "chatvault-mcp" / "chatvault-mcp.exe")
+            app_data = os.environ.get("APPDATA", "").strip()
+            if app_data:
+                candidates.append(Path(app_data) / "Python" / "Scripts" / "chatvault-mcp.exe")
+        else:
+            candidates.extend(
+                [
+                    Path.home() / ".local" / "bin" / "chatvault-mcp",
+                    Path("/opt/homebrew/bin/chatvault-mcp"),
+                    Path("/usr/local/bin/chatvault-mcp"),
+                ]
+            )
+        for cand in candidates:
             if cand.is_file():
                 return str(cand)
         return ""
@@ -144,7 +172,7 @@ class WeChatMacOSEdgeCollector:
         if not bin_path and self._custom_runner:
             bin_path = "chatvault-mcp"
         if not bin_path:
-            raise RuntimeError("chatvault-mcp binary not found")
+            raise RuntimeError(_CHATVAULT_INSTALL_HINT)
         cmd = [bin_path]
         if self.config.wechat_chatvault_config:
             cmd.extend(["-c", str(Path(self.config.wechat_chatvault_config).expanduser())])
@@ -159,7 +187,8 @@ class WeChatMacOSEdgeCollector:
             return None
         if rc != 0:
             return None
-        m = _INFO_ACTIVE_WXID_RE.search(out or "")
+        norm_out = (out or "").replace("\r\n", "\n")
+        m = _INFO_ACTIVE_WXID_RE.search(norm_out)
         if not m:
             return None
         raw_wxid = m.group(1).strip()
@@ -176,19 +205,20 @@ class WeChatMacOSEdgeCollector:
 
     def status(self) -> dict[str, Any]:
         if not self.is_supported_platform():
-            return {"enabled": False, "supported": False, "ready": False, "reason": "macOS only"}
+            return {"enabled": False, "supported": False, "ready": False, "reason": f"Unsupported OS: {platform.system()}"}
         bin_path = self.resolve_binary() or ("chatvault-mcp" if self._custom_runner else "")
         if not bin_path:
-            return {"enabled": self.config.enable_wechat, "supported": True, "ready": False, "reason": "chatvault-mcp not installed"}
+            return {"enabled": self.config.enable_wechat, "supported": True, "ready": False, "reason": _CHATVAULT_INSTALL_HINT}
         try:
             rc, out, err = self._run([*self._base_cmd(), "info"], 20)
         except Exception as exc:  # noqa: BLE001
             return {"enabled": self.config.enable_wechat, "supported": True, "ready": False, "reason": str(exc)[:160]}
         if rc != 0:
             return {"enabled": self.config.enable_wechat, "supported": True, "ready": False, "reason": (err or out)[:160]}
-        keys_m = _INFO_KEYS_EXISTS_RE.search(out or "")
+        norm_out = (out or "").replace("\r\n", "\n")
+        keys_m = _INFO_KEYS_EXISTS_RE.search(norm_out)
         keys_ok = bool(keys_m and keys_m.group(2) == "True")
-        wxid_m = _INFO_ACTIVE_WXID_RE.search(out or "")
+        wxid_m = _INFO_ACTIVE_WXID_RE.search(norm_out)
         wxid = _strip_wechat_dir_suffix(wxid_m.group(1).strip()) if wxid_m else ""
         return {
             "enabled": self.config.enable_wechat,
@@ -548,3 +578,7 @@ class WeChatMacOSEdgeCollector:
             "messages_enqueued": messages_enqueued,
             "contacts_count": len(contacts_seen),
         }
+
+
+# Backwards-compatible alias for existing imports
+WeChatMacOSEdgeCollector = WeChatEdgeCollector

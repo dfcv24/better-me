@@ -48,12 +48,12 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     proj_sub.add_parser("list", help="List configured project rules.")
 
-    p_wx = sub.add_parser("wechat", help="macOS WeChat read-only Edge commands.")
+    p_wx = sub.add_parser("wechat", help="WeChat 4.x read-only Edge commands (macOS & Windows).")
     wx_sub = p_wx.add_subparsers(dest="wechat_cmd", required=True)
     p_wx_boot = wx_sub.add_parser("bootstrap", help="Historical backfill of past N days of WeChat chats to Brain.")
     p_wx_boot.add_argument("--days", type=int, default=30)
-    wx_sub.add_parser("enable", help="Enable WeChat macOS Edge collector.")
-    wx_sub.add_parser("disable", help="Disable WeChat macOS Edge collector.")
+    wx_sub.add_parser("enable", help="Enable WeChat 4.x Edge collector.")
+    wx_sub.add_parser("disable", help="Disable WeChat 4.x Edge collector.")
 
     p_chat = sub.add_parser("chat", help="Send a quick message to Better Me Brain.")
     p_chat.add_argument("message", help="Message text to send to Brain.")

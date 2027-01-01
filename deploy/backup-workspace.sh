@@ -65,7 +65,6 @@ fi
 echo "[backup] Backing up ${WORKSPACE_DIR}..."
 restic backup "${WORKSPACE_DIR}" \
   --exclude "**/.state/logs/*" \
-  --exclude "**/.state/ocr_models/*" \
   --exclude "**/.state/*.lock" \
   --exclude "**/*.db-wal" \
   --exclude "**/*.db-shm" \

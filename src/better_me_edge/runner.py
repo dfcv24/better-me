@@ -11,7 +11,7 @@ from typing import Any, Callable
 from better_me_edge.client import BrainClient, send_desktop_notification
 from better_me_edge.collectors.agent_logs import AgentLogsCollector
 from better_me_edge.collectors.git_docs import GitDocsCollector
-from better_me_edge.collectors.wechat_macos import WeChatMacOSEdgeCollector
+from better_me_edge.collectors.wechat_macos import WeChatEdgeCollector
 from better_me_edge.config import EdgeConfig
 from better_me_edge.queue import EdgeStore
 from better_me_protocol.redact import redact_secrets
@@ -59,7 +59,7 @@ class EdgeRunner:
         client: BrainClient | None = None,
         agent_collector: AgentLogsCollector | None = None,
         git_collector: GitDocsCollector | None = None,
-        wechat_collector: WeChatMacOSEdgeCollector | None = None,
+        wechat_collector: WeChatEdgeCollector | None = None,
         notifier: Callable[[str, str], bool] = send_desktop_notification,
     ) -> None:
         self.config = config
@@ -67,7 +67,7 @@ class EdgeRunner:
         self.client = client or BrainClient(config)
         self.agent_collector = agent_collector or AgentLogsCollector(config, self.store)
         self.git_collector = git_collector or GitDocsCollector(config, self.store)
-        self.wechat_collector = wechat_collector or WeChatMacOSEdgeCollector(config, self.store)
+        self.wechat_collector = wechat_collector or WeChatEdgeCollector(config, self.store)
         self.notifier = notifier
         self.pocket_count: int = 0
         self.last_auth_error: str = ""

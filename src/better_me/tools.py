@@ -491,7 +491,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "read_feishu_chat",
-        "description": "Read recent messages from a specific Feishu chat_id (with real names, @mentions, reply quotes, and screenshot OCR).",
+        "description": "Read recent messages from a specific Feishu chat_id (with real names, @mentions, and reply quotes).",
         "parameters": {
             "type": "object",
             "properties": {

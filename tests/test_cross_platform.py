@@ -1,4 +1,4 @@
-"""Tests for cross-platform Brain features: Linux systemd --user, RapidOCR fallback, voice IM isolation, and tool gating."""
+"""Tests for cross-platform Brain features: Linux systemd --user, voice IM isolation, and tool gating."""
 
 from __future__ import annotations
 
@@ -11,7 +11,6 @@ from unittest.mock import patch
 from better_me.config import Config
 from better_me.engine import BetterMeEngine
 from better_me.ingest import ingest_text
-from better_me.ocr import ocr_image_bytes
 from better_me.service import (
     build_service_plist,
     build_systemd_unit,
@@ -116,7 +115,7 @@ class TestLinuxSystemdService(unittest.TestCase):
         self.assertIn("8790", plist["ProgramArguments"])
 
 
-class TestLinuxOCRAndVoiceIsolation(unittest.TestCase):
+class TestVoiceIsolationAndToolGating(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.ws = Workspace(Path(self._tmp.name) / "ws")
@@ -124,24 +123,6 @@ class TestLinuxOCRAndVoiceIsolation(unittest.TestCase):
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
-
-    def test_linux_ocr_uses_rapidocr_when_available_and_degrades_cleanly(self) -> None:
-        def fake_engine(_path: str):
-            return [([[0, 0]], "报错：连接超时", 0.99), ([[0, 10]], "HTTP 502", 0.98)], 0.1
-
-        with (
-            patch("better_me.ocr.platform.system", return_value="Linux"),
-            patch("better_me.ocr._get_rapid_ocr_engine", return_value=fake_engine),
-        ):
-            txt = ocr_image_bytes(b"\x89PNGfake", cache_dir=self.ws.root / ".state")
-            self.assertEqual(txt, "报错：连接超时 | HTTP 502")
-
-        with (
-            patch("better_me.ocr.platform.system", return_value="Linux"),
-            patch("better_me.ocr._get_rapid_ocr_engine", return_value=None),
-        ):
-            txt = ocr_image_bytes(b"\x89PNGfake", cache_dir=self.ws.root / ".state")
-            self.assertEqual(txt, "")
 
     def test_voice_sampler_excludes_agent_and_git_sources(self) -> None:
         # Ingest coding agent logs and git activity with "- [10:00] **我**: ..." lines
