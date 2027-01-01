@@ -13,13 +13,15 @@ import json
 from pathlib import Path
 import secrets
 import threading
-from typing import Any
+import time
+from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 
 from better_me_edge import __version__ as EDGE_VERSION
 from better_me_edge.client import BrainClientError
 from better_me_edge.config import EdgeConfig
 from better_me_edge.runner import EdgeRunner
+from better_me_edge.updater import RuntimeUpdateError
 
 
 EDGE_UI_HTML = """<!DOCTYPE html>
@@ -131,9 +133,15 @@ const I18N = {
     upd_checking: "Checking for updates...",
     upd_latest: (v, src) => `Already up to date (v${v}) · via ${src}`,
     upd_avail: (cur, latest, src) => `New version v${latest} available (current v${cur}) · via ${src}`,
+    upd_hot_btn: "One-Click Update & Restart",
+    upd_hot_busy: "Downloading & verifying SHA-256...",
+    upd_hot_done: (v) => `Updated to v${v}! Restarting Edge in place (permissions & config preserved)...`,
+    upd_hot_reloaded: (v) => `Successfully upgraded to v${v}!`,
+    upd_hot_manual_restart: (v) => `Installed v${v}! Restart Better Me Edge to activate.`,
     upd_dl_asset: (name) => `Download ${name}`,
     upd_view_rel: "View Release Page",
     upd_err: (e) => `Update check failed: ${e}`,
+    upd_apply_err: (e) => `Hot update failed: ${e}`,
     src_github: "GitHub", src_brain: "Brain Proxy"
   },
   zh: {
@@ -162,9 +170,15 @@ const I18N = {
     upd_checking: "正在检查更新…",
     upd_latest: (v, src) => `已是最新版本（v${v}）· 来源：${src}`,
     upd_avail: (cur, latest, src) => `发现新版本 v${latest}（当前 v${cur}）· 来源：${src}`,
-    upd_dl_asset: (name) => `下载安装包 (${name})`,
+    upd_hot_btn: "一键热更新并重启（保留权限与配置）",
+    upd_hot_busy: "正在下载并校验 SHA-256…",
+    upd_hot_done: (v) => `已更新至 v${v}！正在原地重启（权限与配置全部保留）…`,
+    upd_hot_reloaded: (v) => `已成功热更新至 v${v}！`,
+    upd_hot_manual_restart: (v) => `已安装 v${v}，请手动重启 Better Me Edge 生效。`,
+    upd_dl_asset: (name) => `下载完整安装包 (${name})`,
     upd_view_rel: "查看发布页",
     upd_err: (e) => `检查更新失败：${e}`,
+    upd_apply_err: (e) => `热更新失败：${e}`,
     src_github: "GitHub 直连", src_brain: "Brain 代理"
   }
 };
@@ -209,8 +223,21 @@ function renderUpdateBox() {
     box.innerHTML = `<span style="color:var(--muted)">${esc(t("upd_checking"))}</span>`;
     return;
   }
+  if (LAST_UPDATE.applying) {
+    box.innerHTML = `<span style="color:var(--accent)">${esc(t("upd_hot_busy"))}</span>`;
+    return;
+  }
+  if (LAST_UPDATE.applied) {
+    const v = LAST_UPDATE.version || "";
+    const msg = LAST_UPDATE.reloaded
+      ? t("upd_hot_reloaded")(v)
+      : (LAST_UPDATE.restarting ? t("upd_hot_done")(v) : t("upd_hot_manual_restart")(v));
+    box.innerHTML = `<div style="color:var(--ok);font-weight:600">${esc(msg)}</div>`;
+    return;
+  }
   if (!LAST_UPDATE.ok) {
-    box.innerHTML = `<span style="color:var(--danger)">${esc(t("upd_err")(LAST_UPDATE.error || t("failed")))}</span>`;
+    const fmt = LAST_UPDATE.isApplyErr ? t("upd_apply_err") : t("upd_err");
+    box.innerHTML = `<span style="color:var(--danger)">${esc(fmt(LAST_UPDATE.error || t("failed")))}</span>`;
     return;
   }
   const d = LAST_UPDATE.data;
@@ -220,8 +247,12 @@ function renderUpdateBox() {
     return;
   }
   let links = "";
+  if (d.can_hot_update) {
+    links += `<button style="margin:4px 8px 0 0;padding:5px 12px;font-size:12px;" onclick="applyHotUpdate()">${esc(t("upd_hot_btn"))}</button>`;
+  }
   if (d.asset && isSafeGithubUrl(d.asset.url)) {
-    links += `<a class="btn-link" href="${esc(d.asset.url)}" target="_blank" rel="noopener noreferrer">${esc(t("upd_dl_asset")(d.asset.name || d.tag_name))}</a>`;
+    const cls = d.can_hot_update ? "btn-link sec" : "btn-link";
+    links += `<a class="${cls}" href="${esc(d.asset.url)}" target="_blank" rel="noopener noreferrer">${esc(t("upd_dl_asset")(d.asset.name || d.tag_name))}</a>`;
   }
   if (isSafeGithubUrl(d.html_url)) {
     links += `<a class="btn-link sec" href="${esc(d.html_url)}" target="_blank" rel="noopener noreferrer">${esc(t("upd_view_rel"))}</a>`;
@@ -269,6 +300,40 @@ async function checkUpdate() {
   }
   renderUpdateBox();
 }
+async function applyHotUpdate() {
+  const btn = document.getElementById("updateBtn");
+  btn.disabled = true;
+  LAST_UPDATE = { applying: true };
+  renderUpdateBox();
+  const r = await api("/api/apply-update", "POST", { force_refresh: true });
+  btn.disabled = false;
+  if (!r.ok || !r.data.ok) {
+    LAST_UPDATE = { ok: false, isApplyErr: true, error: (r.data && r.data.error) || t("failed") };
+    renderUpdateBox();
+    return;
+  }
+  const targetVer = r.data.version || r.data.latest_version || "";
+  LAST_UPDATE = { applied: true, version: targetVer, restarting: !!r.data.restarting, reloaded: false };
+  renderUpdateBox();
+  if (r.data.restarting) {
+    let tries = 0;
+    const timer = setInterval(async () => {
+      tries += 1;
+      try {
+        const st = await api("/api/status");
+        if (st.ok && st.data && st.data.edge_version === targetVer) {
+          clearInterval(timer);
+          location.reload();
+          return;
+        }
+      } catch (_) {}
+      if (tries >= 20) {
+        clearInterval(timer);
+        location.reload();
+      }
+    }, 1200);
+  }
+}
 async function doPair() {
   const r = await api("/api/pair", "POST", { uri: document.getElementById("pairUri").value, device_name: document.getElementById("devName").value });
   const el = document.getElementById("pairMsg");
@@ -310,9 +375,16 @@ refresh();
 class EdgeLocalUIServer:
     """Strictly loopback-only (127.0.0.1) local web control plane for Better Me Edge."""
 
-    def __init__(self, runner: EdgeRunner, *, port: int = 8791) -> None:
+    def __init__(
+        self,
+        runner: EdgeRunner,
+        *,
+        port: int = 8791,
+        on_restart_requested: Callable[[], None] | None = None,
+    ) -> None:
         self.runner = runner
         self.port = int(port)
+        self._on_restart_requested = on_restart_requested
         self._csrf_token = secrets.token_urlsafe(24)
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -320,6 +392,7 @@ class EdgeLocalUIServer:
     def _build_handler(self) -> type[BaseHTTPRequestHandler]:
         runner = self.runner
         csrf_token = self._csrf_token
+        on_restart = self._on_restart_requested
 
         def _is_loopback_host(host_hdr: str) -> bool:
             raw = (host_hdr or "").strip().lower()
@@ -492,12 +565,38 @@ class EdgeLocalUIServer:
                     except BrainClientError as exc:
                         self._send_json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
                     return
+                if path == "/api/apply-update":
+                    try:
+                        res = runner.client.apply_runtime_update(force_refresh=bool(body.get("force_refresh", True)))
+                    except (BrainClientError, RuntimeUpdateError, ValueError) as exc:
+                        self._send_json(HTTPStatus.BAD_GATEWAY, {"ok": False, "error": str(exc)})
+                        return
+                    will_restart = bool(res.get("updated") and on_restart is not None)
+                    payload = {**res, "restarting": will_restart}
+                    self._send_json(HTTPStatus.OK, payload)
+                    if will_restart and on_restart is not None:
+                        threading.Timer(0.35, on_restart).start()
+                    return
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
 
         return _Handler
 
     def start(self) -> tuple[str, int]:
-        httpd = ThreadingHTTPServer(("127.0.0.1", self.port), self._build_handler())
+        handler_cls = self._build_handler()
+        httpd: ThreadingHTTPServer | None = None
+        last_err: OSError | None = None
+        for _ in range(15):
+            try:
+                httpd = ThreadingHTTPServer(("127.0.0.1", self.port), handler_cls)
+                break
+            except OSError as exc:
+                last_err = exc
+                if self.port == 0:
+                    raise
+                time.sleep(0.2)
+        if httpd is None:
+            assert last_err is not None
+            raise last_err
         httpd.daemon_threads = True
         self._httpd = httpd
         t = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.25}, daemon=True, name="edge-local-ui")

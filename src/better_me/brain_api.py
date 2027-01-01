@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections import Counter, deque
 from contextlib import closing
 from datetime import datetime, timezone
+import base64
 import gzip
 import hashlib
 import hmac
@@ -19,11 +20,14 @@ import io
 import json
 from pathlib import Path
 import queue
+import re
 import secrets
 import sqlite3
 import threading
 import time
 from typing import Any, Callable
+import urllib.error
+import urllib.request
 from urllib.parse import parse_qs, urlparse
 import zlib
 
@@ -39,7 +43,7 @@ from better_me.people import PeopleGraph
 from better_me.setup_ui import SETUP_HTML, SetupController
 from better_me.workspace import OutboxItem, Workspace, atomic_write_text, utc_now_iso
 from better_me_protocol.redact import redact_secrets
-from better_me_protocol.releases import fetch_latest_github_release
+from better_me_protocol.releases import fetch_latest_github_release, get_release_repo, is_safe_release_url
 from better_me_protocol.schema import (
     DEVICE_TOKEN_PREFIX,
     MAX_DECOMPRESSED_BYTES,
@@ -862,6 +866,7 @@ class BrainAPIService:
         router: NotificationRouter | None = None,
         env_file: Path | None = None,
         release_fetcher: Callable[[], dict[str, Any]] | None = None,
+        runtime_bundle_fetcher: Callable[[str], tuple[bytes, str]] | None = None,
     ) -> None:
         self.workspace = workspace
         self.config = config
@@ -894,6 +899,9 @@ class BrainAPIService:
         self._release_cache_lock = threading.Lock()
         self._release_cache_ts: float = 0.0
         self._release_cache_data: dict[str, Any] | None = None
+        self._runtime_bundle_fetcher = runtime_bundle_fetcher
+        self._runtime_bundle_lock = threading.Lock()
+        self._runtime_bundle_cache: dict[str, Any] | None = None
 
     def _handle_config_saved(self) -> None:
         new_cfg = self.setup.current_config()
@@ -979,6 +987,94 @@ class BrainAPIService:
             self._release_cache_data = dict(data)
             self._release_cache_ts = time.monotonic()
         return HTTPStatus.OK, {"ok": True, "source": "brain_proxy", "cached": False, **data}
+
+    def handle_runtime_bundle(
+        self,
+        device: dict[str, Any],
+        *,
+        tag_name: str,
+    ) -> tuple[int, dict[str, Any]]:
+        """Proxy verified `BetterMe-Edge-runtime.zip` + `.sha256` from GitHub Releases for paired Edge devices."""
+        did = str(device.get("device_id") or "")
+        if did:
+            self.registry.touch_device(did)
+
+        clean_tag = (tag_name or "").strip()
+        if not clean_tag or not re.match(r"^[A-Za-z0-9._-]+$", clean_tag):
+            return HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid tag parameter"}
+
+        now = time.monotonic()
+        with self._runtime_bundle_lock:
+            cached = self._runtime_bundle_cache
+            if (
+                cached is not None
+                and cached.get("tag_name") == clean_tag
+                and (now - float(cached.get("fetched_at") or 0.0)) < 600.0
+            ):
+                return HTTPStatus.OK, {
+                    "ok": True,
+                    "source": "brain_proxy",
+                    "cached": True,
+                    "tag_name": clean_tag,
+                    "sha256": cached["sha256"],
+                    "zip_b64": cached["zip_b64"],
+                }
+
+        def _dl(url: str, max_bytes: int) -> bytes:
+            if not is_safe_release_url(url):
+                raise ValueError(f"Unsafe release URL: {url!r}")
+            req = urllib.request.Request(url, headers={"User-Agent": "better-me-updater/1"}, method="GET")
+            with urllib.request.urlopen(req, timeout=20.0) as resp:
+                chunks: list[bytes] = []
+                total = 0
+                while True:
+                    buf = resp.read(65536)
+                    if not buf:
+                        break
+                    total += len(buf)
+                    if total > max_bytes:
+                        raise ValueError("Runtime bundle exceeds size limit")
+                    chunks.append(buf)
+                return b"".join(chunks)
+
+        try:
+            if self._runtime_bundle_fetcher is not None:
+                zip_bytes, sha_text = self._runtime_bundle_fetcher(clean_tag)
+            else:
+                repo = get_release_repo()
+                base = f"https://github.com/{repo}/releases/download/{clean_tag}"
+                sha_text = _dl(f"{base}/BetterMe-Edge-runtime.sha256", 4096).decode("utf-8", errors="replace")
+                zip_bytes = _dl(f"{base}/BetterMe-Edge-runtime.zip", 5 * 1024 * 1024)
+            m = re.search(r"\b([0-9a-fA-F]{64})\b", sha_text or "")
+            if not m:
+                raise ValueError("Invalid SHA-256 file")
+            expected = m.group(1).lower()
+            actual = hashlib.sha256(zip_bytes).hexdigest().lower()
+            if not hmac.compare_digest(actual, expected):
+                raise ValueError("SHA-256 mismatch on fetched runtime bundle")
+            zip_b64 = base64.b64encode(zip_bytes).decode("ascii")
+        except Exception as exc:  # noqa: BLE001
+            safe_err, _ = redact_secrets(str(exc))
+            return HTTPStatus.BAD_GATEWAY, {
+                "ok": False,
+                "error": f"Failed to fetch runtime bundle for {clean_tag}: {safe_err[:240]}",
+            }
+
+        with self._runtime_bundle_lock:
+            self._runtime_bundle_cache = {
+                "tag_name": clean_tag,
+                "sha256": actual,
+                "zip_b64": zip_b64,
+                "fetched_at": time.monotonic(),
+            }
+        return HTTPStatus.OK, {
+            "ok": True,
+            "source": "brain_proxy",
+            "cached": False,
+            "tag_name": clean_tag,
+            "sha256": actual,
+            "zip_b64": zip_b64,
+        }
 
     def handle_health(self, device: dict[str, Any] | None) -> tuple[int, dict[str, Any]]:
         base: dict[str, Any] = {
@@ -1733,6 +1829,16 @@ class BrainAPIServer:
                     qs = parse_qs(urlparse(self.path).query)
                     force_refresh = (qs.get("refresh") or [""])[0].strip().lower() in ("1", "true", "yes")
                     status, body = svc.handle_latest_release(dev, force_refresh=force_refresh)
+                    self._send_json(status, body)
+                    return
+
+                if path == "/v1/edge/runtime-bundle":
+                    dev = self._require_device()
+                    if dev is None:
+                        return
+                    qs = parse_qs(urlparse(self.path).query)
+                    tag = (qs.get("tag") or [""])[0].strip()
+                    status, body = svc.handle_runtime_bundle(dev, tag_name=tag)
                     self._send_json(status, body)
                     return
 

@@ -3,13 +3,100 @@
 from __future__ import annotations
 
 import argparse
+import importlib.machinery
 import json
+import os
 from pathlib import Path
+import re
+import subprocess
 import sys
+import threading
+
+
+def _extract_home_from_argv(argv: list[str]) -> Path:
+    for idx, tok in enumerate(argv):
+        if tok == "--home" and idx + 1 < len(argv):
+            return Path(argv[idx + 1]).expanduser().resolve()
+        if tok.startswith("--home="):
+            return Path(tok.split("=", 1)[1]).expanduser().resolve()
+    env_home = os.environ.get("BETTER_ME_EDGE_HOME", "").strip()
+    if env_home:
+        return Path(env_home).expanduser().resolve()
+    return (Path.home() / ".better-me-edge").resolve()
+
+
+def _parse_ver_tuple(raw: str) -> tuple[int, ...]:
+    clean = (raw or "").strip().lstrip("vV").split("+", 1)[0].split("-", 1)[0]
+    nums = [int(m.group(1)) for p in clean.split(".") if (m := re.match(r"^(\d+)", p.strip()))]
+    return tuple(nums) if nums else (0,)
+
+
+def _bootstrap_hot_runtime(argv: list[str]) -> None:
+    """Activate a newer SHA-256-verified hot-updated runtime before loading edge modules (supports PyInstaller & CLI)."""
+    if os.environ.get("BETTER_ME_DISABLE_HOT_RUNTIME") == "1":
+        return
+    edge_home = _extract_home_from_argv(argv)
+    ptr = edge_home / "runtime" / "active.json"
+    if not ptr.is_file():
+        return
+    try:
+        data = json.loads(ptr.read_text(encoding="utf-8"))
+        target_ver = str(data.get("version") or "").strip()
+        target_path = Path(str(data.get("path") or "")).expanduser().resolve()
+        if not target_ver or not (target_path / "better_me_edge" / "__init__.py").is_file():
+            return
+    except Exception:  # noqa: BLE001
+        return
+
+    # Check if we are already running from this runtime or a newer bundled version
+    init_path = target_path / "better_me_edge" / "__init__.py"
+    if str(target_path) in sys.path:
+        return
+    try:
+        import better_me_edge as _cur_pkg
+
+        cur_ver = getattr(_cur_pkg, "__version__", "0.0.0")
+        cur_file = Path(getattr(_cur_pkg, "__file__", "") or "").resolve()
+        if cur_file == init_path.resolve():
+            return
+        if _parse_ver_tuple(target_ver) <= _parse_ver_tuple(cur_ver):
+            return
+    except Exception:  # noqa: BLE001
+        pass
+
+    target_str = str(target_path)
+    if target_str not in sys.path:
+        sys.path.insert(0, target_str)
+
+    # Clear preloaded edge/protocol modules so fresh imports resolve from target_path
+    for mod_name in list(sys.modules):
+        if (
+            mod_name in ("better_me_edge", "better_me_protocol")
+            or mod_name.startswith(("better_me_edge.", "better_me_protocol."))
+        ) and mod_name != __name__:
+            sys.modules.pop(mod_name, None)
+
+    # Ensure filesystem PathFinder precedes PyInstaller's FrozenImporter for hot-updated packages
+    class _RuntimeOverrideFinder:
+        @staticmethod
+        def find_spec(fullname: str, path=None, target=None):  # type: ignore[no-untyped-def]
+            if fullname in ("better_me_edge", "better_me_protocol") or fullname.startswith(
+                ("better_me_edge.", "better_me_protocol.")
+            ):
+                search_path = path if path is not None else [target_str]
+                return importlib.machinery.PathFinder.find_spec(fullname, search_path, target)
+            return None
+
+    sys.meta_path.insert(0, _RuntimeOverrideFinder())
+
+
+if __name__ == "__main__":
+    _bootstrap_hot_runtime(sys.argv[1:])
 
 from better_me_edge.client import BrainClient, BrainClientError
 from better_me_edge.config import EdgeConfig
 from better_me_edge.runner import EdgeRunner
+from better_me_edge.updater import EXIT_CODE_RESTART, RuntimeUpdateError
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -72,6 +159,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ui = sub.add_parser("ui", help="Start Edge background loop + localhost control UI (http://127.0.0.1:8791).")
     p_ui.add_argument("--port", type=int, default=8791)
     p_ui.add_argument("--no-browser", action="store_true")
+
+    p_upd = sub.add_parser("update", help="Check for newer Edge releases and optionally apply SHA-256 verified hot update.")
+    p_upd.add_argument("--check", action="store_true", help="Only check for updates without installing.")
 
     return parser
 
@@ -225,13 +315,33 @@ def main(argv: list[str] | None = None) -> int:
         srv.serve_stdio()
         return 0
 
+    if args.command == "update":
+        client = BrainClient(config)
+        try:
+            if args.check:
+                res = client.check_for_updates(force_refresh=True)
+            else:
+                res = client.apply_runtime_update(force_refresh=True)
+        except (BrainClientError, RuntimeUpdateError, ValueError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+
     if args.command == "ui":
         import webbrowser
 
         from better_me_edge.local_ui import EdgeLocalUIServer
 
         runner = EdgeRunner(config)
-        ui = EdgeLocalUIServer(runner, port=args.port)
+        stop_event = threading.Event()
+        restart_state = {"requested": False}
+
+        def _request_restart() -> None:
+            restart_state["requested"] = True
+            stop_event.set()
+
+        ui = EdgeLocalUIServer(runner, port=args.port, on_restart_requested=_request_restart)
         host, port = ui.start()
         url = f"http://{host}:{port}"
         print(f"[better-me-edge] Local Companion UI listening on {url}", flush=True)
@@ -241,9 +351,29 @@ def main(argv: list[str] | None = None) -> int:
             except Exception:  # noqa: BLE001
                 pass
         try:
-            runner.run_forever()
+            runner.run_forever(stop_event=stop_event)
         finally:
             ui.stop()
+
+        if restart_state["requested"]:
+            if os.environ.get("BETTER_ME_MANAGED_BY_APP") == "1":
+                return EXIT_CODE_RESTART
+            from better_me_edge.updater import read_active_runtime
+
+            active_rt = read_active_runtime(config.edge_home)
+            env = dict(os.environ)
+            if active_rt and active_rt.get("path"):
+                prev_pp = env.get("PYTHONPATH", "")
+                env["PYTHONPATH"] = f"{active_rt['path']}{os.pathsep}{prev_pp}" if prev_pp else str(active_rt["path"])
+            if getattr(sys, "frozen", False):
+                cmd = [sys.executable, *sys.argv[1:]]
+            else:
+                cmd = [sys.executable, "-m", "better_me_edge.cli", *sys.argv[1:]]
+            if sys.platform == "win32":
+                flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                subprocess.Popen(cmd, env=env, creationflags=flags, close_fds=True)
+                return 0
+            os.execve(sys.executable, cmd, env)
         return 0
 
     return 0

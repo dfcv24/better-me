@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import gzip
 import http.client
 import json
@@ -13,7 +14,7 @@ import time
 from typing import Any, Callable
 import urllib.error
 import urllib.request
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 from better_me_edge import __version__ as EDGE_VERSION
 from better_me_edge.config import EdgeConfig
@@ -426,19 +427,74 @@ class BrainClient:
                     "size": int(cand.get("size") or 0),
                 }
 
+        def _safe_asset(key: str) -> dict[str, Any] | None:
+            entry = raw_assets.get(key)
+            if not isinstance(entry, dict):
+                return None
+            u = str(entry.get("url") or "").strip()
+            if not is_safe_release_url(u):
+                return None
+            return {
+                "name": str(entry.get("name") or "").strip(),
+                "url": u,
+                "size": int(entry.get("size") or 0),
+            }
+
+        runtime_asset = _safe_asset("runtime")
+        runtime_sha_asset = _safe_asset("runtime_sha256")
+
         return {
             "ok": True,
             "current_version": EDGE_VERSION,
             "latest_version": latest_version,
             "tag_name": tag_name or (f"v{latest_version}" if latest_version else ""),
             "has_update": bool(latest_version and is_newer_version(latest_version, EDGE_VERSION)),
+            "can_hot_update": bool(runtime_asset and runtime_sha_asset),
             "source": source,
             "platform": plat_key,
             "html_url": html_url,
             "asset": matched_asset,
+            "runtime_asset": runtime_asset,
+            "runtime_sha256_asset": runtime_sha_asset,
             "notes": str(release_data.get("notes") or "")[:1500],
             "published_at": str(release_data.get("published_at") or ""),
         }
+
+    def fetch_runtime_bundle_via_brain(self, tag_name: str) -> tuple[bytes, str]:
+        """Download verified runtime zip + sha256 via paired Brain proxy."""
+        url = f"{self._base_url()}/v1/edge/runtime-bundle?tag={quote(tag_name, safe='')}"
+        status, body = self._request_json("GET", url, authenticated=True, timeout_sec=30.0)
+        if status != 200 or not body.get("ok"):
+            raise BrainClientError(f"Brain runtime proxy failed (HTTP {status}): {body.get('error') or body}")
+        zip_b64 = str(body.get("zip_b64") or "")
+        sha256 = str(body.get("sha256") or "")
+        if not zip_b64 or not sha256:
+            raise BrainClientError("Brain runtime proxy returned incomplete bundle")
+        try:
+            zip_bytes = base64.b64decode(zip_b64)
+        except Exception as exc:  # noqa: BLE001
+            raise BrainClientError(f"Malformed runtime base64 payload: {exc}") from exc
+        return zip_bytes, sha256
+
+    def apply_runtime_update(
+        self,
+        *,
+        force_refresh: bool = True,
+        github_fetcher: Callable[[], dict[str, Any]] | None = None,
+        direct_downloader: Callable[[str, int], bytes] | None = None,
+    ) -> dict[str, Any]:
+        """Check for newer Edge runtime, download + verify SHA-256, and install atomically."""
+        from better_me_edge.updater import fetch_and_install_runtime_update
+
+        release_info = self.check_for_updates(force_refresh=force_refresh, github_fetcher=github_fetcher)
+        proxy_dl = self.fetch_runtime_bundle_via_brain if self.config.is_paired else None
+        return fetch_and_install_runtime_update(
+            self.config.edge_home,
+            current_version=EDGE_VERSION,
+            release_info=release_info,
+            proxy_downloader=proxy_dl,
+            direct_downloader=direct_downloader,
+        )
 
     def stream_events(
         self,

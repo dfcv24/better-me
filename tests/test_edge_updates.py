@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import hashlib
+import io
 import json
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 import urllib.error
 import urllib.request
+import zipfile
 
 from better_me.brain_api import BrainAPIServer, BrainAPIService
 from better_me.config import Config
@@ -17,6 +21,11 @@ from better_me_edge.client import BrainClient, BrainClientError
 from better_me_edge.config import EdgeConfig
 from better_me_edge.local_ui import EdgeLocalUIServer
 from better_me_edge.runner import EdgeRunner
+from better_me_edge.updater import (
+    RuntimeUpdateError,
+    install_verified_runtime,
+    read_active_runtime,
+)
 from better_me_protocol.releases import (
     _parse_tag_from_release_location,
     is_newer_version,
@@ -47,12 +56,37 @@ _SAMPLE_GH_RELEASE = {
             "size": 3456789,
         },
         {
+            "name": "BetterMe-Edge-runtime.zip",
+            "browser_download_url": "https://github.com/dfcv24/better-me/releases/download/v9.9.9/BetterMe-Edge-runtime.zip",
+            "size": 98765,
+        },
+        {
+            "name": "BetterMe-Edge-runtime.sha256",
+            "browser_download_url": "https://github.com/dfcv24/better-me/releases/download/v9.9.9/BetterMe-Edge-runtime.sha256",
+            "size": 90,
+        },
+        {
             "name": "evil.apk",
             "browser_download_url": "https://evil.example.com/evil.apk",
             "size": 100,
         },
     ],
 }
+
+
+def _make_fake_runtime_zip(version: str = "9.9.9", *, min_shell_version: int = 1, extra_entries: dict[str, bytes] | None = None) -> tuple[bytes, str]:
+    buf = io.BytesIO()
+    manifest = {"version": version, "protocol_version": 1, "min_shell_version": min_shell_version}
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("runtime_manifest.json", json.dumps(manifest))
+        zf.writestr("better_me_edge/__init__.py", f'__version__ = "{version}"\n')
+        zf.writestr("better_me_edge/cli.py", "def main():\n    return 0\n")
+        zf.writestr("better_me_protocol/__init__.py", "__all__ = []\n")
+        for k, v in (extra_entries or {}).items():
+            zf.writestr(k, v)
+    data = buf.getvalue()
+    digest = hashlib.sha256(data).hexdigest()
+    return data, f"{digest}  BetterMe-Edge-runtime.zip\n"
 
 
 class ReleaseHelperTests(unittest.TestCase):
@@ -129,7 +163,12 @@ class BrainProxyAndEdgeUpdateTests(unittest.TestCase):
                 raise RuntimeError("simulated github timeout")
             return normalize_github_release(_SAMPLE_GH_RELEASE)
 
-        self.svc = BrainAPIService(self.ws, self.cfg, release_fetcher=_fake_fetcher)
+        self.svc = BrainAPIService(
+            self.ws,
+            self.cfg,
+            release_fetcher=_fake_fetcher,
+            runtime_bundle_fetcher=lambda tag: _make_fake_runtime_zip(tag.lstrip("vV")),
+        )
         self.server = BrainAPIServer(self.svc, host="127.0.0.1", port=0)
         host, port = self.server.start()
         self.brain_url = f"http://{host}:{port}"
@@ -207,6 +246,92 @@ class BrainProxyAndEdgeUpdateTests(unittest.TestCase):
             self.assertEqual(upd_data["source"], "brain_proxy")
             self.assertEqual(upd_data["latest_version"], "9.9.9")
             self.assertTrue(upd_data["has_update"])
+            self.assertTrue(upd_data["can_hot_update"])
+        finally:
+            ui.stop()
+
+    def test_runtime_hot_update_sha256_security_and_install(self) -> None:
+        zip_bytes, sha_text = _make_fake_runtime_zip("9.9.9")
+        # 1. Wrong SHA-256 rejected
+        with self.assertRaises(RuntimeUpdateError):
+            install_verified_runtime(
+                self.edge_cfg.edge_home,
+                version="9.9.9",
+                zip_bytes=zip_bytes,
+                expected_sha256="0" * 64,
+            )
+        self.assertIsNone(read_active_runtime(self.edge_cfg.edge_home))
+
+        # 2. Zip-slip entry rejected
+        evil_zip, evil_sha = _make_fake_runtime_zip("9.9.9", extra_entries={"../escape.py": b"x=1"})
+        with self.assertRaises(RuntimeUpdateError):
+            install_verified_runtime(
+                self.edge_cfg.edge_home,
+                version="9.9.9",
+                zip_bytes=evil_zip,
+                expected_sha256=evil_sha,
+            )
+
+        # 3. Higher min_shell_version rejected
+        shell_zip, shell_sha = _make_fake_runtime_zip("9.9.9", min_shell_version=99)
+        with self.assertRaises(RuntimeUpdateError):
+            install_verified_runtime(
+                self.edge_cfg.edge_home,
+                version="9.9.9",
+                zip_bytes=shell_zip,
+                expected_sha256=shell_sha,
+            )
+
+        # 4. Valid bundle verified, self-tested, and activated atomically
+        installed = install_verified_runtime(
+            self.edge_cfg.edge_home,
+            version="9.9.9",
+            zip_bytes=zip_bytes,
+            expected_sha256=sha_text,
+        )
+        self.assertEqual(installed["version"], "9.9.9")
+        active = read_active_runtime(self.edge_cfg.edge_home)
+        self.assertIsNotNone(active)
+        assert active is not None
+        self.assertEqual(active["version"], "9.9.9")
+
+    def test_brain_runtime_proxy_fallback_and_local_ui_apply_update(self) -> None:
+        # Unauthenticated runtime bundle request -> 401
+        req = urllib.request.Request(f"{self.brain_url}/v1/edge/runtime-bundle?tag=v9.9.9", method="GET")
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            urllib.request.urlopen(req, timeout=5)
+        self.assertEqual(ctx.exception.code, 401)
+
+        self._pair_edge()
+        restarted = threading.Event()
+        runner = EdgeRunner(self.edge_cfg)
+        orig_apply = runner.client.apply_runtime_update
+        runner.client.apply_runtime_update = lambda *, force_refresh=True: orig_apply(  # type: ignore[method-assign]
+            force_refresh=force_refresh,
+            github_fetcher=lambda: (_ for _ in ()).throw(TimeoutError("blocked")),
+            direct_downloader=lambda _u, _l: (_ for _ in ()).throw(TimeoutError("blocked")),
+        )
+        ui = EdgeLocalUIServer(runner, port=0, on_restart_requested=restarted.set)
+        host, port = ui.start()
+        try:
+            post_req = urllib.request.Request(
+                f"http://{host}:{port}/api/apply-update",
+                data=b'{"force_refresh": true}',
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(post_req, timeout=10) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(body["ok"])
+            self.assertTrue(body["updated"])
+            self.assertEqual(body["version"], "9.9.9")
+            self.assertEqual(body["source"], "brain_proxy")
+            self.assertTrue(body["restarting"])
+            self.assertTrue(restarted.wait(timeout=2.0))
+            active = read_active_runtime(self.edge_cfg.edge_home)
+            self.assertIsNotNone(active)
+            assert active is not None
+            self.assertEqual(active["version"], "9.9.9")
         finally:
             ui.stop()
 

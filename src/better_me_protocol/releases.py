@@ -24,6 +24,8 @@ _DEFAULT_ASSET_NAMES = {
     "android": "BetterMe-Edge-android.apk",
     "macos": "BetterMe-Edge-macos.dmg",
     "windows": "BetterMe-Edge-windows-x64.zip",
+    "runtime": "BetterMe-Edge-runtime.zip",
+    "runtime_sha256": "BetterMe-Edge-runtime.sha256",
 }
 
 
@@ -111,6 +113,10 @@ def normalize_github_release(raw: dict[str, Any]) -> dict[str, Any]:
             assets["macos"] = entry
         elif ("windows" in lower and lower.endswith((".zip", ".exe", ".msi"))) and "windows" not in assets:
             assets["windows"] = entry
+        elif lower == "betterme-edge-runtime.zip" and "runtime" not in assets:
+            assets["runtime"] = entry
+        elif lower == "betterme-edge-runtime.sha256" and "runtime_sha256" not in assets:
+            assets["runtime_sha256"] = entry
 
     return {
         "tag_name": tag_name,

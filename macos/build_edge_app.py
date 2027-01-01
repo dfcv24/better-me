@@ -29,6 +29,10 @@ final class EdgeAppDelegate: NSObject, NSApplicationDelegate {
     private var process: Process?
     private var signalSources: [DispatchSourceSignal] = []
     private let uiPort = 8791
+    private var isIntentionalStop = false
+    private var activeRuntimePath: String? = nil
+    private var lastLaunchTime: Date = Date.distantPast
+    private var failedRuntimePaths: Set<String> = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if let bundleId = Bundle.main.bundleIdentifier {
@@ -95,19 +99,97 @@ final class EdgeAppDelegate: NSObject, NSApplicationDelegate {
         return "/usr/bin/python3"
     }
 
+    private func parseVersionTuple(_ raw: String) -> [Int] {
+        var clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if clean.hasPrefix("v") || clean.hasPrefix("V") {
+            clean = String(clean.dropFirst())
+        }
+        let core = clean.split(separator: "-", maxSplits: 1).first.map(String.init) ?? clean
+        let nums = core.split(separator: ".").compactMap { Int($0) }
+        return nums.isEmpty ? [0] : nums
+    }
+
+    private func isNewerVersion(_ candidate: String, than baseline: String) -> Bool {
+        let a = parseVersionTuple(candidate)
+        let b = parseVersionTuple(baseline)
+        let n = max(a.count, b.count)
+        for i in 0..<n {
+            let av = i < a.count ? a[i] : 0
+            let bv = i < b.count ? b[i] : 0
+            if av != bv { return av > bv }
+        }
+        return false
+    }
+
+    private func resolveActiveRuntimePath(bundledSrcDir: String) -> String? {
+        let bundledVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.0.0"
+        let envHome = ProcessInfo.processInfo.environment["BETTER_ME_EDGE_HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let edgeHome = envHome.isEmpty ? "\(NSHomeDirectory())/.better-me-edge" : envHome
+        let ptrPath = "\(edgeHome)/runtime/active.json"
+        guard let data = FileManager.default.contents(atPath: ptrPath),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let ver = obj["version"] as? String,
+              let rpath = obj["path"] as? String,
+              !rpath.isEmpty,
+              !failedRuntimePaths.contains(rpath) else {
+            return nil
+        }
+        let initFile = "\(rpath)/better_me_edge/__init__.py"
+        guard FileManager.default.fileExists(atPath: initFile) else { return nil }
+        guard isNewerVersion(ver, than: bundledVer) else { return nil }
+        return rpath
+    }
+
+    private func clearBrokenRuntimePointer() {
+        let envHome = ProcessInfo.processInfo.environment["BETTER_ME_EDGE_HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let edgeHome = envHome.isEmpty ? "\(NSHomeDirectory())/.better-me-edge" : envHome
+        let ptrPath = "\(edgeHome)/runtime/active.json"
+        try? FileManager.default.removeItem(atPath: ptrPath)
+    }
+
     private func startEdgeProcess() {
         stopEdgeProcess()
         guard let resDir = Bundle.main.resourcePath else { return }
-        let srcDir = "\(resDir)/edge_src"
+        let bundledSrcDir = "\(resDir)/edge_src"
+        let hotPath = resolveActiveRuntimePath(bundledSrcDir: bundledSrcDir)
+        activeRuntimePath = hotPath
+        let pythonPath = hotPath != nil ? "\(hotPath!):\(bundledSrcDir)" : bundledSrcDir
+
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: resolvePython())
         proc.arguments = ["-m", "better_me_edge.cli", "ui", "--port", "\(uiPort)", "--no-browser"]
         var env = ProcessInfo.processInfo.environment
-        env["PYTHONPATH"] = srcDir
+        env["PYTHONPATH"] = pythonPath
         env["PYTHONUNBUFFERED"] = "1"
+        env["BETTER_ME_MANAGED_BY_APP"] = "1"
         let extraPaths = "\(NSHomeDirectory())/.local/bin:/opt/homebrew/bin:/usr/local/bin"
         env["PATH"] = "\(extraPaths):\(env["PATH"] ?? "/usr/bin:/bin")"
         proc.environment = env
+
+        let launchedAt = Date()
+        lastLaunchTime = launchedAt
+        isIntentionalStop = false
+
+        proc.terminationHandler = { [weak self] finishedProc in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                if self.isIntentionalStop { return }
+                let code = finishedProc.terminationStatus
+                if code == 42 {
+                    NSLog("Better Me Edge requested hot-update restart (exit 42); relaunching...")
+                    self.startEdgeProcess()
+                    return
+                }
+                let elapsed = Date().timeIntervalSince(launchedAt)
+                if code != 0, elapsed < 5.0, let badRuntime = self.activeRuntimePath {
+                    NSLog("Hot-updated runtime failed on startup (exit \(code)); rolling back to bundled runtime.")
+                    self.failedRuntimePaths.insert(badRuntime)
+                    self.clearBrokenRuntimePointer()
+                    self.startEdgeProcess()
+                }
+            }
+        }
+
         do {
             try proc.run()
             self.process = proc
@@ -117,6 +199,7 @@ final class EdgeAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func stopEdgeProcess() {
+        isIntentionalStop = true
         if let proc = self.process, proc.isRunning {
             proc.terminate()
             let deadline = Date().addingTimeInterval(2.5)
@@ -216,7 +299,11 @@ def build_edge_app(*, project_root: Path, output_dir: Path, sign_identity: str =
     with (contents / "Info.plist").open("wb") as fh:
         plistlib.dump(info_plist, fh)
 
-    _run(["codesign", "--force", "--deep", "--sign", sign_identity, "--identifier", BUNDLE_ID, str(app_bundle)])
+    sign_cmd = ["codesign", "--force", "--deep", "--sign", sign_identity, "--identifier", BUNDLE_ID]
+    if sign_identity != "-":
+        sign_cmd.extend(["--options", "runtime", "--timestamp"])
+    sign_cmd.append(str(app_bundle))
+    _run(sign_cmd)
     return app_bundle
 
 
