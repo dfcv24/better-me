@@ -92,11 +92,17 @@ def _infer_project_root_from_path(raw_path: str) -> str:
         return ""
 
 
+_ANTIGRAVITY_NON_USER_SOURCES = {"SYSTEM", "AGENT", "SUBAGENT", "INTERNAL"}
+
+
 def _extract_antigravity_line(obj: dict[str, Any]) -> tuple[dict[str, Any] | None, str]:
     """Parse one line of Antigravity transcript.jsonl into a compact entry + optional project path hint."""
     step_type = str(obj.get("type") or "").strip().upper()
     ts = str(obj.get("created_at") or "").strip()
     if step_type == "USER_INPUT":
+        src = str(obj.get("source") or "").strip().upper()
+        if src in _ANTIGRAVITY_NON_USER_SOURCES:
+            return None, ""
         raw = str(obj.get("content") or "").strip()
         m = _USER_REQUEST_RE.search(raw)
         if m:
@@ -408,6 +414,7 @@ class AgentLogsCollector:
             draft_key = f"{tool_name}:{session_id}:{path_sig}"
             draft = self.store.get_draft(draft_key)
             proj_kv_key = f"agent_project:{file_path_str}"
+            user_seen_kv_key = f"agent_has_user:{file_path_str}"
 
             # Handle file rotation or truncation (including truncation below draft.pending_offset)
             draft_pending_offset = int(draft.get("pending_offset") or 0) if draft is not None else 0
@@ -427,6 +434,7 @@ class AgentLogsCollector:
                 # Reset persisted cursor even when size == 0 so subsequent in-place rewrites never skip bytes
                 self.store.set_file_cursor(file_path_str, file_id=fid, byte_offset=0, mtime=mtime)
                 self.store.set_kv(proj_kv_key, "")
+                self.store.set_kv(user_seen_kv_key, "")
 
             read_offset = committed_offset
             entries: list[dict[str, Any]] = []
@@ -437,6 +445,11 @@ class AgentLogsCollector:
                 entries = list(draft.get("entries") or [])
                 project_path = self._pick_stricter_project_path(project_path, str(draft.get("project_path") or ""))
                 last_activity = float(draft.get("last_activity_ts") or mtime)
+
+            has_user_input = (
+                self.store.get_kv(user_seen_kv_key, "") == "1"
+                or any(e.get("role") == "user" for e in entries)
+            )
 
             if size <= read_offset:
                 continue
@@ -467,6 +480,11 @@ class AgentLogsCollector:
                         if not isinstance(obj, dict):
                             continue
                         entry, hint = self._parse_line(tool_name, obj)
+                        if entry is not None and entry.get("role") == "user":
+                            has_user_input = True
+                        # Skip Antigravity subagent/system-only sessions that never contain a USER_INPUT
+                        if tool_name == "antigravity" and not has_user_input:
+                            continue
                         if hint:
                             project_path = self._pick_stricter_project_path(project_path, hint)
                         if entry is not None:
@@ -480,6 +498,8 @@ class AgentLogsCollector:
             except OSError:
                 continue
 
+            if has_user_input:
+                self.store.set_kv(user_seen_kv_key, "1")
             if project_path:
                 self.store.set_kv(proj_kv_key, project_path)
 
@@ -531,7 +551,12 @@ class AgentLogsCollector:
 
             policy = self.config.resolve_project_policy(draft.get("project_path"))
             has_meaningful_text = any(str(e.get("text") or "").strip() for e in entries)
-            if policy == "ignore" or not has_meaningful_text:
+            is_ag_subagent_draft = (
+                draft.get("tool_name") == "antigravity"
+                and self.store.get_kv(f"agent_has_user:{file_path_str}", "") != "1"
+                and not any(e.get("role") == "user" for e in entries)
+            )
+            if policy == "ignore" or not has_meaningful_text or is_ag_subagent_draft:
                 self.store.discard_draft(
                     draft_key=draft["draft_key"],
                     file_path=file_path_str,

@@ -191,6 +191,88 @@ class TestEdgeFoundationAndCollectors(unittest.TestCase):
         self.assertEqual(codex_evt["sensitivity"], "local_only")
         self.assertNotIn("RAW_TERMINAL_WALL_NOISE", codex_evt["content"])
 
+    def test_agent_logs_collector_skips_antigravity_subagent_sessions_but_keeps_main_continuations(self) -> None:
+        ag_root = self.root / "antigravity_sub"
+        sub_file = ag_root / "conv-subagent" / ".system_generated" / "logs" / "transcript.jsonl"
+        main_file = ag_root / "conv-main" / ".system_generated" / "logs" / "transcript.jsonl"
+        sub_file.parent.mkdir(parents=True)
+        main_file.parent.mkdir(parents=True)
+
+        # Subagent transcript: SYSTEM_MESSAGE + PLANNER_RESPONSE only (no USER_INPUT)
+        sub_lines = [
+            {
+                "type": "SYSTEM_MESSAGE",
+                "source": "SYSTEM",
+                "created_at": "2026-12-31T11:00:00+08:00",
+                "content": "Subagent task prompt from parent agent",
+            },
+            {
+                "type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "created_at": "2026-12-31T11:00:05+08:00",
+                "content": "子代理内部调研结论，不应作为独立用户会话上报。",
+            },
+        ]
+        sub_file.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in sub_lines) + "\n", encoding="utf-8")
+
+        # Main conversation transcript: starts with USER_EXPLICIT
+        main_lines = [
+            {
+                "type": "USER_INPUT",
+                "source": "USER_EXPLICIT",
+                "created_at": "2026-12-31T11:01:00+08:00",
+                "content": "<USER_REQUEST>\n帮我过滤掉反重力子代理日志\n</USER_REQUEST>",
+            },
+            {
+                "type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "created_at": "2026-12-31T11:01:05+08:00",
+                "content": "好的，开始处理。",
+            },
+        ]
+        main_file.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in main_lines) + "\n", encoding="utf-8")
+
+        collector = AgentLogsCollector(
+            self.cfg,
+            self.store,
+            antigravity_root=ag_root,
+            codex_root=self.root / "empty_codex",
+            claude_root=self.root / "empty_claude",
+        )
+        now_ts = time.time()
+        res1 = collector.collect(now_ts=now_ts, flush_all=True)
+        self.assertEqual(res1["flushed_events"], 1)
+        self.assertEqual(self.store.queue_stats()["active_drafts"], 0)
+        # Subagent file cursor advances to EOF with zero queued events
+        _, sub_off, _ = self.store.get_file_cursor(str(sub_file.resolve()))
+        self.assertEqual(sub_off, sub_file.stat().st_size)
+
+        items = self.store.due_items(limit=10)
+        self.assertEqual(len(items), 1)
+        evt = items[0].payload["events"][0]
+        self.assertIn("帮我过滤掉反重力子代理日志", evt["content"])
+        self.assertNotIn("子代理内部调研结论", evt["content"])
+
+        # Appending a follow-up PLANNER_RESPONSE to the main conversation still collects cleanly
+        with main_file.open("a", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps(
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "source": "MODEL",
+                        "created_at": "2026-12-31T11:05:00+08:00",
+                        "content": "已完成过滤并通过全套单测。",
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n"
+            )
+        res2 = collector.collect(now_ts=now_ts + 600.0, flush_all=True)
+        self.assertEqual(res2["flushed_events"], 1)
+        all_items = self.store.due_items(limit=10)
+        self.assertEqual(len(all_items), 2)
+        self.assertIn("已完成过滤并通过全套单测。", all_items[1].payload["events"][0]["content"])
+
     def test_git_docs_collector_whitelist_no_source_body(self) -> None:
         repo = self.root / "demo_repo"
         repo.mkdir()
