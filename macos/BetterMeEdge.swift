@@ -1122,10 +1122,18 @@ final class EdgeMainWindowController: NSWindowController, NSTableViewDataSource,
         pairCard.addSubview(pTitle)
 
         pairUriField.placeholderString = "粘贴 Brain Setup 页生成的配对串（bm://pair?url=...&code=...）"
+        pairUriField.usesSingleLineMode = true
+        pairUriField.cell?.isScrollable = true
         pairUriField.target = self
         pairUriField.action = #selector(onPairClicked)
-        pairUriField.frame = NSRect(x: 14, y: 80, width: 640, height: 24)
+        pairUriField.frame = NSRect(x: 14, y: 80, width: 552, height: 24)
         pairCard.addSubview(pairUriField)
+
+        let pasteUriBtn = NSButton(title: "从剪贴板粘贴", target: self, action: #selector(onPastePairUriClicked))
+        pasteUriBtn.bezelStyle = .rounded
+        pasteUriBtn.controlSize = .small
+        pasteUriBtn.frame = NSRect(x: 572, y: 81, width: 82, height: 22)
+        pairCard.addSubview(pasteUriBtn)
 
         deviceNameField.placeholderString = Host.current().localizedName ?? "My MacBook"
         deviceNameField.frame = NSRect(x: 14, y: 44, width: 380, height: 24)
@@ -1756,6 +1764,18 @@ final class EdgeMainWindowController: NSWindowController, NSTableViewDataSource,
         }
     }
 
+    @objc private func onPastePairUriClicked() {
+        if let str = NSPasteboard.general.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !str.isEmpty {
+            pairUriField.stringValue = str
+            pairResultLbl.stringValue = "已填入剪贴板内容，点击「一键配对」即可。"
+            pairResultLbl.textColor = .secondaryLabelColor
+        } else {
+            pairResultLbl.stringValue = "剪贴板中没有文本内容"
+            pairResultLbl.textColor = .systemOrange
+        }
+    }
+
     @objc private func onPairClicked() {
         let uri = pairUriField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !uri.isEmpty else {
@@ -1964,9 +1984,39 @@ final class EdgeAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         installSignalHandlers()
+        setupMainMenu()
         setupStatusBar()
         wireBridgeAndToast()
         bridge.start()
+    }
+
+    private func setupMainMenu() {
+        let mainMenu = NSMenu()
+
+        let appItem = NSMenuItem()
+        mainMenu.addItem(appItem)
+        let appMenu = NSMenu(title: "Better Me Edge")
+        appMenu.addItem(withTitle: "打开接入与进度…", action: #selector(openOverview), keyEquivalent: "o")
+        appMenu.addItem(withTitle: "查看大脑总结…", action: #selector(openBrainSummary), keyEquivalent: "b")
+        appMenu.addItem(withTitle: "快捷对话…", action: #selector(openQuickChat), keyEquivalent: "k")
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "关闭当前窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        appMenu.addItem(withTitle: "退出 Better Me Edge", action: #selector(quitApp), keyEquivalent: "q")
+        appItem.submenu = appMenu
+
+        let editItem = NSMenuItem()
+        mainMenu.addItem(editItem)
+        let editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        editMenu.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editItem.submenu = editMenu
+
+        NSApp.mainMenu = mainMenu
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
