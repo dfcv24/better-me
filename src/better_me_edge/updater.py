@@ -30,7 +30,7 @@ from better_me_protocol.releases import is_newer_version, is_safe_release_url
 MAX_RUNTIME_ZIP_BYTES = 5 * 1024 * 1024  # 5 MiB compressed
 MAX_RUNTIME_UNPACKED_BYTES = 15 * 1024 * 1024  # 15 MiB uncompressed
 MAX_SHA256_BYTES = 4096
-CURRENT_SHELL_VERSION = 1
+CURRENT_SHELL_VERSION = 2
 EXIT_CODE_RESTART = 42
 
 _SHA256_RE = re.compile(r"\b([0-9a-fA-F]{64})\b")

@@ -8,7 +8,7 @@
     <ImplicitUsings>disable</ImplicitUsings>
     <AssemblyName>BetterMeEdge</AssemblyName>
     <RootNamespace>BetterMeEdge</RootNamespace>
-    <Version>0.4.6</Version>
+    <Version>0.4.7</Version>
     <Product>Better Me Edge</Product>
     <Description>Native Windows desktop companion for Better Me Brain</Description>
   </PropertyGroup>

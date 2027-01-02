@@ -11,7 +11,7 @@ import sys
 import zipfile
 
 
-def build_runtime_bundle(project_root: Path, output_dir: Path, *, min_shell_version: int = 1) -> tuple[Path, Path, str]:
+def build_runtime_bundle(project_root: Path, output_dir: Path, *, min_shell_version: int = 2) -> tuple[Path, Path, str]:
     root = project_root.expanduser().resolve()
     src_dir = root / "src"
     sys.path.insert(0, str(src_dir))
