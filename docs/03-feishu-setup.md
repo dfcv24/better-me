@@ -33,18 +33,33 @@ Better Me 通过**企业自建应用 + 用户 OAuth（`user_access_token` + `off
 
 ---
 
-## 第二步：单人本机接入（推荐通过原生配置向导，零手改 `.env`）
+## 第二步：接入飞书（两种方式按部署形态二选一）
 
-运行 `bash install.sh` 安装并启动菜单栏应用 `Better Me.app`（由系统 `launchd` 单实例托管）后：
+### 方式 A：Brain + Edge 架构（推荐 · 支持 Linux / Docker / 云主机 / Mac mini）
+
+部署好 Brain 后，直接打开 `http(s)://<你的Brain地址>/setup`（免 SSH 端口转发，也无需在服务器上打开浏览器）：
+
+1. 在 Setup 页面填入 `App ID` 与 `App Secret`（或填入团队共享 `Relay` 地址）并保存；
+2. 点击页面生成的飞书 OAuth 授权链接，在浏览器新标签页完成授权确认；
+3. 浏览器会跳转至 `http://127.0.0.1:8765/oauth/feishu/callback?code=...`（即使该页面显示无法连接也没关系），**复制浏览器地址栏的完整回调 URL**，粘贴回 Brain Setup 页点击「完成绑定」；
+4. Brain 后台自动换取并落盘 `workspace/.state/feishu_tokens.json`（受 `.gitignore` 与沙箱隔离），重启或保存后即自动开始同步与实时私聊；
+5. 首次历史冷启动可通过 CLI 执行（Docker 下加 `docker exec better-me-brain`）：
+   ```bash
+   PYTHONPATH=src python3 -m better_me.cli feishu bootstrap --days 30
+   ```
+
+### 方式 B：单机 macOS 旧版菜单栏兼容模式（`Better Me.app`）
+
+若你仍在本机使用单机一体版 `bash install.sh` 安装并启动 `Better Me.app`（由系统 `launchd` 单实例托管）：
 
 1. 点击 macOS 顶部菜单栏的 Better Me 图标 → 打开 **「偏好设置与配置向导…」** → 切换到 **「信息源接入」** 标签页；
 2. 填入 `App ID` 与 `App Secret`（或高级用户手动写入根目录 `.env` 中的 `FEISHU_APP_ID` / `FEISHU_APP_SECRET`）并保存；
-3. 点击 **「去飞书授权 (OAuth)…」**（终端等价命令：`PYTHONPATH=src .venv/bin/python -m better_me.cli feishu auth`），本地会**按需临时监听 `127.0.0.1:8765` 回环回调**并自动打开浏览器；
-4. 飞书确认授权后，回调页面提示成功并立即关闭临时端口，菜单栏显示 **「飞书：已连接 · 你的名字」**（凭证仅保存在本地 `workspace/.state/feishu_tokens.json`，受 `.gitignore` 与代码层沙箱双重隔离，绝不进 Git、绝不暴露给 LLM）；
-5. 首次接入建议在配置向导或菜单栏启动 **「历史冷启动（默认过去 30 天）」**，由近及远分批消化历史消息并建立人物、项目与记忆底盘（自动还原真实姓名、`@` 提及与引用回复）；
+3. 点击 **「去飞书授权 (OAuth)…」**（终端等价命令：`PYTHONPATH=src python3 -m better_me.cli feishu auth`），本地会**按需临时监听 `127.0.0.1:8765` 回环回调**并自动打开浏览器；
+4. 飞书确认授权后，回调页面提示成功并立即关闭临时端口，菜单栏显示 **「飞书：已连接 · 你的名字」**；
+5. 首次接入建议启动 **「历史冷启动（默认过去 30 天）」**，由近及远分批消化历史消息并建立人物、项目与记忆底盘（自动还原真实姓名、`@` 提及与引用回复）；
 6. 之后直接在飞书里给 Better Me 机器人发私聊消息即可**秒级双向对话**（支持长连接自动重连或 3 秒轮询双模式，绝不被后台同步或冷启动阻塞）。
 
-> **服务托管提醒**：后台常驻服务统一由 macOS `launchd` 托管，变更配置或更新代码后请通过菜单栏「重启后台服务」或 `PYTHONPATH=src .venv/bin/python -m better_me.cli service restart` 重启，避免手工在前台另起 `cli daemon` 导致端口抢占或飞书消息重复回复。
+> **服务托管提醒**：后台常驻服务统一由 Docker / `systemd --user` / `launchd` 托管，变更配置或更新代码后请通过对应托管命令重启，避免手工在前台另起 `cli brain` / `cli daemon` 导致端口抢占或飞书消息重复回复。
 
 ---
 

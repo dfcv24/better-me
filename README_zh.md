@@ -10,12 +10,12 @@
 - 产品定义与设计原则（v0.2）：[docs/01-product-principles.md](docs/01-product-principles.md)
 - 第一阶段架构与工程规范（v0.3）：[docs/02-phase1-architecture.md](docs/02-phase1-architecture.md)
 - 飞书信息源与双向实时对话绑定：[docs/03-feishu-setup.md](docs/03-feishu-setup.md)
-- Brain + Edge 分布式架构与开源部署规范（v0.1）：[docs/04-brain-edge-architecture.md](docs/04-brain-edge-architecture.md)
+- Brain + Edge 分布式架构与开源部署规范（v0.2）：[docs/04-brain-edge-architecture.md](docs/04-brain-edge-architecture.md)
 
 ## 核心理念与已落地能力
 
-1. **客观无损的个人时间线**：不存在人工“投喂”信息——已打通**桌面 Agent 会话**（Antigravity / Codex / Claude Code 95% 降噪 + 合盖防丢草稿）、**白名单 Git/文档变更**、**飞书全链路**（群聊/私聊、日历、云文档/Wiki 索引与精准 Diff、妙记转写、本地截图 OCR）与**微信 macOS 4.x 本地只读**（`chatvault-mcp`），支持历史冷启动、实时新消息快车道优先插队与全量无损冷归档。
-2. **模型驱动的自我引力场（Self-Centric Attention）**：告别“来啥总结啥、来啥抽待办”与硬编码黑名单。未定档群聊先抽样探路，由模型自主设定 `full / mentions_only / archive_only` 关注策略（本人发言自动重激活）；热工作记忆保持轻装，长专题下沉 `memory/topics/`，人脉沉淀进可扩展图谱与 FTS5 切片级索引。
+1. **客观无损的个人时间线**：不存在人工“投喂”信息——已打通**桌面 Agent 会话**（Antigravity / Codex / Claude Code 95% 降噪 + 合盖防丢草稿）、**白名单 Git/文档变更**、**飞书全链路**（群聊/私聊、日历、云文档/Wiki 索引与精准 Diff、妙记转写）与**微信 macOS & Windows 4.x 本地只读**（一键 `chatvault-mcp` 引导配置），支持可选时间范围（含不限）的历史冷启动、增量同步统一与全量无损冷归档。
+2. **模型驱动的自我引力场（Self-Centric Attention）**：告别“来啥总结啥、来啥抽待办”与硬编码黑名单。未定档群聊先抽样探路，由模型自主设定 `full / mentions_only / archive_only` 关注策略（本人发言自动重激活）；热工作记忆保持轻装，长专题下沉 `memory/topics/`，人脉沉淀进可扩展图谱与 FTS5 切片级索引；桌面端提供全透明导入账本与 Brain 记忆摘要检查器。
 3. **默认官方 Edge 原生触达 + 自由选择外部 App**：支持按设备活跃状态自动路由原生桌面通知（纯出站 SSE + 断线补推 + 多端消红点），也支持按需开启 **Telegram Bot（双向对话 + 按钮审批）**、**飞书**、**Bark**、**ntfy** 与通用 **Webhook** 作为偏好的外部通道或离机兜底。
 4. **三路现实对账自校准**：事前静默记录影子预判（`prediction_check`）、双边发声与漏报复盘（`ignore/dismiss` + `missed_alert`），以及对外代笔前自动从历史 IM 归档抽取本人真实原话与气泡节奏（`sample_my_messages`）并在发出后做口吻对账（`voice_check`）。
 

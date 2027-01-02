@@ -22,13 +22,13 @@ Better Me is **not** another bloated "AI assistant with 100 hardcoded skills" or
 
 1. **Pure-File, Git-Auditable Memory (`workspace/`)** — Every memory update, compression, and forgotten detail is a plain Markdown/JSONL file committed with Git. Inspect anything with `git diff`; undo anything with `better-me rollback`.
 2. **Self-Centric Attention & Reality Calibration** — External noise starts at weight `0`. Instead of summarizing every chat into junk to-dos, Better Me tracks only what shifts *your* commitments, premises, and decisions—and continuously self-calibrates via silent shadow predictions (`prediction_check`), missed-alert audits (`missed_alert`), and real-utterance voice sampling (`sample_my_messages` + `voice_check`).
-3. **Single-Tenant 24/7 Brain + Multi-Device Edge + Read-Only MCP** — Run **one** private Brain on your home Ubuntu box, Mac mini, or personal cloud VM. Run ultra-light **Edge** companions on your Mac, Windows PC, and future mobile devices to stream cleaned work context up—and expose your long-term memory back to desktop agents via a zero-dependency **read-only stdio MCP server**.
+3. **Single-Tenant 24/7 Brain + Multi-Device Edge + Read-Only MCP** — Run **one** private Brain on your home Ubuntu box, Mac mini, or personal cloud VM. Run ultra-light **Edge** companions on your Mac, Windows PC, and Android phone (with iOS planned) to stream cleaned work context up—and expose your long-term memory back to desktop agents via a zero-dependency **read-only stdio MCP server**.
 
 ```text
-  [Mac Edge (.dmg)]      [Windows Edge (.exe)]      [Mobile / Shortcuts / Custom]
-   WeChat · Antigravity   Antigravity · Codex        Voice transcripts · Notes
-   Codex · Claude · Git   Claude · Git · Local UI    Protocol v1 HTTP JSON
-   Native Push · MCP      Native Push · MCP
+  [Mac Edge (.dmg)]      [Windows Edge (.zip)]     [Android (.apk) / Shortcuts]
+   WeChat · Antigravity   WeChat · Antigravity      SSE Push · Quick Chat
+   Codex · Claude · Git   Codex · Claude · Git      Offline Notes · Share Intent
+   Native Push · MCP      Native Push · MCP         Protocol v1 HTTP JSON
           │ ▲                    │ ▲                        │ ▲
           └─┼────────────────────┼─┼────────────────────────┼─┘
             │ Outbound HTTPS JSON (Redacted + SQLite Queue) │ Outbound SSE Push & Quick Chat
@@ -151,7 +151,7 @@ Available strictly read-only tools:
 
 | Area | What's Included |
 |---|---|
-| **Edge Collectors** | Antigravity, Codex & Claude Code (95% noise stripping + lid-close-safe SQLite idle-window aggregation), whitelist Git commit & `docs/*.md` summaries (never uploads source code), macOS & Windows WeChat 4.x read-only (`chatvault-mcp`), plus [examples/custom_collector.py](examples/custom_collector.py) for any custom source |
+| **Edge Collectors** | Antigravity, Codex & Claude Code (95% noise stripping + lid-close-safe SQLite idle-window aggregation), whitelist Git commit & `docs/*.md` summaries (never uploads source code), macOS & Windows WeChat 4.x read-only (one-click `chatvault-mcp` setup + selectable initial sync range), full transparency import ledger & Brain summary inspector, SHA-256 verified hot updates, plus [examples/custom_collector.py](examples/custom_collector.py) for any custom source |
 | **Brain Delivery** | **Official Edge native desktop push** (outbound SSE + `Last-Event-ID` replay + multi-device auto-dismiss) + optional **Telegram Bot** (two-way chat & inline approval buttons), **Feishu/Lark**, **Bark**, **ntfy**, and generic **Webhook** with `edge_only` / `edge_then_fallback` / `always_external` routing |
 | **Hard Security Gates** | Per-device SHA-256 hashed tokens (`bme_live_*`), dual-stage secret redaction (Edge off-device + Brain cloud LLM), `sensitivity: local_only` hard block, strict path write sandbox, Zip-Slip-proof `.bm-bundle` migration, and hard interception of all external actions into approval drafts |
 | **Evaluation** | Chronological blind replay without human prompts: `better-me replay examples/sample_replay.jsonl` |

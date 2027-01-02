@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Better Me Brain <-> Edge Protocol
-  version: "1.1.0"
+  version: "1.2.0"
   description: |
     Language-agnostic HTTP + JSON + SSE contract connecting lightweight Edge companions
     (macOS, Windows, Linux, Mobile, Hardware Recorders, iOS Shortcuts) to a single-tenant Better Me Brain.
@@ -196,3 +196,36 @@ paths:
       security: [{ DeviceBearerAuth: [] }]
       responses:
         "200": { description: Sanitized memory context }
+
+  /v1/query/overview:
+    get:
+      summary: Read-only Brain transparency snapshot for native Edge clients (digest status, curated memory sections, recent runs, chat policies, and token usage)
+      security: [{ DeviceBearerAuth: [] }]
+      responses:
+        "200": { description: Sanitized Brain overview snapshot }
+
+  /v1/edge/latest-release:
+    get:
+      summary: Proxy latest Edge release metadata from GitHub Releases (with caching and redirect fallback)
+      security: [{ DeviceBearerAuth: [] }]
+      parameters:
+        - name: refresh
+          in: query
+          required: false
+          schema: { type: boolean }
+      responses:
+        "200": { description: Latest release tag, version, and asset metadata }
+
+  /v1/edge/runtime-bundle:
+    get:
+      summary: Proxy SHA-256 verified `BetterMe-Edge-runtime.zip` (`zip_b64` + `sha256`) for Edge hot updates
+      security: [{ DeviceBearerAuth: [] }]
+      parameters:
+        - name: tag
+          in: query
+          required: true
+          schema: { type: string, example: "v0.4.10" }
+      responses:
+        "200": { description: JSON payload with verified `tag_name`, `sha256`, and base64-encoded `zip_b64` }
+        "400": { description: Missing or invalid `tag` parameter }
+        "502": { description: Upstream release fetch or SHA-256 verification failed }

@@ -1,6 +1,6 @@
 # Better Me Brain + Edge 分布式架构与开源部署规范
 
-架构设计稿 v0.1 · 2026-12-31（承接 [产品定义与设计原则 v0.2](01-product-principles.md) 与 [第一阶段架构与工程规范 v0.3](02-phase1-architecture.md)）
+架构设计稿 v0.2 · 2027-01-02（对齐 `v0.4.10` 已落地实现，承接 [产品定义与设计原则 v0.2](01-product-principles.md) 与 [主脑核心架构基线 v0.3](02-phase1-architecture.md)）
 
 ---
 
@@ -29,12 +29,12 @@
 
 ```text
   ┌─────────────────────┐   ┌─────────────────────┐   ┌─────────────────────┐
-  │  Mac Edge (.dmg)    │   │ Windows Edge (.exe) │   │ 未来手机 / 录音笔    │
-  │ · 采集: 微信4.x/Agent│   │ · 采集: 微信4.x/Agent│   │ · 采集: 线下语音转写 │
-  │   Git / SQLite队列   │   │   Git / SQLite队列   │   │   快捷指令 / 手机App │
-  │ · 触达: 原生系统通知 │   │ · 触达: 原生系统通知 │   │ · 触达: 手机原生推送 │
-  │   轻量快聊/草稿审批  │   │   轻量快聊/草稿审批  │   │   语音与文字快聊     │
-  │ · (二期) 本地 MCP   │   │ · (二期) 本地 MCP   │   │                     │
+  │  Mac Edge (.dmg)    │   │ Windows Edge (.zip) │   │ Android (.apk) / 未来│
+  │ · 采集: 微信4.x/Agent│   │ · 采集: 微信4.x/Agent│   │ · Android: SSE推送/  │
+  │   Git / SQLite队列   │   │   Git / SQLite队列   │   │   快聊/离线速记/分享 │
+  │ · 触达: 原生系统通知 │   │ · 触达: 原生系统通知 │   │ · 规划: iOS 原生 App │
+  │   快聊/审批/透明账本 │   │   快聊/审批/透明账本 │   │   与独立硬件录音笔流 │
+  │ · 只读 stdio MCP    │   │ · 只读 stdio MCP    │   │                     │
   └──────────┬──────────┘   └──────────┬──────────┘   └──────────┬──────────┘
              │ ▲                       │ ▲                       │ ▲
              │ │                       │ │                       │ │
@@ -81,9 +81,11 @@
 
 | 终端类型 | 采集能力 | 跨平台复用情况 | 分发形态 |
 |---|---|---|---|
-| **macOS 电脑** | 微信 4.x 只读（`chatvault-mcp`）、Antigravity / Codex / Claude Code、白名单 Git/文档、本地 MCP | 全部采集与队列 100% 跨平台 | 独立预编译 `BetterMe-Edge.dmg`（菜单栏常驻） |
-| **Windows 电脑** | 微信 4.x 只读（`chatvault-mcp`）、Antigravity / Codex / Claude Code、白名单 Git/文档、本地 MCP | 全部采集与队列 100% 跨平台；路径统一走 `Path.home()` 与 `.exe` 自动探测 | 独立安装包 `BetterMe-Edge-Setup.exe`（系统托盘 + 本地配置页） |
-| **未来手机 / 录音笔** | 线下语音转写流、语音速记、相册/备忘录 | 复用同一套 Protocol v1 HTTP JSON 接口，零 Brain 改动 | 初期支持 iOS 快捷指令 / Tasker / AllDayRec 等直连；远期独立轻 App |
+| **macOS 电脑** | 微信 4.x 只读（一键 `chatvault-mcp`）、Antigravity / Codex / Claude Code、白名单 Git/文档、只读 stdio MCP | 全部采集与队列 100% 跨平台 | 原生 Swift/AppKit 客户端 `BetterMe-Edge-macos.dmg`（菜单栏常驻 + SHA-256 热更新） |
+| **Windows 电脑** | 微信 4.x 只读（一键 `chatvault-mcp`）、Antigravity / Codex / Claude Code、白名单 Git/文档、只读 stdio MCP | 全部采集与队列 100% 跨平台；路径统一走 `Path.home()` 与 `.exe` 自动探测 | 原生 C#/.NET 8 WPF 托盘客户端 `BetterMe-Edge-windows-x64.zip`（含 `install-edge.ps1` + SHA-256 热更新） |
+| **Android 手机** | 离线速记、系统 Share Intent 分享、扫码配对（`bm://pair` 深链） | 原生 Kotlin 直连 Protocol v1 HTTP + SSE（零 Google FCM 依赖） | `BetterMe-Edge-android.apk`（前台服务 SSE 推送、通知栏审批、快聊、中英双语） |
+| **Linux / 无头环境** | Agent 日志、白名单 Git/文档、只读 stdio MCP | 纯 Python 3.12 零第三方依赖 | CLI `better-me-edge` + `BetterMe-Edge-runtime.zip` 热更新 |
+| **规划：iOS / 硬件录音笔** | 线下全天语音转写流（`transcript_chunk`）、语音速记 | 复用同一套 Protocol v1 HTTP JSON 接口，零 Brain 改动 | 当前可通过 iOS 快捷指令直连；远期补齐 iOS 原生轻 App 与录音笔采集器 |
 
 ---
 
@@ -119,8 +121,11 @@
 | `GET /v1/stream` | Bearer | 纯出站 SSE 事件流：Brain 向在线 Edge 实时推送 `outbox` 提醒、多端消红点与 `on_next_chat` 兜里备料计数（支持 `Last-Event-ID` 断线补推） | v1 |
 | `POST /v1/chat` | Bearer | Edge 轻量快聊入口：统一路由至 Brain `engine.chat()` 并顺嘴带出 `on_next_chat` 备料 | v1 |
 | `POST /v1/outbox/{item_id}/feedback` | Bearer | Edge 通知卡片就地提交反馈（`accept` / `done` / `dismiss` / `defer`），同步闭环并通知其他设备消红点 | v1 |
-| `POST /v1/query/search` | Bearer | 只读时间线（FTS5）与记忆检索，供 Edge 本地 MCP 使用 | v1.1（二期） |
-| `POST /v1/query/context` | Bearer | 只读获取活线程、核心原则、冷专题列表与人脉查询，供 Edge 本地 MCP 使用 | v1.1（二期） |
+| `POST /v1/query/search` | Bearer | 只读时间线（FTS5）与记忆检索，供 Edge 本地 MCP 使用 | v1.1（已落地） |
+| `POST /v1/query/context` | Bearer | 只读获取活线程、核心原则、冷专题列表与人脉查询，供 Edge 本地 MCP 使用 | v1.1（已落地） |
+| `GET /v1/query/overview` | Bearer | 只读获取 Brain 消化进度、热记忆摘要、近期运行日志、群聊策略与 Token 消耗（供桌面端透明化检查器使用） | v1.2（已落地） |
+| `GET /v1/edge/latest-release` | Bearer | Brain 代理查询最新 Edge Release 元信息（规避客户端直连 GitHub API 限流或网络问题） | v1.2（已落地） |
+| `GET /v1/edge/runtime-bundle` | Bearer | Brain 代理拉取 `BetterMe-Edge-runtime.zip` 与 SHA-256 校验信息，支撑 Edge 热更新 | v1.2（已落地） |
 
 ### 3.3 核心端点 Schema 定义
 
@@ -132,7 +137,7 @@
   "client_fingerprint": "550e8400-e29b-41d4-a716-446655440000", // 设备本地持久 UUID，重配对时轮换 Token 防僵尸记录
   "device_name": "Alex's MacBook Pro",
   "platform": "macos",          // macos | windows | linux | ios | android
-  "edge_version": "0.1.0",
+  "edge_version": "0.4.10",
   "capabilities": ["wechat", "agent:antigravity", "agent:codex", "git"],
   "self_identities": [          // 可选：本机探测到的客观本人身份硬事实
     {
@@ -162,7 +167,7 @@
   "status": "ok",
   "protocol_version": 1,
   "min_edge_protocol": 1,
-  "brain_version": "0.4.0",
+  "brain_version": "0.4.10",
   "device_id": "dev_9f3a1c2e",
   "inbox_pending": 3,
   "last_wake_at": "2026-12-31T14:55:12+08:00",
@@ -314,9 +319,10 @@ data: {"on_next_chat_count":2}                                  // 菜单栏静�
 { "item_id": "ob_01", "status": "pending", "updated": true }
 ```
 
-#### (7) `POST /v1/query/search` & `POST /v1/query/context`（二期只读下行，供 Edge 本地 MCP）
+#### (7) `POST /v1/query/search`、`POST /v1/query/context` & `GET /v1/query/overview`（只读下行与透明化检查）
 - 严格**只读**，严禁外部桌面 Agent 直接写 `memory/`、`threads.md` 或 `outbox/`；
-- 查询结果在返回给 Edge 之前，同样遵守 `guard.py` 的敏感度过滤与 `.state/` 物理隔离（默认隐藏 `local_only` 条目，除非显式声明且双方在同一信任边界）。
+- 查询结果在返回给 Edge 之前，同样遵守 `guard.py` 的敏感度过滤与 `.state/` 物理隔离（默认隐藏 `local_only` 条目并自动脱敏密钥）；
+- `GET /v1/query/overview` 向已配对桌面端暴露脱敏后的消化水位、热记忆摘要、近期 `runs`、群聊策略与累计 Token 统计，支撑“导入透明账本 + Brain 摘要检查器”。
 
 ### 3.4 错误码与重试语义
 - `200 OK`：全部或部分处理完成（含幂等 `duplicate`，客户端均视为成功并移出本地队列）；
@@ -399,14 +405,15 @@ Brain 在现有 `src/better_me/` 基础上做 **4 项增量改造**，保持核�
   [Brain HTTP Client] ──▶ Brain /v1/ingest/*  (上行采集)
                       ◀── Brain /v1/stream    (下行 SSE 原生通知弹窗 / 消红点)
                       ◀─▶ Brain /v1/chat & /v1/outbox/*/feedback (轻量快聊与就地审批)
-  [Edge MCP Server]   ◀── Brain /v1/query/*   (二期，标准 stdio MCP)
+  [Edge MCP Server]   ◀── Brain /v1/query/*   (标准 stdio MCP，严格只读)
+  [Edge IPC Host]     ◀─▶ Native Swift / WPF  (stdio JSON-Lines，零本地端口)
 ```
 
 ### 5.2 各采集器关键工程细则
 
 1. **微信 4.x 采集器（`wechat_macos.py` / `WeChatEdgeCollector` — macOS & Windows 通用）**：
-   - 复用跨平台 `chatvault-mcp` CLI（支持 macOS & Windows 微信 4.x，自动探测 `chatvault-mcp.exe` 与处理 CRLF 换行）进行严格只读采集，自动处理账号尾缀 `_<4hex>` 归一化、本人身份识别与联系人读取；
-   - 增量同步输出标准 `chat_batch` 结构写入 Edge SQLite 队列；首次开启支持一键触发历史冷启动（`is_bootstrap: true`），把近 N 天微信聊天全量无损推给 Brain 归档。
+   - 复用跨平台 `chatvault-mcp` CLI（支持 macOS & Windows 微信 4.x，自动探测 `chatvault-mcp.exe` 与处理 CRLF 换行）进行严格只读采集，内置一键配置引导（`chatvault-mcp` 安装、显式退出微信一次性登录提示、影子密钥初始化与首轮同步），自动处理账号尾缀 `_<4hex>` 归一化、本人身份识别与联系人读取；
+   - 统一**首次历史同步（可选时间范围，含不限）**与**定期增量同步**（默认 10 分钟，严格在首次初始化同步完成后才放行周期同步，并自动探测新开启的信息源），全程记录可查阅的**全透明导入账本**。
 2. **桌面 Agent 会话采集器（`agent_logs` — Mac & Windows 通用）**：
    - **数据源路径**（基于 `Path.home()` 自动跨平台）：
      - **Antigravity（反重力）**：`~/.gemini/antigravity/brain/<conv-id>/.system_generated/logs/transcript.jsonl`（结合同目录产物元信息）；
@@ -456,10 +463,12 @@ Brain 在现有 `src/better_me/` 基础上做 **4 项增量改造**，保持核�
 3. **原生安装（家庭 Mac mini 首选 / Ubuntu 极客备选）**：
    - `install-brain.sh --native` 自动装 `uv`、拉齐环境并注册 `launchd`（macOS）或 `systemd --user`（Ubuntu）。
 
-### 6.2 Edge 分发（Mac / Windows 各自原生客户端，无本地网页与 Electron）
+### 6.2 Edge 分发（macOS / Windows / Android 原生客户端 + 热更新包）
 
-- **macOS**：独立原生 Swift/AppKit 客户端 **`Better Me Edge.app`**（`macos/BetterMeEdge.swift`，由 `macos/build_edge_app.py` 编译打包），通过 stdio JSON-Lines IPC（`better-me-edge ipc`）驱动内置的无头 `better_me_edge` 核心（零本地 HTTP 端口、零浏览器标签页）。提供原生菜单栏状态与兜里备料数、原生毛玻璃可点击交互通知、原生 4 Tab 窗口（总览与配对 / 采集与隐私目录选择器 / 快捷对话 / 运行日志）、`bm://` 深链、完全磁盘访问权限一键跳转与 SHA-256 一键热更新，打包发布 **`BetterMe-Edge-macos.dmg`**。
-- **Windows**：独立原生 C#/.NET 8 WPF 客户端 **`BetterMeEdge.exe`**（`windows/BetterMeEdge/`），同样通过 stdio JSON-Lines IPC 驱动无头 `better-me-edge.exe` 核心（零本地 HTTP 端口、零浏览器标签页）。提供原生系统托盘、Windows 原生交互式弹窗通知、原生 4 Tab 窗口、开机自启可视化开关、`bm://` 协议注册、用户 `PATH`（供 MCP 使用）与 SHA-256 一键热更新，由 GitHub Actions `windows-latest` 自包含发布 **`BetterMe-Edge-windows-x64.zip`**。
+- **macOS**：独立原生 Swift/AppKit 客户端 **`Better Me Edge.app`**（`macos/BetterMeEdge.swift`，由 `macos/build_edge_app.py` 编译打包），通过 stdio JSON-Lines IPC（`better-me-edge ipc`）驱动内置的无头 `better_me_edge` 核心（零本地 HTTP 端口、零浏览器标签页）。提供原生菜单栏状态与兜里备料数、原生毛玻璃可点击交互通知、原生 4 Tab 窗口（总览与配对 / 采集与隐私目录选择器 / 快捷对话 / 透明账本与 Brain 摘要）、`bm://` 深链、完全磁盘访问权限一键跳转与 SHA-256 一键热更新，打包发布 **`BetterMe-Edge-macos.dmg`**。
+- **Windows**：独立原生 C#/.NET 8 WPF 客户端 **`BetterMeEdge.exe`**（`windows/BetterMeEdge/`），同样通过 stdio JSON-Lines IPC 驱动无头 `better-me-edge.exe` 核心（零本地 HTTP 端口、零浏览器标签页）。提供原生系统托盘、Windows 原生交互式弹窗通知、原生 4 Tab 窗口、开机自启可视化开关、`bm://` 协议注册、用户 `PATH`（供 MCP 使用）与 SHA-256 一键热更新，由 GitHub Actions `windows-latest` 自包含发布 **`BetterMe-Edge-windows-x64.zip`**（内含 `install-edge.ps1`）。
+- **Android**：独立原生 Kotlin 客户端 **`BetterMe-Edge-android.apk`**（`android/`），支持系统相机扫 `bm://pair` 二维码直连配对、前台服务长连 SSE 原生推送（零 Google FCM 依赖）、通知栏一键批准/忽略、快聊、离线速记队列、系统 Share Intent 分享与中英双语自适应。
+- **热更新核心包（`BetterMe-Edge-runtime.zip`）**：由 `scripts/build_runtime_bundle.py` 构建并附带 `.sha256` 校验文件随每次 GitHub Release 发布，支持 macOS / Windows / Linux Edge 客户端在免重装安装包的前提下完成 SHA-256 校验与看门狗守护的原子热更新（含 Brain 代理兜底）。
 
 ### 6.3 红绿灯自检、灾备与平滑迁移
 
@@ -480,29 +489,38 @@ Brain 在现有 `src/better_me/` 基础上做 **4 项增量改造**，保持核�
 ```text
 better-me/
 ├─ src/
-│  ├─ better_me_protocol/    # 零重依赖：Protocol v1 Schema、错误码、共享 redact 脱敏规则
-│  ├─ better_me/             # Brain 核心：新增 brain_api.py、setup_ui.py、Linux systemd
-│  └─ better_me_edge/        # Edge 核心：极轻依赖（无 LLM/飞书），collectors/、queue.py、client.py、mcp_server.py
-├─ macos/                    # Better Me Edge.app 原生菜单栏壳与自包含打包脚本
-├─ windows/                  # Windows 托盘壳与打包脚本（Phase D）
-├─ deploy/                   # Dockerfile、docker-compose.yml（含网络 sidecar）、install-brain.sh、NAS 模板
-├─ tests/
-│  ├─ test_protocol.py       # 双端契约与脱敏单测
-│  ├─ test_brain_api.py      # 配对、鉴权、去重、路由与限流单测
-│  └─ test_edge_*.py         # SQLite 队列、Antigravity/Codex 降噪清洗、微信适配单测
+│  ├─ better_me_protocol/    # 零重依赖：Protocol v1 Schema、错误码、共享 redact 脱敏规则、Release 解析
+│  ├─ better_me/             # Brain 核心：engine、workspace、brain_api、setup_ui、channels、relay、systemd/launchd
+│  └─ better_me_edge/        # Edge 核心：极轻依赖（无 LLM/飞书），collectors/、queue、client、ipc、updater、mcp_server
+├─ macos/                    # Better Me Edge.app 原生 Swift/AppKit 客户端（及旧单机 BetterMeMenuBar.swift 兼容壳）
+├─ windows/                  # BetterMeEdge 原生 C#/.NET 8 WPF 客户端与 install-edge.ps1
+├─ android/                  # BetterMe Edge 原生 Kotlin Android 客户端（SSE 推送、快聊、离线队列、Share Intent）
+├─ deploy/                   # Dockerfile、docker-compose.yml（含网络 sidecar）、install-brain.sh、backup-workspace.sh
+├─ scripts/                  # build_runtime_bundle.py（Edge SHA-256 热更新核心包构建）
+├─ tests/                    # 零依赖全套单元测试（193 项：协议/Brain API/Edge/热更新/跨平台/引擎/安全回归）
 └─ docs/
-   └─ 04-brain-edge-architecture.md
+   ├─ 01-product-principles.md
+   ├─ 02-phase1-architecture.md
+   ├─ 03-feishu-setup.md
+   ├─ 04-brain-edge-architecture.md
+   ├─ advanced-deploy.md
+   └─ openapi.yaml
 ```
 
 > `pyproject.toml` 拆分可选依赖组：`[brain]`（含飞书 SDK）、`[edge]`（零额外依赖），确保 Docker 镜像和桌面 Edge 安装包各自最小化。
 
-### 7.2 过渡期兼容策略与分阶段实施路线
+### 7.2 实施进度与下一阶段路线
 
-> **过渡期平滑兼容**：在 Phase 1–2 完成并经实测稳定前，仓库现有的单机 `better-me daemon` 与 macOS `Better Me.app` 保持 100% 稳定可用，不中断现有用户的日常使用；待 Phase 3–4 交付后，再将单机入口自然过渡为独立的 `Better Me Brain` + `Better Me Edge` 发行物。
+> **截至 `v0.4.10` 状态**：下表 Phase 1–4 核心交付均已落地发布（含超前补齐的 Android 原生 App、Edge SHA-256 热更新与全透明导入账本）；旧单机 `better-me daemon` 与 `Better Me.app` 仍保持过渡期兼容。
 
-| 阶段 | 核心交付 | 验收标准 |
+| 阶段 | 状态 | 核心交付 |
 |---|---|---|
-| **Phase 1：协议层 + Brain 跨平台与 API** | `better_me_protocol`、`brain_api.py`（配对/设备表/3 个 Ingest 端点/SSE 推送流/快聊与反馈端点/实时唤醒）、在场感知推送路由、`service.py` Linux `systemd`、`voice.py` IM 渠道采样隔离 | Ubuntu 主机上 7×24 跑通 Brain + 推送路由 + API 契约全套单测通过；Mac mini `launchd` 零回归 |
-| **Phase 2：Edge 核心、三大采集器与原生通知** | `better_me_edge`（SQLite 队列 + `wechat_macos` + `agent_logs`[Antigravity/Codex/Claude Code] + `git_docs` + 出境脱敏与项目黑白名单 + SSE 接收原生通知与反馈回传） | 家里 Ubuntu Brain + 随身 MacBook（及 Windows 测试机）真实跑通两周：合盖/断网重连零丢数，桌面原生通知与快聊闭环顺畅，无源码刷屏与密钥泄漏 |
-| **Phase 3：开源零门槛部署与外部 App 插件** | Brain 极薄 Setup & 配对页（含免 SSH 飞书 OAuth + 可选 Telegram/Bark/ntfy/Webhook 外部推送配置）、多架构 `Dockerfile`、`docker-compose.yml`（含 EasyTier/Tailscale/Caddy/CF Tunnel/frpc profile）、`install-brain.sh` | 一台全新 Ubuntu 主机 / 云服务器 5 分钟内无手改 `.env` 完成 Brain 启动与首台 Edge 配对；不配任何第三方 IM 也能开箱完成采集+推送+对话，按需可一键加挂飞书/Telegram/Bark |
-| **Phase 4：桌面成品化与只读 MCP 反哺** | 自包含签名 `BetterMe-Edge.dmg`、`BetterMe-Edge-Setup.exe`（含轻量快聊浮窗与红绿灯自检）、Brain `/v1/query/*` 与 `better-me-edge mcp` | 非技术用户下载安装包贴配对码即用；在 Antigravity / Codex 中可通过只读 MCP 检索 Better Me 记忆、原则与人际上下文 |
+| **Phase 1：协议层 + Brain 跨平台与 API** | **已落地** | `better_me_protocol`、`brain_api.py`（配对/设备表/3 个 Ingest 端点/SSE 推送流/快聊与反馈/实时唤醒）、在场感知推送路由、`service.py` Linux `systemd`、`voice.py` IM 渠道采样隔离 |
+| **Phase 2：Edge 核心、三大采集器与原生通知** | **已落地** | `better_me_edge`（SQLite 队列 + `wechat_macos`[macOS & Windows 微信 4.x 一键配置] + `agent_logs`[Antigravity/Codex/Claude Code] + `git_docs` + 出境脱敏与项目黑白名单 + SSE 接收原生通知与反馈回传） |
+| **Phase 3：开源零门槛部署与外部 App 插件** | **已落地** | Brain 3 步线性 Setup 向导（`?token=` 自动填充、离线 SVG 二维码、免 SSH 飞书 OAuth、可选 Telegram/Bark/ntfy/Webhook 外部推送）、多架构 `Dockerfile`、`docker-compose.yml`（EasyTier/Tailscale/Caddy/CF Tunnel/frpc profile）、`install-brain.sh` |
+| **Phase 4：多端原生客户端、热更新与只读 MCP** | **已落地** | macOS 原生 Swift 客户端（`BetterMe-Edge-macos.dmg`）、Windows 原生 WPF 客户端（`BetterMe-Edge-windows-x64.zip`）、Android 原生 Kotlin 客户端（`BetterMe-Edge-android.apk`）、SHA-256 热更新（`BetterMe-Edge-runtime.zip`）、Brain `/v1/query/*` 与 `better-me-edge mcp`、透明导入账本与 Brain 摘要检查器 |
+
+#### 下一步演进（v0.5+）
+1. **线下语音与独立录音笔输入**：落地针对 `transcript_chunk` 的持续语音转写采集器，补齐第一性原理中的第三路核心信息源；
+2. **长期自用验收与模块收敛**：基于真实 `telemetry/` 数据持续验证免维护红线与 `threads.md` 轻装收敛，逐步下线旧单机壳并按职责拆分超大核心文件；
+3. **iOS 原生客户端与 Phase 3 演进**：补齐 iOS 轻量 Edge App，并在样本充足后验证轻量本地个人注意力门控（Salience）与白名单 `A3` 受控代理。
