@@ -98,16 +98,17 @@ Open it in your browser to finish setup in under a minute:
 
 Download the installer for your device from **[GitHub Releases](https://github.com/dfcv24/better-me/releases)**:
 
-- **macOS (`BetterMe-Edge-macos.dmg`)** — Drag `Better Me Edge.app` to Applications, launch (if macOS Gatekeeper blocks the unsigned open-source app on first run, right-click → Open or run `xattr -cr "/Applications/Better Me Edge.app"`), and paste the `bm://pair?...` URI. *(Requires Python 3 on macOS, e.g. Homebrew or Xcode CLT.)*
-- **Windows (`BetterMe-Edge-windows-x64.zip`)** — Unzip, open PowerShell **inside the unzipped folder**, and run:
+- **macOS (`BetterMe-Edge-macos.dmg`)** — Native Swift/AppKit menu bar app (zero browser/Electron). Drag `Better Me Edge.app` to Applications, launch (if macOS Gatekeeper blocks the unsigned open-source app on first run, right-click → Open or run `xattr -cr "/Applications/Better Me Edge.app"`), and paste or click the `bm://pair?...` URI. *(Requires Python 3 on macOS, e.g. Homebrew or Xcode CLT.)*
+- **Windows (`BetterMe-Edge-windows-x64.zip`)** — Native C#/.NET 8 WPF system-tray app (`BetterMeEdge.exe` + headless `better-me-edge.exe`, zero browser/Electron). Unzip and double-click `BetterMeEdge.exe` directly, or run `install-edge.ps1` inside the unzipped folder for full setup:
   ```powershell
   powershell -ExecutionPolicy Bypass -File install-edge.ps1
   ```
-  *(Do not double-click `better-me-edge.exe` directly; `install-edge.ps1` installs it to `%LOCALAPPDATA%\BetterMeEdge`, adds it to your user `PATH`, registers login auto-start, and opens `http://127.0.0.1:8791`.)*
+  *(`install-edge.ps1` installs to `%LOCALAPPDATA%\BetterMeEdge`, adds `better-me-edge` to your user `PATH` for MCP, registers `bm://` pairing links, creates a Start Menu shortcut, and enables login auto-start.)*
 - **Android (`BetterMe-Edge-android.apk`)** — Install APK, then scan the Step 2 QR code with your phone's system camera (opens Better Me Edge directly via `bm://pair`) or paste the URI inside the app for native SSE push notifications, quick chat, offline notes, and Share Intent — zero Google FCM required.
-- **From source (CLI / local UI)**:
+- **Linux / Headless CLI**:
   ```bash
-  PYTHONPATH=src python3 -m better_me_edge.cli ui   # opens http://127.0.0.1:8791
+  PYTHONPATH=src python3 -m better_me_edge.cli pair "bm://pair?..."
+  PYTHONPATH=src python3 -m better_me_edge.cli run
   ```
 
 *(Optional)* **Feed your long-term memory back into coding agents** (Antigravity, Claude Code, Codex, Cursor) via read-only stdio MCP:

@@ -174,6 +174,14 @@ class EdgeConfig:
         self.project_rules = updated
         return replaced_rule
 
+    def remove_project_rule(self, path: str | Path) -> bool:
+        norm_p = str(Path(path).expanduser().resolve())
+        before = len(self.project_rules)
+        self.project_rules = [
+            existing for existing in self.project_rules if str(existing.normalized_path()) != norm_p
+        ]
+        return len(self.project_rules) < before
+
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
         d.pop("edge_home", None)

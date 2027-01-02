@@ -8,9 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
-import subprocess
 import sys
-import threading
 
 
 def _extract_home_from_argv(argv: list[str]) -> Path:
@@ -133,6 +131,8 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Enable or disable commit summaries & key doc diffs for this Git repo (preserves existing setting if omitted).",
     )
+    p_proj_rm = proj_sub.add_parser("remove", help="Remove a configured project directory policy.")
+    p_proj_rm.add_argument("path", help="Local project directory path to remove.")
     proj_sub.add_parser("list", help="List configured project rules.")
 
     p_wx = sub.add_parser("wechat", help="WeChat 4.x read-only Edge commands (macOS & Windows).")
@@ -156,9 +156,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("mcp", help="Run read-only stdio MCP server for Antigravity / Codex / Claude Code / Cursor.")
 
-    p_ui = sub.add_parser("ui", help="Start Edge background loop + localhost control UI (http://127.0.0.1:8791).")
-    p_ui.add_argument("--port", type=int, default=8791)
-    p_ui.add_argument("--no-browser", action="store_true")
+    sub.add_parser("ipc", help="Run headless stdio JSON-Lines IPC host for native macOS/Windows Edge apps.")
 
     p_upd = sub.add_parser("update", help="Check for newer Edge releases and optionally apply SHA-256 verified hot update.")
     p_upd.add_argument("--check", action="store_true", help="Only check for updates without installing.")
@@ -203,6 +201,11 @@ def main(argv: list[str] | None = None) -> int:
             )
             config.save()
             print(json.dumps(rule.to_dict(), ensure_ascii=False, indent=2))
+            return 0
+        if args.project_cmd == "remove":
+            removed = config.remove_project_rule(Path(args.path))
+            config.save()
+            print(json.dumps({"removed": removed, "path": str(Path(args.path).expanduser().resolve())}, ensure_ascii=False))
             return 0
         if args.project_cmd == "list":
             print(json.dumps([r.to_dict() for r in config.project_rules], ensure_ascii=False, indent=2))
@@ -328,52 +331,17 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
 
-    if args.command == "ui":
-        import webbrowser
+    if args.command == "ipc":
+        from better_me_edge.ipc import EdgeIPCServer
 
-        from better_me_edge.local_ui import EdgeLocalUIServer
-
+        # Reserve original stdout exclusively for framed JSON-Lines IPC; redirect stray prints to stderr
+        ipc_out = sys.stdout
+        sys.stdout = sys.stderr
         runner = EdgeRunner(config)
-        stop_event = threading.Event()
-        restart_state = {"requested": False}
-
-        def _request_restart() -> None:
-            restart_state["requested"] = True
-            stop_event.set()
-
-        ui = EdgeLocalUIServer(runner, port=args.port, on_restart_requested=_request_restart)
-        host, port = ui.start()
-        url = f"http://{host}:{port}"
-        print(f"[better-me-edge] Local Companion UI listening on {url}", flush=True)
-        if not args.no_browser:
-            try:
-                webbrowser.open(url)
-            except Exception:  # noqa: BLE001
-                pass
-        try:
-            runner.run_forever(stop_event=stop_event)
-        finally:
-            ui.stop()
-
-        if restart_state["requested"]:
-            if os.environ.get("BETTER_ME_MANAGED_BY_APP") == "1":
-                return EXIT_CODE_RESTART
-            from better_me_edge.updater import read_active_runtime
-
-            active_rt = read_active_runtime(config.edge_home)
-            env = dict(os.environ)
-            if active_rt and active_rt.get("path"):
-                prev_pp = env.get("PYTHONPATH", "")
-                env["PYTHONPATH"] = f"{active_rt['path']}{os.pathsep}{prev_pp}" if prev_pp else str(active_rt["path"])
-            if getattr(sys, "frozen", False):
-                cmd = [sys.executable, *sys.argv[1:]]
-            else:
-                cmd = [sys.executable, "-m", "better_me_edge.cli", *sys.argv[1:]]
-            if sys.platform == "win32":
-                flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-                subprocess.Popen(cmd, env=env, creationflags=flags, close_fds=True)
-                return 0
-            os.execve(sys.executable, cmd, env)
+        srv = EdgeIPCServer(runner, in_stream=sys.stdin, out_stream=ipc_out)
+        restart_requested = srv.serve()
+        if restart_requested:
+            return EXIT_CODE_RESTART
         return 0
 
     return 0

@@ -152,20 +152,32 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Build standalone better-me-edge.exe via PyInstaller
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+      - name: Build headless better-me-edge.exe via PyInstaller
         shell: pwsh
         run: |
           python -m pip install --upgrade pip pyinstaller
           pyinstaller --onefile --name better-me-edge --paths src `
+            --hidden-import better_me_edge.ipc `
             --hidden-import better_me_edge.mcp_server `
-            --hidden-import better_me_edge.local_ui `
             --hidden-import better_me_edge.updater `
             --hidden-import better_me_protocol.redact `
             --hidden-import better_me_protocol.releases `
             --hidden-import better_me_protocol.schema `
             src/better_me_edge/cli.py
           .\dist\better-me-edge.exe --help
+      - name: Build native Windows WPF BetterMeEdge.exe
+        shell: pwsh
+        run: |
+          dotnet publish windows/BetterMeEdge/BetterMeEdge.csproj `
+            -c Release -r win-x64 --self-contained true `
+            -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
+            -p:EnableCompressionInSingleFile=true `
+            -o dist-wpf
           New-Item -ItemType Directory -Force dist-win | Out-Null
+          Copy-Item dist-wpf\BetterMeEdge.exe dist-win\
           Copy-Item dist\better-me-edge.exe dist-win\
           Copy-Item windows\install-edge.ps1 dist-win\
           Compress-Archive -Force -Path dist-win\* -DestinationPath dist\BetterMe-Edge-windows-x64.zip

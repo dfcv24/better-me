@@ -17,7 +17,7 @@ from better_me.people import PeopleGraph
 from better_me.workspace import Workspace
 from better_me_edge.client import BrainClient
 from better_me_edge.config import EdgeConfig
-from better_me_edge.local_ui import EdgeLocalUIServer
+from better_me_edge.ipc import EdgeIPCServer
 from better_me_edge.mcp_server import ReadOnlyEdgeMCPServer
 from better_me_edge.runner import EdgeRunner
 
@@ -198,43 +198,42 @@ class TestPhase4MCPAndEdgeUI(unittest.TestCase):
         ctx_payload = json.loads(responses[5]["result"]["content"][0]["text"])
         self.assertIn("开源 v0.4", ctx_payload["sections"]["threads"])
 
-    def test_edge_local_ui_server_pair_project_and_status(self) -> None:
-        fresh_cfg = EdgeConfig.load(self.root / "edge_ui_home")
+    def test_edge_ipc_server_pair_project_settings_and_status(self) -> None:
+        fresh_cfg = EdgeConfig.load(self.root / "edge_ipc_home")
         fresh_cfg.enable_wechat = False
         runner = EdgeRunner(fresh_cfg)
-        ui = EdgeLocalUIServer(runner, port=0)
-        host, port = ui.start()
-        ui_url = f"http://{host}:{port}"
-        try:
-            st_html, body_html = _http(f"{ui_url}/")
-            self.assertEqual(st_html, 200)
-            self.assertIn("Better Me Edge", body_html.get("html", ""))
+        ipc = EdgeIPCServer(runner)
 
-            pair_info = self.brain_svc.registry.create_pair_code(ttl_seconds=300, brain_url=self.brain_url)
-            st_p, body_p = _http(
-                f"{ui_url}/api/pair",
-                method="POST",
-                payload={"uri": pair_info["pairing_uri"], "device_name": "Windows Office PC"},
-            )
-            self.assertEqual(st_p, 200, body_p)
-            self.assertNotIn("device_token", body_p)
+        pair_info = self.brain_svc.registry.create_pair_code(ttl_seconds=300, brain_url=self.brain_url)
+        pair_res = ipc.handle_request("pair", {"uri": pair_info["pairing_uri"], "device_name": "Windows Office PC"})
+        self.assertNotIn("device_token", pair_res)
+        self.assertIn("device_id", pair_res)
 
-            proj_dir = self.root / "my_proj"
-            proj_dir.mkdir()
-            st_pr, body_pr = _http(
-                f"{ui_url}/api/project",
-                method="POST",
-                payload={"path": str(proj_dir), "policy": "local_only", "git_watch": True},
-            )
-            self.assertEqual(st_pr, 200, body_pr)
-            self.assertEqual(body_pr["policy"], "local_only")
+        proj_dir = self.root / "my_proj"
+        proj_dir.mkdir()
+        pr_res = ipc.handle_request(
+            "project_upsert",
+            {"path": str(proj_dir), "policy": "local_only", "git_watch": True},
+        )
+        self.assertEqual(pr_res["rule"]["policy"], "local_only")
+        self.assertEqual(len(pr_res["project_rules"]), 1)
 
-            st_st, body_st = _http(f"{ui_url}/api/status")
-            self.assertEqual(st_st, 200)
-            self.assertEqual(body_st["doctor"]["overall"], "green")
-            self.assertNotIn("device_token", body_st["config"])
-        finally:
-            ui.stop()
+        st_res = ipc.handle_request("status", {})
+        self.assertEqual(st_res["doctor"]["overall"], "green")
+        self.assertNotIn("device_token", st_res["config"])
+
+        upd_res = ipc.handle_request("update_settings", {"enable_git_docs": False, "sync_interval_seconds": 30})
+        self.assertTrue(upd_res["ok"])
+        self.assertFalse(upd_res["config"]["enable_git_docs"])
+        self.assertEqual(upd_res["config"]["sync_interval_seconds"], 30)
+
+        rm_res = ipc.handle_request("project_remove", {"path": str(proj_dir)})
+        self.assertTrue(rm_res["removed"])
+        self.assertEqual(rm_res["project_rules"], [])
+
+        unpair_res = ipc.handle_request("unpair", {})
+        self.assertTrue(unpair_res["ok"])
+        self.assertFalse(runner.config.is_paired)
 
 
 if __name__ == "__main__":

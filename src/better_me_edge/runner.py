@@ -61,6 +61,7 @@ class EdgeRunner:
         git_collector: GitDocsCollector | None = None,
         wechat_collector: WeChatEdgeCollector | None = None,
         notifier: Callable[[str, str], bool] = send_desktop_notification,
+        logger: Callable[[str], None] | None = None,
     ) -> None:
         self.config = config
         self.store = store or EdgeStore(config.db_path)
@@ -69,6 +70,7 @@ class EdgeRunner:
         self.git_collector = git_collector or GitDocsCollector(config, self.store)
         self.wechat_collector = wechat_collector or WeChatEdgeCollector(config, self.store)
         self.notifier = notifier
+        self._logger = logger
         self.pocket_count: int = 0
         self.last_auth_error: str = ""
         self._sync_lock = threading.Lock()
@@ -76,7 +78,18 @@ class EdgeRunner:
         self._sse_thread: threading.Thread | None = None
         self._sse_stop: threading.Event | None = None
         self._sse_thread_stop: threading.Event | None = None
+        self._sse_on_event: Callable[[str, str, dict[str, Any]], None] | None = None
+        self._sse_on_auth_error: Callable[[str], None] | None = None
         self._auth_err_notified: bool = False
+
+    def _log(self, message: str) -> None:
+        if self._logger is not None:
+            try:
+                self._logger(message)
+            except Exception:  # noqa: BLE001
+                pass
+            return
+        print(message, flush=True)
 
     def detect_self_identities(self) -> list[dict[str, str]]:
         identities: list[dict[str, str]] = []
@@ -116,7 +129,13 @@ class EdgeRunner:
 
     def flush_queue(self, *, limit: int = 50, now_ts: float | None = None) -> dict[str, Any]:
         if not self.config.is_paired:
-            return {"sent": 0, "retried": 0, "dead_letter": 0, "auth_error": "Edge is not paired with a Brain yet."}
+            return {
+                "sent": 0,
+                "retried": 0,
+                "dead_letter": 0,
+                "auth_error": "Edge is not paired with a Brain yet.",
+                "queue": self.store.queue_stats(),
+            }
 
         sent = 0
         retried = 0
@@ -178,7 +197,12 @@ class EdgeRunner:
         stop_event: threading.Event,
         *,
         on_event: Callable[[str, str, dict[str, Any]], None] | None = None,
+        on_auth_error: Callable[[str], None] | None = None,
     ) -> threading.Thread | None:
+        if on_event is not None:
+            self._sse_on_event = on_event
+        if on_auth_error is not None:
+            self._sse_on_auth_error = on_auth_error
         if not self.config.is_paired or not self.config.enable_notifications:
             return None
 
@@ -191,6 +215,8 @@ class EdgeRunner:
             composite_stop = _CompositeStopEvent(stop_event, inner_stop)
             self._auth_err_notified = False
             last_eid = self.store.get_kv("last_sse_event_id", "")
+            event_cb = self._sse_on_event
+            auth_cb = self._sse_on_auth_error
 
             def _handle_event(eid: str, ename: str, data: dict[str, Any]) -> None:
                 if composite_stop.is_set():
@@ -204,13 +230,18 @@ class EdgeRunner:
                     self.notifier(title, body)
                 elif ename == "pocket_update":
                     self.pocket_count = int(data.get("on_next_chat_count") or 0)
-                if on_event is not None:
-                    on_event(eid, ename, data)
+                if event_cb is not None:
+                    event_cb(eid, ename, data)
 
             def _on_auth_err(msg: str) -> None:
                 if composite_stop.is_set():
                     return
                 self.last_auth_error = msg
+                if auth_cb is not None:
+                    try:
+                        auth_cb(msg)
+                    except Exception:  # noqa: BLE001
+                        pass
                 if not self._auth_err_notified:
                     self._auth_err_notified = True
                     self.notifier("设备连接已失效", "请在 Better Me Edge 中重新配对 Brain。")
@@ -225,6 +256,15 @@ class EdgeRunner:
             t.start()
             self._sse_thread = t
             return t
+
+    def stop_notification_thread(self) -> None:
+        """Stop any running SSE notification listener."""
+        with self._sse_lock:
+            if self._sse_thread_stop is not None:
+                self._sse_thread_stop.set()
+            self._sse_thread = None
+            self._sse_thread_stop = None
+            self._auth_err_notified = False
 
     def ensure_notification_thread(self) -> threading.Thread | None:
         """Start SSE notification thread dynamically after pairing if not already running."""
@@ -244,7 +284,14 @@ class EdgeRunner:
         stop = self._sse_stop or threading.Event()
         return self.start_notification_thread(stop)
 
-    def run_forever(self, *, stop_event: threading.Event | None = None) -> None:
+    def run_forever(
+        self,
+        *,
+        stop_event: threading.Event | None = None,
+        on_event: Callable[[str, str, dict[str, Any]], None] | None = None,
+        on_auth_error: Callable[[str], None] | None = None,
+        on_sync: Callable[[dict[str, Any]], None] | None = None,
+    ) -> None:
         stop = stop_event or threading.Event()
         with self._sse_lock:
             if self._sse_stop is not None and self._sse_stop is not stop and self._sse_thread_stop is not None:
@@ -252,6 +299,10 @@ class EdgeRunner:
                 self._sse_thread = None
                 self._sse_thread_stop = None
             self._sse_stop = stop
+        if on_event is not None:
+            self._sse_on_event = on_event
+        if on_auth_error is not None:
+            self._sse_on_auth_error = on_auth_error
 
         prev_sigterm = None
         if threading.current_thread() is threading.main_thread() and hasattr(signal, "SIGTERM"):
@@ -261,30 +312,38 @@ class EdgeRunner:
             except (ValueError, OSError):
                 prev_sigterm = None
 
-        sse_thread = self.start_notification_thread(stop)
+        sse_thread = self.start_notification_thread(stop, on_event=on_event, on_auth_error=on_auth_error)
         interval = max(5, int(self.config.sync_interval_seconds))
-        print(
+        self._log(
             f"[better-me-edge] running (device={self.config.device_name}, "
-            f"brain={self.config.brain_url or 'UNPAIRED'}, interval={interval}s)",
-            flush=True,
+            f"brain={self.config.brain_url or 'UNPAIRED'}, interval={interval}s)"
         )
         try:
             while not stop.is_set():
-                if self.config.is_paired and (self._sse_thread is None or not self._sse_thread.is_alive()):
+                if (
+                    self.config.is_paired
+                    and self.config.enable_notifications
+                    and (self._sse_thread is None or not self._sse_thread.is_alive())
+                ):
                     sse_thread = self.start_notification_thread(stop)
                 try:
                     res = self.sync_once()
+                    if on_sync is not None:
+                        try:
+                            on_sync(res)
+                        except Exception:  # noqa: BLE001
+                            pass
                     fl = res["flushed"]
                     if fl.get("sent") or fl.get("dead_letter") or fl.get("auth_error"):
-                        print(
+                        self._log(
                             f"[better-me-edge] sync: sent={fl['sent']} retried={fl['retried']} "
                             f"dead={fl['dead_letter']} pending={fl['queue']['pending']}"
-                            + (f" auth_error={fl['auth_error']}" if fl.get("auth_error") else ""),
-                            flush=True,
+                            + (f" auth_error={fl['auth_error']}" if fl.get("auth_error") else "")
                         )
                 except Exception as exc:  # noqa: BLE001
                     safe_err, _ = redact_secrets(str(exc))
-                    print(f"[better-me-edge] sync error: {safe_err}", flush=True)
+                    self._log(f"[better-me-edge] sync error: {safe_err}")
+                interval = max(5, int(self.config.sync_interval_seconds))
                 stop.wait(interval)
         except KeyboardInterrupt:
             stop.set()
@@ -301,7 +360,7 @@ class EdgeRunner:
                     signal.signal(signal.SIGTERM, prev_sigterm)
                 except (ValueError, OSError):
                     pass
-            print("\n[better-me-edge] stopped.", flush=True)
+            self._log("[better-me-edge] stopped.")
 
     def doctor(self) -> dict[str, Any]:
         """Traffic-light self-check report (redacted & safe to copy into GitHub issues)."""

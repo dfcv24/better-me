@@ -69,16 +69,17 @@ git clone https://github.com/dfcv24/better-me.git && cd better-me
 
 从 **[GitHub Releases](https://github.com/dfcv24/better-me/releases)** 直接下载对应平台的安装包：
 
-- **macOS（`BetterMe-Edge-macos.dmg`）**：拖入应用程序并打开，粘贴 `bm://pair?...` 配对串即可。*（开源安装包未做 Apple 公证，首次打开若被系统拦截，请右键选「打开」或终端执行 `xattr -cr "/Applications/Better Me Edge.app"`；运行依赖本机 Python 3。）*
-- **Windows（`BetterMe-Edge-windows-x64.zip`）**：解压后，**在解压目录内**打开 PowerShell 运行：
+- **macOS（`BetterMe-Edge-macos.dmg`）**：原生 Swift/AppKit 菜单栏客户端（无网页、无 Electron）。拖入应用程序并打开，粘贴或直接点击 `bm://pair?...` 配对串即可；内置原生毛玻璃交互通知、目录选择器、快聊与一键热更新。*（开源安装包未做 Apple 公证，首次打开若被系统拦截，请右键选「打开」或终端执行 `xattr -cr "/Applications/Better Me Edge.app"`；运行依赖本机 Python 3。）*
+- **Windows（`BetterMe-Edge-windows-x64.zip`）**：原生 C#/.NET 8 WPF 系统托盘客户端（`BetterMeEdge.exe` + 无头核心 `better-me-edge.exe`，无网页、无 Electron）。解压后可直接双击运行 `BetterMeEdge.exe`，或在解压目录内运行安装脚本完成系统集成：
   ```powershell
   powershell -ExecutionPolicy Bypass -File install-edge.ps1
   ```
-  *（请勿直接双击命令行程序 `better-me-edge.exe`；`install-edge.ps1` 会自动安装到 `%LOCALAPPDATA%\BetterMeEdge`、写入用户 `PATH`、注册开机自启并自动打开 `http://127.0.0.1:8791`。）*
+  *（`install-edge.ps1` 会自动安装到 `%LOCALAPPDATA%\BetterMeEdge`、把 `better-me-edge` 写入用户 `PATH` 供 MCP 使用、注册 `bm://` 配对协议、创建开始菜单快捷方式并开启登录自启。）*
 - **Android（`BetterMe-Edge-android.apk`）**：安装 APK 后，用手机系统相机直接扫第 2 步二维码（通过 `bm://pair` 深链直接唤起 App 填入，确认即可）或在 App 内粘贴配对串，即可接收前台服务 SSE 原生推送、通知栏一键批准/忽略、快聊、离线速记与系统分享，零 Google FCM 依赖。
-- **源码运行本地控制页**：
+- **Linux / 无头命令行运行**：
   ```bash
-  PYTHONPATH=src python3 -m better_me_edge.cli ui   # 打开 http://127.0.0.1:8791
+  PYTHONPATH=src python3 -m better_me_edge.cli pair "bm://pair?..."
+  PYTHONPATH=src python3 -m better_me_edge.cli run
   ```
 
 *（可选）* **把 Brain 长期记忆通过只读 MCP 反哺给桌面 Coding Agent**（Antigravity / Codex / Claude Code / Cursor）：

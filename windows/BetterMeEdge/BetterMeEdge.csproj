@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <AssemblyName>BetterMeEdge</AssemblyName>
+    <RootNamespace>BetterMeEdge</RootNamespace>
+    <Version>0.4.6</Version>
+    <Product>Better Me Edge</Product>
+    <Description>Native Windows desktop companion for Better Me Brain</Description>
+  </PropertyGroup>
+</Project>

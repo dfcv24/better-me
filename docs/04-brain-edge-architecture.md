@@ -456,10 +456,10 @@ Brain 在现有 `src/better_me/` 基础上做 **4 项增量改造**，保持核�
 3. **原生安装（家庭 Mac mini 首选 / Ubuntu 极客备选）**：
    - `install-brain.sh --native` 自动装 `uv`、拉齐环境并注册 `launchd`（macOS）或 `systemd --user`（Ubuntu）。
 
-### 6.2 Edge 分发（Mac / Windows 独立成品）
+### 6.2 Edge 分发（Mac / Windows 各自原生客户端，无本地网页与 Electron）
 
-- **macOS**：将现有 `macos/BetterMeMenuBar.swift` 瘦身为极简纯粹的 **`Better Me Edge.app`**（去掉模型、飞书、冷启动 UI，聚焦：粘贴配对码、采集源开关、项目白名单、完全磁盘访问权限一键跳转、系统原生通知与轻量快聊、红绿灯状态与队列监控）。通过 GitHub Actions 将轻量 Edge 核心与嵌入式 Python 打包进 App Bundle 内部（摆脱对本地源码目录 `BetterMeProjectRoot` 的强依赖），签名公证发布 **`BetterMe-Edge.dmg`**，彻底解决更新重编丢权限问题。
-- **Windows**：复用完全相同的 `better_me_edge` 内核，搭配极轻系统托盘图标 + 本机浏览器极简配置页（`http://127.0.0.1:8791`），打包发布免环境 **`BetterMe-Edge-Setup.exe`**（后续产品定型后，Mac/Win 壳层可按需统一迁往 Tauri，协议零改动）。
+- **macOS**：独立原生 Swift/AppKit 客户端 **`Better Me Edge.app`**（`macos/BetterMeEdge.swift`，由 `macos/build_edge_app.py` 编译打包），通过 stdio JSON-Lines IPC（`better-me-edge ipc`）驱动内置的无头 `better_me_edge` 核心（零本地 HTTP 端口、零浏览器标签页）。提供原生菜单栏状态与兜里备料数、原生毛玻璃可点击交互通知、原生 4 Tab 窗口（总览与配对 / 采集与隐私目录选择器 / 快捷对话 / 运行日志）、`bm://` 深链、完全磁盘访问权限一键跳转与 SHA-256 一键热更新，打包发布 **`BetterMe-Edge-macos.dmg`**。
+- **Windows**：独立原生 C#/.NET 8 WPF 客户端 **`BetterMeEdge.exe`**（`windows/BetterMeEdge/`），同样通过 stdio JSON-Lines IPC 驱动无头 `better-me-edge.exe` 核心（零本地 HTTP 端口、零浏览器标签页）。提供原生系统托盘、Windows 原生交互式弹窗通知、原生 4 Tab 窗口、开机自启可视化开关、`bm://` 协议注册、用户 `PATH`（供 MCP 使用）与 SHA-256 一键热更新，由 GitHub Actions `windows-latest` 自包含发布 **`BetterMe-Edge-windows-x64.zip`**。
 
 ### 6.3 红绿灯自检、灾备与平滑迁移
 

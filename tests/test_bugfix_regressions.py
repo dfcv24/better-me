@@ -48,7 +48,7 @@ from better_me_edge.client import BrainClient, BrainClientError
 from better_me_edge.collectors.agent_logs import AgentLogsCollector
 from better_me_edge.collectors.wechat_macos import WeChatMacOSEdgeCollector
 from better_me_edge.config import EdgeConfig
-from better_me_edge.local_ui import EdgeLocalUIServer
+from better_me_edge.ipc import EdgeIPCServer
 from better_me_edge.mcp_server import ReadOnlyEdgeMCPServer
 from better_me_edge.queue import EdgeStore
 from better_me_edge.runner import EdgeRunner
@@ -462,48 +462,33 @@ class TestEdgeAndCLIRegressions(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def test_edge_local_ui_blocks_csrf_and_dns_rebinding(self) -> None:
+    def test_edge_ipc_framing_redaction_and_clean_eof_shutdown(self) -> None:
         cfg = EdgeConfig.load(self.root / "edge")
         cfg.enable_wechat = False
         runner = EdgeRunner(cfg)
-        ui = EdgeLocalUIServer(runner, port=0)
-        host, port = ui.start()
-        url = f"http://{host}:{port}"
-        try:
-            # 1. Cross-origin POST with text/plain blocked (403 / 415)
-            req_plain = urllib.request.Request(
-                f"{url}/api/pair",
-                data=b'{"uri":"bm://pair?url=https://evil.example&code=1234"}',
-                headers={"Content-Type": "text/plain", "Origin": "https://evil.example"},
-                method="POST",
-            )
-            with self.assertRaises(urllib.error.HTTPError) as ctx1:
-                urllib.request.urlopen(req_plain, timeout=5)
-            self.assertEqual(ctx1.exception.code, 403)
 
-            # 2. Same-origin browser POST without X-Edge-CSRF blocked
-            req_no_csrf = urllib.request.Request(
-                f"{url}/api/pair",
-                data=b'{"uri":"bm://pair?url=https://evil.example&code=1234"}',
-                headers={"Content-Type": "application/json", "Origin": url},
-                method="POST",
-            )
-            with self.assertRaises(urllib.error.HTTPError) as ctx2:
-                urllib.request.urlopen(req_no_csrf, timeout=5)
-            self.assertEqual(ctx2.exception.code, 403)
+        in_lines = "\n".join(
+            [
+                "not valid json",
+                json.dumps({"id": "r1", "method": "status"}),
+                json.dumps({"id": "r2", "method": "unknown sk-secret12345678901234567890"}),
+                json.dumps({"id": "r3", "method": "shutdown"}),
+            ]
+        ) + "\n"
+        out_buf = io.StringIO()
+        ipc = EdgeIPCServer(runner, in_stream=io.StringIO(in_lines), out_stream=out_buf)
+        restart_flag = ipc.serve(run_background_loop=False)
+        self.assertFalse(restart_flag)
 
-            # 3. Non-JSON Content-Type without Origin blocked with 415
-            req_ct = urllib.request.Request(
-                f"{url}/api/sync-once",
-                data=b"{}",
-                headers={"Content-Type": "text/plain"},
-                method="POST",
-            )
-            with self.assertRaises(urllib.error.HTTPError) as ctx3:
-                urllib.request.urlopen(req_ct, timeout=5)
-            self.assertEqual(ctx3.exception.code, 415)
-        finally:
-            ui.stop()
+        frames = [json.loads(line) for line in out_buf.getvalue().splitlines() if line.strip()]
+        self.assertTrue(any(f.get("type") == "ready" for f in frames))
+
+        by_id = {f.get("id"): f for f in frames if f.get("type") == "response" and f.get("id")}
+        self.assertTrue(by_id["r1"]["ok"])
+        self.assertNotIn("device_token", by_id["r1"]["result"]["config"])
+        self.assertFalse(by_id["r2"]["ok"])
+        self.assertNotIn("sk-secret12345678901234567890", by_id["r2"]["error"])
+        self.assertTrue(by_id["r3"]["ok"])
 
     def test_agent_logs_preserves_codex_ignore_across_slices_and_redacts_actions_summary(self) -> None:
         cfg = EdgeConfig.load(self.root / "edge_ag")

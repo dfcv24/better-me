@@ -33,3 +33,25 @@ jobs:
         env:
           PYTHONPATH: src
         run: python -m unittest discover -s tests -v
+
+  macos-edge-build:
+    name: Build Native macOS Edge App (Swift/AppKit)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Compile Better Me Edge.app
+        run: python3 macos/build_edge_app.py --output-dir dist
+
+  windows-edge-build:
+    name: Build Native Windows Edge App (C#/.NET 8 WPF)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+      - name: Build BetterMeEdge WPF
+        run: dotnet build windows/BetterMeEdge/BetterMeEdge.csproj -c Release

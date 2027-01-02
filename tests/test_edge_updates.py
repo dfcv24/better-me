@@ -19,7 +19,7 @@ from better_me.workspace import Workspace
 from better_me_edge import __version__ as EDGE_VERSION
 from better_me_edge.client import BrainClient, BrainClientError
 from better_me_edge.config import EdgeConfig
-from better_me_edge.local_ui import EdgeLocalUIServer
+from better_me_edge.ipc import EdgeIPCServer
 from better_me_edge.runner import EdgeRunner
 from better_me_edge.updater import (
     RuntimeUpdateError,
@@ -225,7 +225,7 @@ class BrainProxyAndEdgeUpdateTests(unittest.TestCase):
         self.assertEqual(res_cached["source"], "brain_proxy")
         self.assertEqual(self.fetch_calls, 1)
 
-    def test_local_ui_status_and_check_update_endpoint(self) -> None:
+    def test_ipc_status_and_check_update_method(self) -> None:
         self._pair_edge()
         runner = EdgeRunner(self.edge_cfg)
         orig_check = runner.client.check_for_updates
@@ -233,22 +233,16 @@ class BrainProxyAndEdgeUpdateTests(unittest.TestCase):
             force_refresh=force_refresh,
             github_fetcher=lambda: (_ for _ in ()).throw(TimeoutError("blocked")),
         )
-        ui = EdgeLocalUIServer(runner, port=0)
-        host, port = ui.start()
-        try:
-            with urllib.request.urlopen(f"http://{host}:{port}/api/status", timeout=5) as resp:
-                status_data = json.loads(resp.read().decode("utf-8"))
-            self.assertEqual(status_data["edge_version"], EDGE_VERSION)
+        ipc = EdgeIPCServer(runner)
+        status_data = ipc.handle_request("status", {})
+        self.assertEqual(status_data["edge_version"], EDGE_VERSION)
 
-            with urllib.request.urlopen(f"http://{host}:{port}/api/check-update", timeout=5) as resp:
-                upd_data = json.loads(resp.read().decode("utf-8"))
-            self.assertTrue(upd_data["ok"])
-            self.assertEqual(upd_data["source"], "brain_proxy")
-            self.assertEqual(upd_data["latest_version"], "9.9.9")
-            self.assertTrue(upd_data["has_update"])
-            self.assertTrue(upd_data["can_hot_update"])
-        finally:
-            ui.stop()
+        upd_data = ipc.handle_request("check_update", {"force_refresh": False})
+        self.assertTrue(upd_data["ok"])
+        self.assertEqual(upd_data["source"], "brain_proxy")
+        self.assertEqual(upd_data["latest_version"], "9.9.9")
+        self.assertTrue(upd_data["has_update"])
+        self.assertTrue(upd_data["can_hot_update"])
 
     def test_runtime_hot_update_sha256_security_and_install(self) -> None:
         zip_bytes, sha_text = _make_fake_runtime_zip("9.9.9")
@@ -295,7 +289,7 @@ class BrainProxyAndEdgeUpdateTests(unittest.TestCase):
         assert active is not None
         self.assertEqual(active["version"], "9.9.9")
 
-    def test_brain_runtime_proxy_fallback_and_local_ui_apply_update(self) -> None:
+    def test_brain_runtime_proxy_fallback_and_ipc_apply_update(self) -> None:
         # Unauthenticated runtime bundle request -> 401
         req = urllib.request.Request(f"{self.brain_url}/v1/edge/runtime-bundle?tag=v9.9.9", method="GET")
         with self.assertRaises(urllib.error.HTTPError) as ctx:
@@ -311,29 +305,20 @@ class BrainProxyAndEdgeUpdateTests(unittest.TestCase):
             github_fetcher=lambda: (_ for _ in ()).throw(TimeoutError("blocked")),
             direct_downloader=lambda _u, _l: (_ for _ in ()).throw(TimeoutError("blocked")),
         )
-        ui = EdgeLocalUIServer(runner, port=0, on_restart_requested=restarted.set)
-        host, port = ui.start()
-        try:
-            post_req = urllib.request.Request(
-                f"http://{host}:{port}/api/apply-update",
-                data=b'{"force_refresh": true}',
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            with urllib.request.urlopen(post_req, timeout=10) as resp:
-                body = json.loads(resp.read().decode("utf-8"))
-            self.assertTrue(body["ok"])
-            self.assertTrue(body["updated"])
-            self.assertEqual(body["version"], "9.9.9")
-            self.assertEqual(body["source"], "brain_proxy")
-            self.assertTrue(body["restarting"])
-            self.assertTrue(restarted.wait(timeout=2.0))
-            active = read_active_runtime(self.edge_cfg.edge_home)
-            self.assertIsNotNone(active)
-            assert active is not None
-            self.assertEqual(active["version"], "9.9.9")
-        finally:
-            ui.stop()
+        out_buf = io.StringIO()
+        ipc = EdgeIPCServer(runner, in_stream=io.StringIO(""), out_stream=out_buf, on_restart_requested=restarted.set)
+        body = ipc.handle_request("apply_update", {"force_refresh": True})
+        self.assertTrue(body["ok"])
+        self.assertTrue(body["updated"])
+        self.assertEqual(body["version"], "9.9.9")
+        self.assertEqual(body["source"], "brain_proxy")
+        self.assertTrue(body["restarting"])
+        self.assertTrue(restarted.wait(timeout=2.0))
+        self.assertTrue(ipc.restart_requested)
+        active = read_active_runtime(self.edge_cfg.edge_home)
+        self.assertIsNotNone(active)
+        assert active is not None
+        self.assertEqual(active["version"], "9.9.9")
 
 
 if __name__ == "__main__":
