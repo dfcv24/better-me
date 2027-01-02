@@ -370,12 +370,20 @@ class WeChatEdgeCollector:
         keys_ok = bool(keys_m and keys_m.group(2) == "True")
         wxid_m = _INFO_ACTIVE_WXID_RE.search(norm_out)
         wxid = _strip_wechat_dir_suffix(wxid_m.group(1).strip()) if wxid_m else ""
+        ready = bool(keys_ok and wxid)
+        reason = ""
+        if not ready:
+            if not wxid:
+                reason = "未检测到本机微信 4.x 数据（请确认已授完全磁盘访问权限并登录过微信 4.x）"
+            elif not keys_ok:
+                reason = "尚未提取只读密钥（请先退出微信，再点「一键配置微信」并在弹出窗口确认登录一次）"
         return {
             "enabled": self.config.enable_wechat,
             "supported": True,
-            "ready": bool(keys_ok and wxid),
+            "ready": ready,
             "active_wxid": wxid,
             "keys_exist": keys_ok,
+            "reason": reason,
         }
 
     def collect(

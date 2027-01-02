@@ -743,7 +743,19 @@ public partial class MainWindow : Window
 
     private async void SetupWeChat_Click(object sender, RoutedEventArgs e)
     {
-        SetFooter("正在一键安装并配置本机微信组件（可能需要 1-2 分钟）…");
+        var confirm = MessageBox.Show(
+            "仅首次配置需要完成以下步骤（全程严格只读，绝不代发消息）：\n\n" +
+            "1. 请先完全退出当前正在运行的微信，避免登录窗口冲突；\n" +
+            "2. 点击「是」后将自动安装同步组件并弹出临时微信登录窗口，请在里面用手机扫码/确认登录一次；\n" +
+            "3. 获取只读密钥后临时窗口会自动关闭，之后即可正常重新打开微信使用。\n\n" +
+            "是否现在开始配置？",
+            "一键配置微信 4.x 只读采集",
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Information
+        );
+        if (confirm != MessageBoxResult.Yes) return;
+
+        SetFooter("正在一键配置微信（如弹出临时微信窗口，请扫码/确认登录一次）…");
         try
         {
             var data = await _bridge.CallAsync("wechat_setup", new { timeout_seconds = 180 });

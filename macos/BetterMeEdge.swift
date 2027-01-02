@@ -2014,7 +2014,27 @@ final class EdgeMainWindowController: NSWindowController, NSTableViewDataSource,
     }
 
     @objc private func onSetupWechatClicked() {
-        setBusy(true, message: "正在一键安装并配置本机微信组件（可能需要 1-2 分钟）…")
+        let guide = NSAlert()
+        guide.messageText = "一键配置微信 4.x 只读采集"
+        guide.informativeText = """
+        仅首次配置需要完成以下步骤（全程严格只读，绝不代发消息）：
+
+        1. 确认已在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」勾选 Better Me Edge（首次勾选后需重启本应用）；
+        2. 请先完全退出当前正在运行的微信（⌘Q），避免登录窗口冲突；
+        3. 点击「开始配置」后将自动安装同步组件并弹出一个临时微信登录窗口，请在里面用手机扫码/确认登录一次；
+        4. 获取只读密钥后临时窗口会自动关闭，之后即可正常重新打开微信使用。
+        """
+        guide.addButton(withTitle: "开始配置")
+        guide.addButton(withTitle: "去授磁盘权限…")
+        guide.addButton(withTitle: "取消")
+        let choice = guide.runModal()
+        if choice == .alertSecondButtonReturn {
+            onOpenFDAClicked()
+            return
+        }
+        guard choice == .alertFirstButtonReturn else { return }
+
+        setBusy(true, message: "正在一键配置微信（如弹出临时微信窗口，请扫码/确认登录一次）…")
         bridge.call("wechat_setup", params: ["timeout_seconds": 180]) { [weak self] res in
             guard let self else { return }
             self.setBusy(false)
