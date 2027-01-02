@@ -127,7 +127,54 @@ class EdgeRunner:
             "queue": self.store.queue_stats(),
         }
 
-    def flush_queue(self, *, limit: int = 50, now_ts: float | None = None) -> dict[str, Any]:
+    @staticmethod
+    def _describe_sent_item(endpoint: str, payload: dict[str, Any], body: dict[str, Any]) -> list[dict[str, Any]]:
+        """Extract clean, redacted import ledger entries from a successfully uploaded queue item."""
+        if endpoint == "/v1/ingest/chat_batch":
+            channel = str(payload.get("channel") or "wechat").strip() or "wechat"
+            chat_name = redact_secrets(str(payload.get("chat_name") or payload.get("chat_id") or "聊天"))[0][:120]
+            if isinstance(payload.get("days"), list):
+                raw_cnt = sum(len(d.get("messages") or []) for d in payload["days"] if isinstance(d, dict))
+            else:
+                raw_cnt = len(payload.get("messages") or [])
+            ingested = int(body.get("ingested_messages") or raw_cnt or 1)
+            routing = str(body.get("routing_mode") or body.get("status") or "accepted")
+            return [{"source": channel, "title": chat_name, "item_count": ingested, "routing_mode": routing}]
+
+        if endpoint == "/v1/ingest/events":
+            events = payload.get("events") if isinstance(payload.get("events"), list) else [payload]
+            results = body.get("results") if isinstance(body.get("results"), list) else []
+            out: list[dict[str, Any]] = []
+            for idx, ev in enumerate(events):
+                if not isinstance(ev, dict):
+                    continue
+                src = str(ev.get("source") or ev.get("kind") or "event").strip()
+                title = redact_secrets(str(ev.get("title") or src))[0][:140]
+                st = str(results[idx].get("status") if idx < len(results) and isinstance(results[idx], dict) else "accepted")
+                out.append({"source": src, "title": title, "item_count": 1, "routing_mode": st})
+            return out or [{"source": "event", "title": "事件批次", "item_count": 1, "routing_mode": "accepted"}]
+
+        if endpoint == "/v1/ingest/contacts":
+            channel = str(payload.get("channel") or "wechat").strip() or "wechat"
+            cnt = len(payload.get("contacts") or [])
+            return [
+                {
+                    "source": f"{channel}:contacts",
+                    "title": f"联系人快照（{cnt} 位）",
+                    "item_count": cnt,
+                    "routing_mode": "merged",
+                }
+            ]
+
+        return [{"source": endpoint.strip("/") or "edge", "title": endpoint, "item_count": 1, "routing_mode": "accepted"}]
+
+    def flush_queue(
+        self,
+        *,
+        limit: int = 50,
+        now_ts: float | None = None,
+        progress_cb: Callable[[dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]:
         if not self.config.is_paired:
             return {
                 "sent": 0,
@@ -143,12 +190,26 @@ class EdgeRunner:
         auth_err = ""
 
         items = self.store.due_items(limit=limit, now_ts=now_ts)
-        for item in items:
+        total_due = len(items)
+        for idx, item in enumerate(items, start=1):
+            if progress_cb is not None:
+                try:
+                    progress_cb({"phase": "upload", "current": idx, "total": total_due, "sent": sent})
+                except Exception:  # noqa: BLE001
+                    pass
             outcome, status_code, body = self.client.post_ingest(item.endpoint, item.payload)
             if outcome == "ok":
                 self.store.mark_sent(item.id)
                 sent += 1
                 self.last_auth_error = ""
+                for entry in self._describe_sent_item(item.endpoint, item.payload, body):
+                    self.store.record_import(
+                        source=entry["source"],
+                        title=entry["title"],
+                        item_count=entry["item_count"],
+                        routing_mode=entry["routing_mode"],
+                        endpoint=item.endpoint,
+                    )
             elif outcome == "dead_letter":
                 err_msg = f"HTTP {status_code}: {body.get('error') or body}"
                 self.store.mark_dead_letter(item.id, err_msg)
@@ -182,6 +243,7 @@ class EdgeRunner:
         now_ts: float | None = None,
         flush_agents: bool = False,
         git_backfill_commits: int = 0,
+        progress_cb: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         with self._sync_lock:
             collected = self.collect_once(
@@ -189,7 +251,7 @@ class EdgeRunner:
                 flush_agents=flush_agents,
                 git_backfill_commits=git_backfill_commits,
             )
-            flushed = self.flush_queue(now_ts=now_ts)
+            flushed = self.flush_queue(now_ts=now_ts, progress_cb=progress_cb)
             return {"collected": collected, "flushed": flushed}
 
     def start_notification_thread(
@@ -383,6 +445,10 @@ class EdgeRunner:
                 "latency_ms": latency_ms,
                 "protocol_version": brain_info.get("protocol_version"),
                 "brain_version": brain_info.get("brain_version"),
+                "inbox_pending": brain_info.get("inbox_pending", 0),
+                "last_wake_at": brain_info.get("last_wake_at", ""),
+                "digest_status": brain_info.get("digest_status") or {},
+                "cloud_sources": brain_info.get("cloud_sources") or {},
                 "error": redact_secrets(str(brain_info.get("error") or ""))[0],
             },
             "queue": {
@@ -395,4 +461,8 @@ class EdgeRunner:
             "wechat": self.wechat_collector.status(),
         }
         overall = "green" if brain_ok and qstats["dead_letter"] == 0 else "red"
-        return {"overall": overall, "checks": checks}
+        return {
+            "overall": overall,
+            "checks": checks,
+            "imports": self.store.import_summary(recent_limit=30),
+        }

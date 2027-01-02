@@ -37,6 +37,42 @@ private func nowTimeLabel() -> String {
     return fmt.string(from: Date())
 }
 
+private func shortIsoTime(_ raw: String) -> String {
+    let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "T", with: " ")
+    if clean.count >= 16 {
+        return String(clean.prefix(16).dropFirst(5)) // MM-DD HH:mm
+    }
+    return clean
+}
+
+private func friendlySourceName(_ raw: String) -> String {
+    switch raw {
+    case "wechat": return "微信"
+    case "wechat:contacts": return "微信联系人"
+    case "agent:antigravity": return "Antigravity"
+    case "agent:codex": return "Codex"
+    case "agent:claude_code": return "Claude Code"
+    default:
+        if raw.hasPrefix("git:") {
+            return "Git · \(raw.dropFirst(4))"
+        }
+        return raw
+    }
+}
+
+private func friendlyRoutingMode(_ raw: String) -> String {
+    switch raw {
+    case "inbox": return "已进大脑收件箱"
+    case "sample": return "已抽样探路"
+    case "archive_direct": return "已无损归档"
+    case "reopen": return "发言重激活"
+    case "accepted": return "已接收"
+    case "duplicate": return "已去重"
+    case "merged": return "已入图谱"
+    default: return raw.isEmpty ? "已上传" : raw
+    }
+}
+
 private func makeLabel(
     _ text: String,
     size: CGFloat = 12,
@@ -58,6 +94,21 @@ private func makeCard(frame: NSRect) -> NSBox {
     box.fillColor = NSColor.controlBackgroundColor
     box.contentViewMargins = NSSize(width: 12, height: 10)
     return box
+}
+
+private func configureScrollableTextView(_ tv: NSTextView, width: CGFloat, height: CGFloat, font: NSFont) {
+    tv.frame = NSRect(x: 0, y: 0, width: width, height: height)
+    tv.minSize = NSSize(width: 0, height: height)
+    tv.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+    tv.isVerticallyResizable = true
+    tv.isHorizontallyResizable = false
+    tv.autoresizingMask = [.width]
+    tv.textContainer?.containerSize = NSSize(width: max(100, width - 16), height: CGFloat.greatestFiniteMagnitude)
+    tv.textContainer?.widthTracksTextView = true
+    tv.isEditable = false
+    tv.isSelectable = true
+    tv.font = font
+    tv.textContainerInset = NSSize(width: 8, height: 8)
 }
 
 // MARK: - Native App Badge View
@@ -598,32 +649,60 @@ final class EdgeIPCBridge {
     }
 }
 
-// MARK: - Native Tabbed Edge Companion Window (Zero WebView / Zero Browser)
+// MARK: - Native 5-Tab Transparent Edge Window (Zero WebView / Zero Browser)
 
-final class EdgeMainWindowController: NSWindowController, NSTableViewDataSource, NSTableViewDelegate, NSWindowDelegate {
+final class EdgeMainWindowController: NSWindowController, NSTableViewDataSource, NSTableViewDelegate, NSTabViewDelegate, NSWindowDelegate {
     private let bridge: EdgeIPCBridge
+
+    var onDigestMenuTextChanged: ((String?) -> Void)?
 
     private let tabView = NSTabView()
     private let headerVersionLabel = makeLabel("v…", size: 11, weight: .medium, color: .secondaryLabelColor)
     private let footerStatusLabel = makeLabel("就绪", size: 12, color: .secondaryLabelColor)
     private let footerSpinner = NSProgressIndicator()
 
-    // Tab 1: Overview & Pairing
+    // Tab 1: Sources, Live Progress & Recent Imports
     private let brainDot = NSTextField(labelWithString: "●")
-    private let brainStatusLbl = makeLabel("正在检测 Brain 连接…", size: 12)
-    private let queueDot = NSTextField(labelWithString: "●")
-    private let queueStatusLbl = makeLabel("本地队列：--", size: 12)
-    private let agentsStatusLbl = makeLabel("桌面 Agent：--", size: 12, color: .secondaryLabelColor)
-    private let wechatStatusLbl = makeLabel("微信 4.x 只读：--", size: 12, color: .secondaryLabelColor)
-    private let updateStatusLbl = makeLabel("", size: 12, color: .secondaryLabelColor)
-    private let hotUpdateBtn = NSButton(title: "一键热更新并重启", target: nil, action: nil)
+    private let brainStatusLbl = makeLabel("正在检测 Brain 连接…", size: 12, weight: .medium)
+    private let feishuBadgeLbl = makeLabel("", size: 11, color: .secondaryLabelColor)
+    private let digestStatusLbl = makeLabel("Brain 消化进度：等待连接…", size: 12, color: .secondaryLabelColor)
+    private let digestProgressBar = NSProgressIndicator()
 
+    private let liveProgressBar = NSProgressIndicator()
+    private let liveProgressLbl = makeLabel("", size: 11, color: .systemBlue)
+
+    private let wechatSourceDot = NSTextField(labelWithString: "●")
+    private let wechatSourceLbl = makeLabel("微信 4.x 只读：检测中…", size: 12)
+    private let agentsSourceDot = NSTextField(labelWithString: "●")
+    private let agentsSourceLbl = makeLabel("桌面 Agent：检测中…", size: 12)
+    private let gitSourceDot = NSTextField(labelWithString: "●")
+    private let gitSourceLbl = makeLabel("Git 白名单：检测中…", size: 12)
+    private let queueSourceDot = NSTextField(labelWithString: "●")
+    private let queueSourceLbl = makeLabel("本地队列与累计上传：--", size: 12)
+
+    private let updateStatusLbl = makeLabel("", size: 11, color: .secondaryLabelColor)
+    private let hotUpdateBtn = NSButton(title: "一键热更新", target: nil, action: nil)
+
+    private let recentTable = NSTableView()
+    private var recentImports: [[String: Any]] = []
+
+    // Tab 2: Brain Summary (What Brain actually understood & summarized)
+    private let brainSegment = NSSegmentedControl(
+        labels: ["当前活线程", "最近动态", "大脑消化记录", "群聊关注策略"],
+        trackingMode: .selectOne,
+        target: nil,
+        action: nil
+    )
+    private let brainMetaLbl = makeLabel("点击「刷新大脑总结」查看 Brain 最新提炼的线程、记忆与群聊档位。", size: 11, color: .secondaryLabelColor)
+    private let brainContentView = NSTextView()
+    private var cachedOverview: [String: Any]?
+
+    // Tab 3: Pairing & Privacy Settings
     private let pairUriField = NSTextField()
     private let deviceNameField = NSTextField()
     private let pairResultLbl = makeLabel("", size: 12, color: .secondaryLabelColor)
     private let unpairBtn = NSButton(title: "解除配对", target: nil, action: nil)
 
-    // Tab 2: Collectors & Project Privacy
     private let agentLogsCheck = NSButton(checkboxWithTitle: "采集桌面 Agent 会话（Antigravity / Codex / Claude Code，自动降噪脱敏）", target: nil, action: nil)
     private let gitDocsCheck = NSButton(checkboxWithTitle: "采集白名单仓库 Git Commit 摘要与关键文档变更（绝不上传源码）", target: nil, action: nil)
     private let wechatCheck = NSButton(checkboxWithTitle: "启用微信 4.x 本地只读采集（需授予 macOS 完全磁盘访问权限）", target: nil, action: nil)
@@ -635,13 +714,13 @@ final class EdgeMainWindowController: NSWindowController, NSTableViewDataSource,
     private let projectTable = NSTableView()
     private var projectRules: [[String: Any]] = []
 
-    // Tab 3: Quick Chat
+    // Tab 4: Quick Chat
     private let pocketBannerLbl = makeLabel("", size: 12, weight: .medium, color: .systemBlue)
     private let chatTextView = NSTextView()
     private let chatInputField = NSTextField()
     private let chatSendBtn = NSButton(title: "发送", target: nil, action: nil)
 
-    // Tab 4: Logs
+    // Tab 5: Logs
     private let logTextView = NSTextView()
     private var logLines: [String] = []
 
@@ -650,7 +729,7 @@ final class EdgeMainWindowController: NSWindowController, NSTableViewDataSource,
     init(bridge: EdgeIPCBridge) {
         self.bridge = bridge
         let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 660, height: 570),
+            contentRect: NSRect(x: 0, y: 0, width: 740, height: 630),
             styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered,
             defer: false
@@ -670,11 +749,14 @@ final class EdgeMainWindowController: NSWindowController, NSTableViewDataSource,
         showWindow(nil)
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
+        if identifier == "brain" {
+            refreshBrainOverview()
+        }
     }
 
     func fillPairingURI(_ uri: String) {
         pairUriField.stringValue = uri
-        showTab("overview")
+        showTab("settings")
         setFooter("已从配对链接填入配对串，点击「一键配对」即可绑定 Brain。")
     }
 
@@ -697,8 +779,31 @@ final class EdgeMainWindowController: NSWindowController, NSTableViewDataSource,
         }
     }
 
+    func updateLiveProgress(_ data: [String: Any]) {
+        let active = (data["active"] as? Bool) ?? false
+        let pct = (data["percent"] as? NSNumber)?.doubleValue ?? 0
+        let detail = (data["detail"] as? String) ?? ""
+        if active {
+            liveProgressBar.isHidden = false
+            liveProgressLbl.isHidden = false
+            if pct > 0 {
+                liveProgressBar.isIndeterminate = false
+                liveProgressBar.doubleValue = min(100, max(0, pct))
+            } else {
+                liveProgressBar.isIndeterminate = true
+                liveProgressBar.startAnimation(nil)
+            }
+            liveProgressLbl.stringValue = detail.isEmpty ? "正在执行同步任务…" : detail
+            setFooter(liveProgressLbl.stringValue)
+        } else {
+            liveProgressBar.stopAnimation(nil)
+            liveProgressBar.isHidden = true
+            liveProgressLbl.isHidden = true
+        }
+    }
+
     func refreshStatus() {
-        setBusy(true, message: "正在刷新状态…")
+        setBusy(true, message: "正在刷新接入状态与导入进度…")
         bridge.call("status") { [weak self] res in
             guard let self else { return }
             self.setBusy(false)
@@ -711,51 +816,75 @@ final class EdgeMainWindowController: NSWindowController, NSTableViewDataSource,
         }
     }
 
+    func refreshBrainOverview() {
+        setBusy(true, message: "正在从 Brain 拉取最新总结与记忆快照…")
+        bridge.call("brain_overview") { [weak self] res in
+            guard let self else { return }
+            self.setBusy(false)
+            switch res {
+            case .success(let data):
+                self.cachedOverview = data
+                self.renderBrainOverview()
+                self.setFooter("已刷新 Brain 最新总结")
+            case .failure(let err):
+                self.brainMetaLbl.stringValue = "拉取大脑总结失败：\(err.localizedDescription)"
+                self.brainMetaLbl.textColor = .systemRed
+                self.setFooter("拉取大脑总结失败", isError: true)
+            }
+        }
+    }
+
     private func buildUI(in win: NSWindow) {
-        let root = NSView(frame: NSRect(x: 0, y: 0, width: 660, height: 570))
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 740, height: 630))
         win.contentView = root
 
         // Header
-        let badge = EdgeBadgeView(frame: NSRect(x: 20, y: 514, width: 38, height: 38))
+        let badge = EdgeBadgeView(frame: NSRect(x: 20, y: 574, width: 38, height: 38))
         root.addSubview(badge)
 
         let titleLbl = makeLabel("Better Me Edge", size: 16, weight: .semibold)
-        titleLbl.frame = NSRect(x: 68, y: 532, width: 170, height: 20)
+        titleLbl.frame = NSRect(x: 68, y: 592, width: 170, height: 20)
         root.addSubview(titleLbl)
 
-        headerVersionLabel.frame = NSRect(x: 214, y: 534, width: 120, height: 16)
+        headerVersionLabel.frame = NSRect(x: 214, y: 594, width: 120, height: 16)
         root.addSubview(headerVersionLabel)
 
-        let subLbl = makeLabel("macOS 原生菜单栏伴侣 · 无感采集、断网缓传、原生毛玻璃推送与只读 MCP", size: 12, color: .secondaryLabelColor)
-        subLbl.frame = NSRect(x: 68, y: 513, width: 560, height: 16)
+        let subLbl = makeLabel("macOS 原生伴侣 · 全透明采集与消化进度、实时核验大脑总结、原生交互推送", size: 12, color: .secondaryLabelColor)
+        subLbl.frame = NSRect(x: 68, y: 573, width: 640, height: 16)
         root.addSubview(subLbl)
 
         // Tabs
-        tabView.frame = NSRect(x: 18, y: 52, width: 624, height: 452)
+        tabView.frame = NSRect(x: 18, y: 52, width: 704, height: 512)
+        tabView.delegate = self
         root.addSubview(tabView)
 
         let t1 = NSTabViewItem(identifier: "overview")
-        t1.label = "总览与配对"
+        t1.label = "接入与进度"
         t1.view = buildOverviewTab()
         tabView.addTabViewItem(t1)
 
-        let t2 = NSTabViewItem(identifier: "collectors")
-        t2.label = "采集与隐私"
-        t2.view = buildCollectorsTab()
+        let t2 = NSTabViewItem(identifier: "brain")
+        t2.label = "大脑总结"
+        t2.view = buildBrainSummaryTab()
         tabView.addTabViewItem(t2)
 
-        let t3 = NSTabViewItem(identifier: "chat")
-        t3.label = "快捷对话"
-        t3.view = buildChatTab()
+        let t3 = NSTabViewItem(identifier: "settings")
+        t3.label = "配对与隐私"
+        t3.view = buildSettingsTab()
         tabView.addTabViewItem(t3)
 
-        let t4 = NSTabViewItem(identifier: "logs")
-        t4.label = "运行日志"
-        t4.view = buildLogsTab()
+        let t4 = NSTabViewItem(identifier: "chat")
+        t4.label = "快捷对话"
+        t4.view = buildChatTab()
         tabView.addTabViewItem(t4)
 
+        let t5 = NSTabViewItem(identifier: "logs")
+        t5.label = "运行日志"
+        t5.view = buildLogsTab()
+        tabView.addTabViewItem(t5)
+
         // Footer
-        let sep = NSBox(frame: NSRect(x: 0, y: 46, width: 660, height: 1))
+        let sep = NSBox(frame: NSRect(x: 0, y: 46, width: 740, height: 1))
         sep.boxType = .separator
         root.addSubview(sep)
 
@@ -765,226 +894,336 @@ final class EdgeMainWindowController: NSWindowController, NSTableViewDataSource,
         footerSpinner.frame = NSRect(x: 18, y: 15, width: 16, height: 16)
         root.addSubview(footerSpinner)
 
-        footerStatusLabel.frame = NSRect(x: 40, y: 14, width: 470, height: 18)
+        footerStatusLabel.frame = NSRect(x: 40, y: 14, width: 550, height: 18)
         footerStatusLabel.lineBreakMode = .byTruncatingTail
         root.addSubview(footerStatusLabel)
 
         let copyMcpBtn = NSButton(title: "复制 MCP 配置", target: self, action: #selector(onCopyMCPClicked))
         copyMcpBtn.bezelStyle = .rounded
         copyMcpBtn.controlSize = .small
-        copyMcpBtn.frame = NSRect(x: 526, y: 11, width: 116, height: 24)
+        copyMcpBtn.frame = NSRect(x: 606, y: 11, width: 116, height: 24)
         root.addSubview(copyMcpBtn)
     }
 
-    // MARK: Tab 1 — Overview & Pairing
+    func tabView(_ tabView: NSTabView, didSelect tabViewItem: NSTabViewItem?) {
+        if (tabViewItem?.identifier as? String) == "brain" {
+            refreshBrainOverview()
+        }
+    }
+
+    // MARK: Tab 1 — Sources, Live Progress & Recent Imports
 
     private func buildOverviewTab() -> NSView {
-        let v = NSView(frame: NSRect(x: 0, y: 0, width: 604, height: 408))
+        let v = NSView(frame: NSRect(x: 0, y: 0, width: 684, height: 468))
 
-        // Health Card
-        let healthCard = makeCard(frame: NSRect(x: 8, y: 204, width: 588, height: 194))
-        v.addSubview(healthCard)
+        // Card 1: Brain Connection & Digestion Progress
+        let topCard = makeCard(frame: NSRect(x: 8, y: 332, width: 668, height: 128))
+        v.addSubview(topCard)
 
-        let hTitle = makeLabel("红绿灯状态体检", size: 13, weight: .semibold)
-        hTitle.frame = NSRect(x: 14, y: 162, width: 200, height: 18)
-        healthCard.addSubview(hTitle)
+        brainDot.font = NSFont.systemFont(ofSize: 13)
+        brainDot.textColor = .systemGray
+        brainDot.frame = NSRect(x: 14, y: 98, width: 16, height: 18)
+        topCard.addSubview(brainDot)
+
+        brainStatusLbl.frame = NSRect(x: 32, y: 98, width: 410, height: 18)
+        brainStatusLbl.lineBreakMode = .byTruncatingTail
+        topCard.addSubview(brainStatusLbl)
+
+        feishuBadgeLbl.alignment = .right
+        feishuBadgeLbl.frame = NSRect(x: 448, y: 99, width: 142, height: 16)
+        topCard.addSubview(feishuBadgeLbl)
 
         let refBtn = NSButton(title: "刷新", target: self, action: #selector(onRefreshClicked))
         refBtn.bezelStyle = .rounded
         refBtn.controlSize = .small
-        refBtn.frame = NSRect(x: 516, y: 160, width: 56, height: 22)
-        healthCard.addSubview(refBtn)
+        refBtn.frame = NSRect(x: 598, y: 96, width: 56, height: 22)
+        topCard.addSubview(refBtn)
 
-        brainDot.font = NSFont.systemFont(ofSize: 13)
-        brainDot.textColor = .systemGray
-        brainDot.frame = NSRect(x: 14, y: 134, width: 16, height: 18)
-        healthCard.addSubview(brainDot)
-        brainStatusLbl.frame = NSRect(x: 32, y: 134, width: 536, height: 18)
-        brainStatusLbl.lineBreakMode = .byTruncatingTail
-        healthCard.addSubview(brainStatusLbl)
+        digestStatusLbl.frame = NSRect(x: 32, y: 74, width: 620, height: 18)
+        digestStatusLbl.lineBreakMode = .byTruncatingTail
+        topCard.addSubview(digestStatusLbl)
 
-        queueDot.font = NSFont.systemFont(ofSize: 13)
-        queueDot.textColor = .systemGray
-        queueDot.frame = NSRect(x: 14, y: 110, width: 16, height: 18)
-        healthCard.addSubview(queueDot)
-        queueStatusLbl.frame = NSRect(x: 32, y: 110, width: 536, height: 18)
-        queueStatusLbl.lineBreakMode = .byTruncatingTail
-        healthCard.addSubview(queueStatusLbl)
+        digestProgressBar.style = .bar
+        digestProgressBar.isIndeterminate = false
+        digestProgressBar.minValue = 0
+        digestProgressBar.maxValue = 100
+        digestProgressBar.doubleValue = 0
+        digestProgressBar.frame = NSRect(x: 32, y: 54, width: 620, height: 12)
+        topCard.addSubview(digestProgressBar)
 
-        agentsStatusLbl.frame = NSRect(x: 32, y: 86, width: 536, height: 18)
-        healthCard.addSubview(agentsStatusLbl)
-
-        wechatStatusLbl.frame = NSRect(x: 32, y: 64, width: 536, height: 18)
-        healthCard.addSubview(wechatStatusLbl)
-
-        let syncBtn = NSButton(title: "立即同步一次", target: self, action: #selector(onSyncNowClicked))
+        let syncBtn = NSButton(title: "立即同步", target: self, action: #selector(onSyncNowClicked))
         syncBtn.bezelStyle = .rounded
         syncBtn.controlSize = .small
-        syncBtn.frame = NSRect(x: 14, y: 30, width: 104, height: 24)
-        healthCard.addSubview(syncBtn)
+        syncBtn.frame = NSRect(x: 14, y: 24, width: 84, height: 24)
+        topCard.addSubview(syncBtn)
 
-        let diagBtn = NSButton(title: "复制脱敏诊断", target: self, action: #selector(onCopyDiagClicked))
-        diagBtn.bezelStyle = .rounded
-        diagBtn.controlSize = .small
-        diagBtn.frame = NSRect(x: 126, y: 30, width: 104, height: 24)
-        healthCard.addSubview(diagBtn)
+        let wxBootBtn = NSButton(title: "微信冷启动 (30天)", target: self, action: #selector(onWechatBootstrapClicked))
+        wxBootBtn.bezelStyle = .rounded
+        wxBootBtn.controlSize = .small
+        wxBootBtn.frame = NSRect(x: 104, y: 24, width: 126, height: 24)
+        topCard.addSubview(wxBootBtn)
+
+        let seeBrainBtn = NSButton(title: "查看大脑总结 →", target: self, action: #selector(onJumpBrainTabClicked))
+        seeBrainBtn.bezelStyle = .rounded
+        seeBrainBtn.controlSize = .small
+        seeBrainBtn.frame = NSRect(x: 236, y: 24, width: 112, height: 24)
+        topCard.addSubview(seeBrainBtn)
 
         let updBtn = NSButton(title: "检查更新", target: self, action: #selector(onCheckUpdateClicked))
         updBtn.bezelStyle = .rounded
         updBtn.controlSize = .small
-        updBtn.frame = NSRect(x: 238, y: 30, width: 82, height: 24)
-        healthCard.addSubview(updBtn)
+        updBtn.frame = NSRect(x: 354, y: 24, width: 76, height: 24)
+        topCard.addSubview(updBtn)
 
         hotUpdateBtn.target = self
         hotUpdateBtn.action = #selector(onApplyUpdateClicked)
         hotUpdateBtn.bezelStyle = .rounded
         hotUpdateBtn.controlSize = .small
         hotUpdateBtn.isHidden = true
-        hotUpdateBtn.frame = NSRect(x: 328, y: 30, width: 136, height: 24)
-        healthCard.addSubview(hotUpdateBtn)
+        hotUpdateBtn.frame = NSRect(x: 436, y: 24, width: 96, height: 24)
+        topCard.addSubview(hotUpdateBtn)
 
-        updateStatusLbl.frame = NSRect(x: 14, y: 8, width: 558, height: 16)
+        updateStatusLbl.frame = NSRect(x: 14, y: 6, width: 640, height: 15)
         updateStatusLbl.lineBreakMode = .byTruncatingTail
-        healthCard.addSubview(updateStatusLbl)
+        topCard.addSubview(updateStatusLbl)
 
-        // Pairing Card
-        let pairCard = makeCard(frame: NSRect(x: 8, y: 12, width: 588, height: 180))
-        v.addSubview(pairCard)
+        // Card 2: Local Sources & Cumulative Import Totals
+        let srcCard = makeCard(frame: NSRect(x: 8, y: 186, width: 668, height: 138))
+        v.addSubview(srcCard)
 
-        let pTitle = makeLabel("配对 Better Me Brain", size: 13, weight: .semibold)
-        pTitle.frame = NSRect(x: 14, y: 148, width: 240, height: 18)
-        pairCard.addSubview(pTitle)
+        let sTitle = makeLabel("本机接入信息源与累计导入量", size: 13, weight: .semibold)
+        sTitle.frame = NSRect(x: 14, y: 108, width: 280, height: 18)
+        srcCard.addSubview(sTitle)
 
-        let uriLbl = makeLabel("粘贴 Brain Setup 页生成的配对串（bm://pair?...）", size: 12, color: .secondaryLabelColor)
-        uriLbl.frame = NSRect(x: 14, y: 124, width: 460, height: 16)
-        pairCard.addSubview(uriLbl)
+        let fdaShortcutBtn = NSButton(title: "完全磁盘访问权限…", target: self, action: #selector(onOpenFDAClicked))
+        fdaShortcutBtn.bezelStyle = .rounded
+        fdaShortcutBtn.controlSize = .small
+        fdaShortcutBtn.frame = NSRect(x: 530, y: 106, width: 124, height: 22)
+        srcCard.addSubview(fdaShortcutBtn)
 
-        pairUriField.placeholderString = "bm://pair?url=http%3A%2F%2F100.64.0.10%3A8790&code=..."
-        pairUriField.frame = NSRect(x: 14, y: 96, width: 560, height: 24)
-        pairCard.addSubview(pairUriField)
+        let rows: [(NSTextField, NSTextField, CGFloat)] = [
+            (wechatSourceDot, wechatSourceLbl, 82),
+            (agentsSourceDot, agentsSourceLbl, 60),
+            (gitSourceDot, gitSourceLbl, 38),
+            (queueSourceDot, queueSourceLbl, 16),
+        ]
+        for (dot, lbl, y) in rows {
+            dot.font = NSFont.systemFont(ofSize: 12)
+            dot.textColor = .systemGray
+            dot.frame = NSRect(x: 14, y: y, width: 16, height: 18)
+            srcCard.addSubview(dot)
+            lbl.frame = NSRect(x: 32, y: y, width: 622, height: 18)
+            lbl.lineBreakMode = .byTruncatingTail
+            srcCard.addSubview(lbl)
+        }
 
-        let devLbl = makeLabel("本机设备名称（可选）", size: 12, color: .secondaryLabelColor)
-        devLbl.frame = NSRect(x: 14, y: 72, width: 220, height: 16)
-        pairCard.addSubview(devLbl)
+        // Live progress strip (hidden when idle)
+        liveProgressBar.style = .bar
+        liveProgressBar.minValue = 0
+        liveProgressBar.maxValue = 100
+        liveProgressBar.isHidden = true
+        liveProgressBar.frame = NSRect(x: 14, y: 168, width: 260, height: 12)
+        v.addSubview(liveProgressBar)
 
-        deviceNameField.placeholderString = Host.current().localizedName ?? "My MacBook"
-        deviceNameField.frame = NSRect(x: 14, y: 44, width: 320, height: 24)
-        pairCard.addSubview(deviceNameField)
+        liveProgressLbl.isHidden = true
+        liveProgressLbl.lineBreakMode = .byTruncatingTail
+        liveProgressLbl.frame = NSRect(x: 282, y: 166, width: 394, height: 16)
+        v.addSubview(liveProgressLbl)
 
-        let pairBtn = NSButton(title: "一键配对", target: self, action: #selector(onPairClicked))
-        pairBtn.bezelStyle = .rounded
-        pairBtn.frame = NSRect(x: 346, y: 42, width: 100, height: 28)
-        pairCard.addSubview(pairBtn)
-        pairUriField.target = self
-        pairUriField.action = #selector(onPairClicked)
+        // Card 3: Recent Imported Items Feed
+        let feedCard = makeCard(frame: NSRect(x: 8, y: 8, width: 668, height: 156))
+        v.addSubview(feedCard)
 
-        unpairBtn.target = self
-        unpairBtn.action = #selector(onUnpairClicked)
-        unpairBtn.bezelStyle = .rounded
-        unpairBtn.frame = NSRect(x: 454, y: 42, width: 100, height: 28)
-        pairCard.addSubview(unpairBtn)
+        let fTitle = makeLabel("最近导入到 Brain 的内容明细（一眼确认采进了什么）", size: 12, weight: .semibold)
+        fTitle.frame = NSRect(x: 14, y: 128, width: 420, height: 18)
+        feedCard.addSubview(fTitle)
 
-        pairResultLbl.frame = NSRect(x: 14, y: 12, width: 560, height: 22)
-        pairResultLbl.lineBreakMode = .byTruncatingTail
-        pairCard.addSubview(pairResultLbl)
+        let scroll = NSScrollView(frame: NSRect(x: 12, y: 10, width: 644, height: 112))
+        scroll.hasVerticalScroller = true
+        scroll.borderType = .bezelBorder
+
+        let cTime = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("sent_at"))
+        cTime.title = "时间"
+        cTime.width = 88
+        let cSrc = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("source"))
+        cSrc.title = "来源"
+        cSrc.width = 96
+        let cTitle = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("title"))
+        cTitle.title = "内容 / 群名 / 会话标题"
+        cTitle.width = 278
+        let cCnt = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("count"))
+        cCnt.title = "数量"
+        cCnt.width = 50
+        let cRoute = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("route"))
+        cRoute.title = "Brain 处理"
+        cRoute.width = 104
+        for col in [cTime, cSrc, cTitle, cCnt, cRoute] {
+            recentTable.addTableColumn(col)
+        }
+        recentTable.dataSource = self
+        recentTable.delegate = self
+        recentTable.usesAlternatingRowBackgroundColors = true
+        scroll.documentView = recentTable
+        feedCard.addSubview(scroll)
 
         return v
     }
 
-    // MARK: Tab 2 — Collectors & Project Privacy
+    // MARK: Tab 2 — Brain Summary (Transparency on what Brain actually learned)
 
-    private func buildCollectorsTab() -> NSView {
-        let v = NSView(frame: NSRect(x: 0, y: 0, width: 604, height: 408))
+    private func buildBrainSummaryTab() -> NSView {
+        let v = NSView(frame: NSRect(x: 0, y: 0, width: 684, height: 468))
 
-        let colCard = makeCard(frame: NSRect(x: 8, y: 240, width: 588, height: 158))
+        brainSegment.selectedSegment = 0
+        brainSegment.target = self
+        brainSegment.action = #selector(onBrainSegmentChanged)
+        brainSegment.frame = NSRect(x: 10, y: 428, width: 416, height: 28)
+        v.addSubview(brainSegment)
+
+        let refBtn = NSButton(title: "刷新总结", target: self, action: #selector(onRefreshBrainClicked))
+        refBtn.bezelStyle = .rounded
+        refBtn.controlSize = .small
+        refBtn.frame = NSRect(x: 436, y: 430, width: 84, height: 24)
+        v.addSubview(refBtn)
+
+        let fixBtn = NSButton(title: "总结有偏差？去纠偏 →", target: self, action: #selector(onCorrectBrainClicked))
+        fixBtn.bezelStyle = .rounded
+        fixBtn.controlSize = .small
+        fixBtn.frame = NSRect(x: 526, y: 430, width: 148, height: 24)
+        v.addSubview(fixBtn)
+
+        brainMetaLbl.frame = NSRect(x: 12, y: 404, width: 660, height: 18)
+        brainMetaLbl.lineBreakMode = .byTruncatingTail
+        v.addSubview(brainMetaLbl)
+
+        let scroll = NSScrollView(frame: NSRect(x: 10, y: 12, width: 664, height: 386))
+        scroll.hasVerticalScroller = true
+        scroll.borderType = .bezelBorder
+
+        configureScrollableTextView(brainContentView, width: 660, height: 382, font: NSFont.systemFont(ofSize: 12.5))
+        brainContentView.string = "点击「刷新总结」加载 Brain 当前的活线程、最近动态、消化记录与群聊关注策略。"
+        scroll.documentView = brainContentView
+        v.addSubview(scroll)
+
+        return v
+    }
+
+    // MARK: Tab 3 — Pairing & Privacy Settings
+
+    private func buildSettingsTab() -> NSView {
+        let v = NSView(frame: NSRect(x: 0, y: 0, width: 684, height: 468))
+
+        // Pairing Card
+        let pairCard = makeCard(frame: NSRect(x: 8, y: 318, width: 668, height: 142))
+        v.addSubview(pairCard)
+
+        let pTitle = makeLabel("配对 Better Me Brain", size: 13, weight: .semibold)
+        pTitle.frame = NSRect(x: 14, y: 112, width: 240, height: 18)
+        pairCard.addSubview(pTitle)
+
+        pairUriField.placeholderString = "粘贴 Brain Setup 页生成的配对串（bm://pair?url=...&code=...）"
+        pairUriField.target = self
+        pairUriField.action = #selector(onPairClicked)
+        pairUriField.frame = NSRect(x: 14, y: 80, width: 640, height: 24)
+        pairCard.addSubview(pairUriField)
+
+        deviceNameField.placeholderString = Host.current().localizedName ?? "My MacBook"
+        deviceNameField.frame = NSRect(x: 14, y: 44, width: 380, height: 24)
+        pairCard.addSubview(deviceNameField)
+
+        let pairBtn = NSButton(title: "一键配对", target: self, action: #selector(onPairClicked))
+        pairBtn.bezelStyle = .rounded
+        pairBtn.frame = NSRect(x: 406, y: 42, width: 116, height: 28)
+        pairCard.addSubview(pairBtn)
+
+        unpairBtn.target = self
+        unpairBtn.action = #selector(onUnpairClicked)
+        unpairBtn.bezelStyle = .rounded
+        unpairBtn.frame = NSRect(x: 530, y: 42, width: 120, height: 28)
+        pairCard.addSubview(unpairBtn)
+
+        pairResultLbl.frame = NSRect(x: 14, y: 12, width: 640, height: 20)
+        pairResultLbl.lineBreakMode = .byTruncatingTail
+        pairCard.addSubview(pairResultLbl)
+
+        // Collectors Card
+        let colCard = makeCard(frame: NSRect(x: 8, y: 190, width: 668, height: 120))
         v.addSubview(colCard)
 
         let cTitle = makeLabel("本机采集源与通知开关（更改自动保存）", size: 13, weight: .semibold)
-        cTitle.frame = NSRect(x: 14, y: 128, width: 340, height: 18)
+        cTitle.frame = NSRect(x: 14, y: 92, width: 340, height: 18)
         colCard.addSubview(cTitle)
 
         agentLogsCheck.target = self
         agentLogsCheck.action = #selector(onSettingsToggled)
-        agentLogsCheck.frame = NSRect(x: 14, y: 102, width: 556, height: 18)
+        agentLogsCheck.frame = NSRect(x: 14, y: 70, width: 640, height: 18)
         colCard.addSubview(agentLogsCheck)
 
         gitDocsCheck.target = self
         gitDocsCheck.action = #selector(onSettingsToggled)
-        gitDocsCheck.frame = NSRect(x: 14, y: 78, width: 556, height: 18)
+        gitDocsCheck.frame = NSRect(x: 14, y: 48, width: 640, height: 18)
         colCard.addSubview(gitDocsCheck)
 
         wechatCheck.target = self
         wechatCheck.action = #selector(onSettingsToggled)
-        wechatCheck.frame = NSRect(x: 14, y: 54, width: 556, height: 18)
+        wechatCheck.frame = NSRect(x: 14, y: 26, width: 470, height: 18)
         colCard.addSubview(wechatCheck)
 
         notifyCheck.target = self
         notifyCheck.action = #selector(onSettingsToggled)
-        notifyCheck.frame = NSRect(x: 14, y: 30, width: 320, height: 18)
+        notifyCheck.frame = NSRect(x: 14, y: 4, width: 360, height: 18)
         colCard.addSubview(notifyCheck)
 
-        let fdaBtn = NSButton(title: "完全磁盘访问权限…", target: self, action: #selector(onOpenFDAClicked))
-        fdaBtn.bezelStyle = .rounded
-        fdaBtn.controlSize = .small
-        fdaBtn.frame = NSRect(x: 332, y: 8, width: 122, height: 22)
-        colCard.addSubview(fdaBtn)
-
-        let wxBootBtn = NSButton(title: "微信历史冷启动 (30天)", target: self, action: #selector(onWechatBootstrapClicked))
-        wxBootBtn.bezelStyle = .rounded
-        wxBootBtn.controlSize = .small
-        wxBootBtn.frame = NSRect(x: 460, y: 8, width: 118, height: 22)
-        colCard.addSubview(wxBootBtn)
-
         // Project Privacy Card
-        let projCard = makeCard(frame: NSRect(x: 8, y: 10, width: 588, height: 220))
+        let projCard = makeCard(frame: NSRect(x: 8, y: 8, width: 668, height: 174))
         v.addSubview(projCard)
 
-        let pTitle = makeLabel("项目隐私白名单与 Git 摘要监控", size: 13, weight: .semibold)
-        pTitle.frame = NSRect(x: 14, y: 190, width: 320, height: 18)
-        projCard.addSubview(pTitle)
+        let prTitle = makeLabel("项目隐私白名单与 Git 摘要监控", size: 13, weight: .semibold)
+        prTitle.frame = NSRect(x: 14, y: 146, width: 320, height: 18)
+        projCard.addSubview(prTitle)
 
         projectPathField.placeholderString = "/Users/you/code/my-project"
-        projectPathField.frame = NSRect(x: 14, y: 158, width: 296, height: 24)
+        projectPathField.frame = NSRect(x: 14, y: 116, width: 372, height: 24)
         projCard.addSubview(projectPathField)
 
         let pickBtn = NSButton(title: "选择目录…", target: self, action: #selector(onPickFolderClicked))
         pickBtn.bezelStyle = .rounded
         pickBtn.controlSize = .small
-        pickBtn.frame = NSRect(x: 316, y: 159, width: 78, height: 22)
+        pickBtn.frame = NSRect(x: 392, y: 117, width: 78, height: 22)
         projCard.addSubview(pickBtn)
 
         projectPolicyPopup.addItems(withTitles: ["normal", "local_only", "ignore"])
-        projectPolicyPopup.frame = NSRect(x: 400, y: 157, width: 96, height: 24)
+        projectPolicyPopup.frame = NSRect(x: 476, y: 115, width: 98, height: 24)
         projCard.addSubview(projectPolicyPopup)
 
         let saveRuleBtn = NSButton(title: "保存规则", target: self, action: #selector(onSaveProjectRuleClicked))
         saveRuleBtn.bezelStyle = .rounded
         saveRuleBtn.controlSize = .small
-        saveRuleBtn.frame = NSRect(x: 502, y: 159, width: 72, height: 22)
+        saveRuleBtn.frame = NSRect(x: 580, y: 117, width: 74, height: 22)
         projCard.addSubview(saveRuleBtn)
 
-        projectGitCheck.frame = NSRect(x: 14, y: 134, width: 260, height: 18)
+        projectGitCheck.frame = NSRect(x: 14, y: 92, width: 260, height: 18)
         projCard.addSubview(projectGitCheck)
 
         let rmRuleBtn = NSButton(title: "删除选中", target: self, action: #selector(onRemoveProjectRuleClicked))
         rmRuleBtn.bezelStyle = .rounded
         rmRuleBtn.controlSize = .small
-        rmRuleBtn.frame = NSRect(x: 502, y: 131, width: 72, height: 22)
+        rmRuleBtn.frame = NSRect(x: 580, y: 89, width: 74, height: 22)
         projCard.addSubview(rmRuleBtn)
 
-        let scroll = NSScrollView(frame: NSRect(x: 14, y: 12, width: 560, height: 112))
+        let scroll = NSScrollView(frame: NSRect(x: 14, y: 10, width: 640, height: 74))
         scroll.hasVerticalScroller = true
         scroll.borderType = .bezelBorder
 
         let cPath = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("path"))
         cPath.title = "本地目录"
-        cPath.width = 365
+        cPath.width = 435
         let cPol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("policy"))
         cPol.title = "隐私策略"
-        cPol.width = 95
+        cPol.width = 96
         let cGit = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("git"))
         cGit.title = "Git 监控"
-        cGit.width = 76
+        cGit.width = 80
         projectTable.addTableColumn(cPath)
         projectTable.addTableColumn(cPol)
         projectTable.addTableColumn(cGit)
@@ -997,71 +1236,49 @@ final class EdgeMainWindowController: NSWindowController, NSTableViewDataSource,
         return v
     }
 
-    // MARK: Tab 3 — Quick Chat
+    // MARK: Tab 4 — Quick Chat
 
     private func buildChatTab() -> NSView {
-        let v = NSView(frame: NSRect(x: 0, y: 0, width: 604, height: 408))
+        let v = NSView(frame: NSRect(x: 0, y: 0, width: 684, height: 468))
 
-        pocketBannerLbl.frame = NSRect(x: 12, y: 382, width: 580, height: 18)
+        pocketBannerLbl.frame = NSRect(x: 12, y: 440, width: 660, height: 18)
         pocketBannerLbl.isHidden = true
         v.addSubview(pocketBannerLbl)
 
-        let scroll = NSScrollView(frame: NSRect(x: 10, y: 52, width: 584, height: 324))
+        let scroll = NSScrollView(frame: NSRect(x: 10, y: 52, width: 664, height: 382))
         scroll.hasVerticalScroller = true
         scroll.borderType = .bezelBorder
 
-        chatTextView.frame = NSRect(x: 0, y: 0, width: 580, height: 320)
-        chatTextView.minSize = NSSize(width: 0, height: 320)
-        chatTextView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
-        chatTextView.isVerticallyResizable = true
-        chatTextView.isHorizontallyResizable = false
-        chatTextView.autoresizingMask = [.width]
-        chatTextView.textContainer?.containerSize = NSSize(width: 564, height: CGFloat.greatestFiniteMagnitude)
-        chatTextView.textContainer?.widthTracksTextView = true
-        chatTextView.isEditable = false
-        chatTextView.isSelectable = true
-        chatTextView.font = NSFont.systemFont(ofSize: 13)
-        chatTextView.textContainerInset = NSSize(width: 8, height: 8)
-        chatTextView.string = "在这里直接向你的 Better Me Brain 提问，或随手确认待办、补充背景。\n"
+        configureScrollableTextView(chatTextView, width: 660, height: 378, font: NSFont.systemFont(ofSize: 13))
+        chatTextView.string = "在这里直接向你的 Better Me Brain 提问、纠偏总结，或随手确认待办。\n"
         scroll.documentView = chatTextView
         v.addSubview(scroll)
 
         chatInputField.placeholderString = "输入消息，回车发送给 Brain…"
         chatInputField.target = self
         chatInputField.action = #selector(onSendChatClicked)
-        chatInputField.frame = NSRect(x: 10, y: 12, width: 492, height: 28)
+        chatInputField.frame = NSRect(x: 10, y: 12, width: 570, height: 28)
         v.addSubview(chatInputField)
 
         chatSendBtn.target = self
         chatSendBtn.action = #selector(onSendChatClicked)
         chatSendBtn.bezelStyle = .rounded
-        chatSendBtn.frame = NSRect(x: 510, y: 11, width: 84, height: 30)
+        chatSendBtn.frame = NSRect(x: 588, y: 11, width: 86, height: 30)
         v.addSubview(chatSendBtn)
 
         return v
     }
 
-    // MARK: Tab 4 — Activity Log
+    // MARK: Tab 5 — Activity Log
 
     private func buildLogsTab() -> NSView {
-        let v = NSView(frame: NSRect(x: 0, y: 0, width: 604, height: 408))
+        let v = NSView(frame: NSRect(x: 0, y: 0, width: 684, height: 468))
 
-        let scroll = NSScrollView(frame: NSRect(x: 10, y: 46, width: 584, height: 352))
+        let scroll = NSScrollView(frame: NSRect(x: 10, y: 46, width: 664, height: 410))
         scroll.hasVerticalScroller = true
         scroll.borderType = .bezelBorder
 
-        logTextView.frame = NSRect(x: 0, y: 0, width: 580, height: 348)
-        logTextView.minSize = NSSize(width: 0, height: 348)
-        logTextView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
-        logTextView.isVerticallyResizable = true
-        logTextView.isHorizontallyResizable = false
-        logTextView.autoresizingMask = [.width]
-        logTextView.textContainer?.containerSize = NSSize(width: 568, height: CGFloat.greatestFiniteMagnitude)
-        logTextView.textContainer?.widthTracksTextView = true
-        logTextView.isEditable = false
-        logTextView.isSelectable = true
-        logTextView.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
-        logTextView.textContainerInset = NSSize(width: 6, height: 6)
+        configureScrollableTextView(logTextView, width: 660, height: 406, font: NSFont.monospacedSystemFont(ofSize: 11, weight: .regular))
         scroll.documentView = logTextView
         v.addSubview(scroll)
 
@@ -1074,7 +1291,7 @@ final class EdgeMainWindowController: NSWindowController, NSTableViewDataSource,
         let copyBtn = NSButton(title: "复制脱敏诊断报告", target: self, action: #selector(onCopyDiagClicked))
         copyBtn.bezelStyle = .rounded
         copyBtn.controlSize = .small
-        copyBtn.frame = NSRect(x: 454, y: 12, width: 140, height: 24)
+        copyBtn.frame = NSRect(x: 534, y: 12, width: 140, height: 24)
         v.addSubview(copyBtn)
 
         return v
@@ -1089,64 +1306,159 @@ final class EdgeMainWindowController: NSWindowController, NSTableViewDataSource,
         if let ver = data["edge_version"] as? String {
             headerVersionLabel.stringValue = "v\(ver)"
         }
-        if let pc = data["pocket_count"] as? Int {
+        if let pc = (data["pocket_count"] as? NSNumber)?.intValue {
             updatePocketCount(pc)
         }
         let doctor = (data["doctor"] as? [String: Any]) ?? [:]
         let checks = (doctor["checks"] as? [String: Any]) ?? [:]
+        let imports = (doctor["imports"] as? [String: Any]) ?? [:]
+        let bySource = (imports["by_source"] as? [String: Any]) ?? [:]
 
+        func sourceStats(_ prefix: String, exact: Bool = false) -> (batches: Int, items: Int) {
+            var b = 0
+            var it = 0
+            for (k, v) in bySource {
+                let match = exact ? (k == prefix) : k.hasPrefix(prefix)
+                if match, let dict = v as? [String: Any] {
+                    b += (dict["batches"] as? NSNumber)?.intValue ?? 0
+                    it += (dict["items"] as? NSNumber)?.intValue ?? 0
+                }
+            }
+            return (b, it)
+        }
+
+        // 1. Brain + Cloud Sources + Brain Digest Progress
         let brain = (checks["brain"] as? [String: Any]) ?? [:]
         let bStatus = (brain["status"] as? String) ?? "red"
         let paired = (brain["paired"] as? Bool) ?? false
         let latency = (brain["latency_ms"] as? NSNumber)?.doubleValue ?? 0
         let brainVer = (brain["brain_version"] as? String) ?? ""
         let bErr = (brain["error"] as? String) ?? ""
+        let lastWake = shortIsoTime((brain["last_wake_at"] as? String) ?? "")
 
         if bStatus == "green" {
             brainDot.textColor = .systemGreen
             let verPart = brainVer.isEmpty ? "" : " · Brain v\(brainVer)"
-            brainStatusLbl.stringValue = "Brain 连接：在线（\(Int(latency.rounded()))ms\(verPart)）"
+            brainStatusLbl.stringValue = "Brain 在线（\(Int(latency.rounded()))ms\(verPart)）"
         } else if paired {
             brainDot.textColor = .systemRed
-            brainStatusLbl.stringValue = "Brain 连接：离线 — \(bErr)"
+            brainStatusLbl.stringValue = "Brain 离线 — \(bErr)"
         } else {
             brainDot.textColor = .systemOrange
-            brainStatusLbl.stringValue = "Brain 连接：尚未配对（请在下方粘贴 bm://pair 配对串）"
+            brainStatusLbl.stringValue = "尚未配对 Brain（请切到「配对与隐私」粘贴 bm://pair 配对串）"
         }
         unpairBtn.isEnabled = paired
 
-        let queue = (checks["queue"] as? [String: Any]) ?? [:]
-        let qStatus = (queue["status"] as? String) ?? "green"
-        let pending = (queue["pending"] as? Int) ?? 0
-        let dead = (queue["dead_letter"] as? Int) ?? 0
-        let drafts = (queue["active_drafts"] as? Int) ?? 0
-        let lastSync = (queue["last_successful_sync_at"] as? String) ?? ""
-        queueDot.textColor = qStatus == "green" ? .systemGreen : (qStatus == "yellow" ? .systemOrange : .systemRed)
-        let syncNote = lastSync.isEmpty ? "" : " · 最近同步 \(lastSync)"
-        queueStatusLbl.stringValue = "本地队列：待传 \(pending) · 死信 \(dead) · 活跃会话草稿 \(drafts)\(syncNote)"
+        let cloudSources = (brain["cloud_sources"] as? [String: Any]) ?? [:]
+        if let feishu = cloudSources["feishu"] as? [String: Any] {
+            let fAuth = (feishu["authorized"] as? Bool) ?? false
+            let fCfg = (feishu["configured"] as? Bool) ?? false
+            feishuBadgeLbl.stringValue = fAuth ? "云端飞书：已授权" : (fCfg ? "云端飞书：待授权" : "云端飞书：未配置")
+            feishuBadgeLbl.textColor = fAuth ? .systemGreen : .secondaryLabelColor
+        } else {
+            feishuBadgeLbl.stringValue = ""
+        }
+
+        let digest = (brain["digest_status"] as? [String: Any]) ?? [:]
+        let bs = (digest["bootstrap"] as? [String: Any]) ?? [:]
+        let bsInit = (bs["initial_total"] as? NSNumber)?.intValue ?? 0
+        let bsDig = (bs["digested"] as? NSNumber)?.intValue ?? 0
+        let bsRem = (digest["bootstrap_remaining"] as? NSNumber)?.intValue ?? 0
+        let rtRem = (digest["realtime_remaining"] as? NSNumber)?.intValue ?? 0
+        let totRem = (digest["total_remaining"] as? NSNumber)?.intValue ?? ((brain["inbox_pending"] as? NSNumber)?.intValue ?? 0)
+        let paused = (digest["paused"] as? Bool) ?? false
+        let pausedReason = (digest["paused_reason"] as? String) ?? ""
+
+        if !paired || bStatus != "green" {
+            digestStatusLbl.stringValue = "Brain 消化进度：等待连接 Brain…"
+            digestStatusLbl.textColor = .secondaryLabelColor
+            digestProgressBar.doubleValue = 0
+            onDigestMenuTextChanged?(nil)
+        } else if paused {
+            let reason = pausedReason.isEmpty ? "遇到异常" : pausedReason
+            let txt = "⚠ Brain 消化已暂停（\(reason)）· 待消化 \(totRem) 批"
+            digestStatusLbl.stringValue = txt
+            digestStatusLbl.textColor = .systemRed
+            digestProgressBar.doubleValue = bsInit > 0 ? (Double(bsDig) * 100.0 / Double(bsInit)) : 0
+            onDigestMenuTextChanged?(txt)
+        } else if bsRem > 0 {
+            let pct = bsInit > 0 ? min(99.0, Double(bsDig) * 100.0 / Double(bsInit)) : 20.0
+            let rtTag = rtRem > 0 ? " · 实时插队 \(rtRem) 批" : ""
+            let txt = bsInit > 0
+                ? "↻ Brain 消化中：历史 \(bsDig)/\(bsInit)（剩 \(bsRem) 批）\(rtTag)"
+                : "↻ Brain 消化中：历史剩 \(bsRem) 批\(rtTag)"
+            digestStatusLbl.stringValue = txt
+            digestStatusLbl.textColor = .systemBlue
+            digestProgressBar.doubleValue = pct
+            onDigestMenuTextChanged?(txt)
+        } else if rtRem > 0 || totRem > 0 {
+            let txt = "↻ Brain 正在消化 \(max(rtRem, totRem)) 批实时新消息…"
+            digestStatusLbl.stringValue = txt
+            digestStatusLbl.textColor = .systemBlue
+            digestProgressBar.doubleValue = 65.0
+            onDigestMenuTextChanged?(txt)
+        } else {
+            let wakeTag = lastWake.isEmpty ? "" : " · 最近处理 \(lastWake)"
+            digestStatusLbl.stringValue = "✓ Brain 已全部消化完成（待消化 0 批\(wakeTag)）"
+            digestStatusLbl.textColor = .systemGreen
+            digestProgressBar.doubleValue = 100.0
+            onDigestMenuTextChanged?(nil)
+        }
+
+        // 2. Per-Source Status + Cumulative Imported Totals
+        let wx = (checks["wechat"] as? [String: Any]) ?? [:]
+        let wxEnabled = (wx["enabled"] as? Bool) ?? false
+        let wxReady = (wx["ready"] as? Bool) ?? false
+        let wxReason = (wx["reason"] as? String) ?? ""
+        let wxStats = sourceStats("wechat", exact: true)
+        if !wxEnabled {
+            wechatSourceDot.textColor = .systemGray
+            wechatSourceLbl.stringValue = "微信 4.x 只读：未开启 · 累计导入 \(wxStats.items) 条消息（\(wxStats.batches) 批）"
+        } else if wxReady {
+            wechatSourceDot.textColor = .systemGreen
+            wechatSourceLbl.stringValue = "微信 4.x 只读：已就绪 · 累计导入 \(wxStats.items) 条消息（\(wxStats.batches) 批）"
+        } else {
+            wechatSourceDot.textColor = .systemOrange
+            wechatSourceLbl.stringValue = "微信 4.x 只读：未就绪（\(wxReason)）· 已导入 \(wxStats.items) 条"
+        }
 
         let al = (checks["agent_logs"] as? [String: Any]) ?? [:]
+        let alEnabled = (al["enabled"] as? Bool) ?? true
         let alTotal = (al["total_sessions"] as? NSNumber)?.intValue ?? 0
         let alDet = (al["detected_sessions"] as? [String: Any]) ?? [:]
         let agCnt = (alDet["antigravity"] as? NSNumber)?.intValue ?? 0
         let cxCnt = (alDet["codex"] as? NSNumber)?.intValue ?? 0
         let ccCnt = (alDet["claude_code"] as? NSNumber)?.intValue ?? 0
-        let gd = (checks["git_docs"] as? [String: Any]) ?? [:]
-        let gdRepos = (gd["watched_repos"] as? NSNumber)?.intValue ?? 0
-        agentsStatusLbl.stringValue = "桌面 Agent：共 \(alTotal) 个会话（AGY \(agCnt) / Codex \(cxCnt) / Claude \(ccCnt)）· Git 白名单：\(gdRepos) 个"
+        let agStats = sourceStats("agent:")
+        agentsSourceDot.textColor = alEnabled ? (alTotal > 0 ? .systemGreen : .systemOrange) : .systemGray
+        agentsSourceLbl.stringValue = "桌面 Agent：发现 \(alTotal) 个会话（AGY \(agCnt) / Codex \(cxCnt) / Claude \(ccCnt)）· 累计导入 \(agStats.items) 段"
 
-        let wx = (checks["wechat"] as? [String: Any]) ?? [:]
-        let wxEnabled = (wx["enabled"] as? Bool) ?? false
-        let wxReady = (wx["ready"] as? Bool) ?? false
-        let wxReason = (wx["reason"] as? String) ?? ""
-        if !wxEnabled {
-            wechatStatusLbl.stringValue = "微信 4.x 只读：未开启"
-        } else if wxReady {
-            wechatStatusLbl.stringValue = "微信 4.x 只读：已就绪"
-        } else {
-            wechatStatusLbl.stringValue = "微信 4.x 只读：未就绪（\(wxReason)）"
+        let gd = (checks["git_docs"] as? [String: Any]) ?? [:]
+        let gdEnabled = (gd["enabled"] as? Bool) ?? true
+        let gdRepos = (gd["watched_repos"] as? NSNumber)?.intValue ?? 0
+        let gitStats = sourceStats("git:")
+        gitSourceDot.textColor = gdEnabled ? (gdRepos > 0 ? .systemGreen : .systemGray) : .systemGray
+        gitSourceLbl.stringValue = "Git 白名单：监控 \(gdRepos) 个仓库 · 累计导入 \(gitStats.items) 条摘要"
+
+        let queue = (checks["queue"] as? [String: Any]) ?? [:]
+        let qStatus = (queue["status"] as? String) ?? "green"
+        let pending = (queue["pending"] as? NSNumber)?.intValue ?? 0
+        let dead = (queue["dead_letter"] as? NSNumber)?.intValue ?? 0
+        let drafts = (queue["active_drafts"] as? NSNumber)?.intValue ?? 0
+        let lastSync = shortIsoTime((queue["last_successful_sync_at"] as? String) ?? "")
+        let totalItems = (imports["total_items"] as? NSNumber)?.intValue ?? 0
+        let totalBatches = (imports["total_batches"] as? NSNumber)?.intValue ?? 0
+        queueSourceDot.textColor = qStatus == "green" ? .systemGreen : (qStatus == "yellow" ? .systemOrange : .systemRed)
+        let syncNote = lastSync.isEmpty ? "" : " · 最近同步 \(lastSync)"
+        queueSourceLbl.stringValue = "队列与账本：待传 \(pending) · 死信 \(dead) · 活跃草稿 \(drafts) · 累计上传 \(totalItems) 条（\(totalBatches) 批）\(syncNote)"
+
+        // 3. Recent Imported Items Table
+        if let rec = imports["recent"] as? [[String: Any]] {
+            recentImports = rec
+            recentTable.reloadData()
         }
 
+        // 4. Config checkboxes & project rules
         if let cfg = data["config"] as? [String: Any] {
             if let devName = cfg["device_name"] as? String, !devName.isEmpty {
                 deviceNameField.stringValue = devName
@@ -1160,6 +1472,83 @@ final class EdgeMainWindowController: NSWindowController, NSTableViewDataSource,
                 projectTable.reloadData()
             }
         }
+    }
+
+    private func renderBrainOverview() {
+        guard let data = cachedOverview else { return }
+        let sections = (data["sections"] as? [String: Any]) ?? [:]
+        let topics = (data["topics"] as? [String]) ?? []
+        let runs = (data["recent_runs"] as? [[String: Any]]) ?? []
+        let policies = (data["chat_policies"] as? [[String: Any]]) ?? []
+        let tok = (data["token_usage"] as? [String: Any]) ?? [:]
+        let todayTok = ((tok["today"] as? [String: Any])?["total_tokens"] as? NSNumber)?.intValue ?? 0
+        let totalTok = ((tok["total"] as? [String: Any])?["total_tokens"] as? NSNumber)?.intValue ?? 0
+
+        brainMetaLbl.textColor = .secondaryLabelColor
+        brainMetaLbl.stringValue = "冷专题：\(topics.count) 个 · 群聊策略：\(policies.count) 个 · 最近消化记录：\(runs.count) 轮 · Token 今日 \(todayTok) / 累计 \(totalTok)"
+
+        switch brainSegment.selectedSegment {
+        case 0:
+            let txt = ((sections["threads"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            brainContentView.string = txt.isEmpty
+                ? "Brain 还没有提炼出当前活线程（threads.md 为空）。\n等待本机导入内容并完成一轮后台消化后，这里会直接显示它认为你正在推进的核心事项。"
+                : txt
+        case 1:
+            let rec = ((sections["recent"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            var out = rec.isEmpty ? "Brain 还没有写入最近动态（memory/recent.md 为空）。" : rec
+            if !topics.isEmpty {
+                out += "\n\n────────────────────────\n已沉淀冷专题（memory/topics/）：\n• " + topics.joined(separator: "\n• ")
+            }
+            brainContentView.string = out
+        case 2:
+            if runs.isEmpty {
+                brainContentView.string = "暂无大脑后台消化记录（telemetry/runs.jsonl 为空）。"
+            } else {
+                var blocks: [String] = []
+                for r in runs {
+                    let ts = shortIsoTime((r["timestamp"] as? String) ?? "")
+                    let trig = (r["trigger"] as? String) ?? "wake"
+                    let durMs = (r["duration_ms"] as? NSNumber)?.intValue ?? 0
+                    let tokens = (r["total_tokens"] as? NSNumber)?.intValue ?? 0
+                    let files = (r["files_modified"] as? [String]) ?? []
+                    let summary = ((r["summary"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let filesStr = files.isEmpty ? "无文件修改" : "修改：\(files.joined(separator: ", "))"
+                    var block = "【\(ts)】\(trig) · \(String(format: "%.1f", Double(durMs) / 1000.0))s · \(tokens) tok · \(filesStr)"
+                    if !summary.isEmpty {
+                        block += "\n\(summary)"
+                    }
+                    blocks.append(block)
+                }
+                brainContentView.string = blocks.joined(separator: "\n\n────────────────────────\n\n")
+            }
+        case 3:
+            if policies.isEmpty {
+                brainContentView.string = "Brain 尚未为任何群聊定档（未定档群默认先抽样探路，再由模型自动定档）。"
+            } else {
+                let groups: [(String, String)] = [
+                    ("full", "【全量关注 · full】（全部消息进入大脑消化）"),
+                    ("mentions_only", "【仅看提及/发言 · mentions_only】（被 @、被回复或你发言时进入消化，其余无损归档）"),
+                    ("archive_only", "【仅归档 · archive_only】（0 Token 仅归档，但一旦你在该群发言会自动重激活）"),
+                ]
+                var parts: [String] = []
+                for (code, header) in groups {
+                    let matched = policies.filter { (($0["policy"] as? String) ?? "") == code }
+                    if matched.isEmpty { continue }
+                    var sec = "\(header)（\(matched.count) 个）"
+                    for p in matched {
+                        let ch = ((p["channel"] as? String) == "feishu") ? "飞书" : "微信"
+                        let name = (p["chat_name"] as? String) ?? ""
+                        let reason = (p["reason"] as? String) ?? ""
+                        sec += "\n  • [\(ch)] \(name)" + (reason.isEmpty ? "" : " — \(reason)")
+                    }
+                    parts.append(sec)
+                }
+                brainContentView.string = parts.joined(separator: "\n\n")
+            }
+        default:
+            break
+        }
+        brainContentView.scrollToBeginningOfDocument(nil)
     }
 
     private func setBusy(_ busy: Bool, message: String? = nil) {
@@ -1181,13 +1570,36 @@ final class EdgeMainWindowController: NSWindowController, NSTableViewDataSource,
     // MARK: NSTableViewDataSource / Delegate
 
     func numberOfRows(in tableView: NSTableView) -> Int {
-        projectRules.count
+        if tableView === recentTable {
+            return recentImports.count
+        }
+        return projectRules.count
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        let colId = tableColumn?.identifier.rawValue ?? ""
+        if tableView === recentTable {
+            guard row >= 0 && row < recentImports.count else { return nil }
+            let item = recentImports[row]
+            let text: String
+            switch colId {
+            case "sent_at": text = shortIsoTime((item["sent_at"] as? String) ?? "")
+            case "source": text = friendlySourceName((item["source"] as? String) ?? "")
+            case "title": text = (item["title"] as? String) ?? ""
+            case "count": text = "\((item["item_count"] as? NSNumber)?.intValue ?? 0)"
+            case "route": text = friendlyRoutingMode((item["routing_mode"] as? String) ?? "")
+            default: text = ""
+            }
+            let cellId = NSUserInterfaceItemIdentifier("recent_\(colId)")
+            let cell = (tableView.makeView(withIdentifier: cellId, owner: self) as? NSTextField) ?? makeLabel("", size: 11.5)
+            cell.identifier = cellId
+            cell.stringValue = text
+            cell.lineBreakMode = .byTruncatingTail
+            return cell
+        }
+
         guard row >= 0 && row < projectRules.count else { return nil }
         let rule = projectRules[row]
-        let colId = tableColumn?.identifier.rawValue ?? ""
         let text: String
         switch colId {
         case "path": text = (rule["path"] as? String) ?? ""
@@ -1195,9 +1607,8 @@ final class EdgeMainWindowController: NSWindowController, NSTableViewDataSource,
         case "git": text = ((rule["git_watch"] as? Bool) ?? false) ? "开启" : "关闭"
         default: text = ""
         }
-        let cellId = NSUserInterfaceItemIdentifier("cell_\(colId)")
-        let cell = (tableView.makeView(withIdentifier: cellId, owner: self) as? NSTextField)
-            ?? makeLabel("", size: 12)
+        let cellId = NSUserInterfaceItemIdentifier("proj_\(colId)")
+        let cell = (tableView.makeView(withIdentifier: cellId, owner: self) as? NSTextField) ?? makeLabel("", size: 12)
         cell.identifier = cellId
         cell.stringValue = text
         cell.lineBreakMode = .byTruncatingMiddle
@@ -1210,6 +1621,31 @@ final class EdgeMainWindowController: NSWindowController, NSTableViewDataSource,
         refreshStatus()
     }
 
+    @objc private func onJumpBrainTabClicked() {
+        showTab("brain")
+    }
+
+    @objc private func onRefreshBrainClicked() {
+        refreshBrainOverview()
+    }
+
+    @objc private func onBrainSegmentChanged() {
+        renderBrainOverview()
+    }
+
+    @objc private func onCorrectBrainClicked() {
+        let starters = [
+            "我刚看了你总结的当前活线程，想纠正一下：",
+            "我刚看了你总结的最近动态，有几点需要纠正：",
+            "我刚看了你的消化记录，想补充/纠正一下重点：",
+            "我刚看了你的群聊关注策略，想调整一下某个群的档位：",
+        ]
+        let idx = max(0, min(starters.count - 1, brainSegment.selectedSegment))
+        chatInputField.stringValue = starters[idx]
+        showTab("chat")
+        window?.makeFirstResponder(chatInputField)
+    }
+
     @objc private func onSyncNowClicked() {
         setBusy(true, message: "正在执行立即同步…")
         bridge.call("sync_once", params: ["flush_agents": true]) { [weak self] res in
@@ -1218,10 +1654,10 @@ final class EdgeMainWindowController: NSWindowController, NSTableViewDataSource,
             switch res {
             case .success(let data):
                 let fl = (data["flushed"] as? [String: Any]) ?? [:]
-                let sent = (fl["sent"] as? Int) ?? 0
+                let sent = (fl["sent"] as? NSNumber)?.intValue ?? 0
                 let q = (fl["queue"] as? [String: Any]) ?? [:]
-                let pending = (q["pending"] as? Int) ?? 0
-                self.setFooter("同步完成：本次上传 \(sent) 条，剩余待传 \(pending) 条")
+                let pending = (q["pending"] as? NSNumber)?.intValue ?? 0
+                self.setFooter("同步完成：本次上传 \(sent) 批，剩余待传 \(pending) 批")
                 self.refreshStatus()
             case .failure(let err):
                 self.setFooter("同步失败：\(err.localizedDescription)", isError: true)
@@ -1340,6 +1776,7 @@ final class EdgeMainWindowController: NSWindowController, NSTableViewDataSource,
                 self.pairResultLbl.textColor = .systemGreen
                 self.setFooter("配对成功，已自动建立实时推送连接")
                 self.refreshStatus()
+                self.showTab("overview")
             case .failure(let err):
                 self.pairResultLbl.stringValue = "配对失败：\(err.localizedDescription)"
                 self.pairResultLbl.textColor = .systemRed
@@ -1394,9 +1831,11 @@ final class EdgeMainWindowController: NSWindowController, NSTableViewDataSource,
             self.setBusy(false)
             switch res {
             case .success(let data):
+                let col = (data["collected"] as? [String: Any]) ?? [:]
+                let msgs = (col["messages_enqueued"] as? NSNumber)?.intValue ?? 0
                 let fl = (data["flushed"] as? [String: Any]) ?? [:]
-                let sent = (fl["sent"] as? Int) ?? 0
-                self.setFooter("微信冷启动完成：已上传 \(sent) 批历史会话")
+                let sent = (fl["sent"] as? NSNumber)?.intValue ?? 0
+                self.setFooter("微信冷启动完成：提取 \(msgs) 条消息，已上传 \(sent) 批到 Brain")
                 self.refreshStatus()
             case .failure(let err):
                 self.setFooter("微信冷启动失败：\(err.localizedDescription)", isError: true)
@@ -1504,6 +1943,7 @@ final class EdgeMainWindowController: NSWindowController, NSTableViewDataSource,
 final class EdgeAppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private let statusMenuItem = NSMenuItem(title: "状态：正在启动…", action: nil, keyEquivalent: "")
+    private let digestMenuItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private var signalSources: [DispatchSourceSignal] = []
 
     private let bridge = EdgeIPCBridge()
@@ -1565,8 +2005,12 @@ final class EdgeAppDelegate: NSObject, NSApplicationDelegate {
         let menu = NSMenu()
         statusMenuItem.isEnabled = false
         menu.addItem(statusMenuItem)
+        digestMenuItem.isEnabled = false
+        digestMenuItem.isHidden = true
+        menu.addItem(digestMenuItem)
         menu.addItem(NSMenuItem.separator())
-        menu.addItem(NSMenuItem(title: "打开 Better Me Edge…", action: #selector(openOverview), keyEquivalent: "o"))
+        menu.addItem(NSMenuItem(title: "打开接入与进度…", action: #selector(openOverview), keyEquivalent: "o"))
+        menu.addItem(NSMenuItem(title: "查看大脑总结…", action: #selector(openBrainSummary), keyEquivalent: "b"))
         menu.addItem(NSMenuItem(title: "快捷对话…", action: #selector(openQuickChat), keyEquivalent: "k"))
         menu.addItem(NSMenuItem(title: "立即同步一次", action: #selector(triggerSync), keyEquivalent: "s"))
         menu.addItem(NSMenuItem.separator())
@@ -1579,6 +2023,16 @@ final class EdgeAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func wireBridgeAndToast() {
+        mainWindow.onDigestMenuTextChanged = { [weak self] text in
+            guard let self else { return }
+            if let t = text, !t.isEmpty {
+                self.digestMenuItem.title = t
+                self.digestMenuItem.isHidden = false
+            } else {
+                self.digestMenuItem.isHidden = true
+            }
+        }
+
         toast.onOpenChat = { [weak self] in
             self?.mainWindow.showTab("chat")
         }
@@ -1604,13 +2058,15 @@ final class EdgeAppDelegate: NSObject, NSApplicationDelegate {
                 self.pendingPairingURI = nil
                 self.mainWindow.fillPairingURI(uri)
             } else if !paired {
-                self.mainWindow.showTab("overview")
+                self.mainWindow.showTab("settings")
             }
         }
 
         bridge.onEvent = { [weak self] ename, data in
             guard let self else { return }
             switch ename {
+            case "progress":
+                self.mainWindow.updateLiveProgress(data)
             case "outbox_push":
                 let itemId = (data["item_id"] as? String) ?? ""
                 let title = (data["title"] as? String) ?? "Better Me 提醒"
@@ -1621,7 +2077,7 @@ final class EdgeAppDelegate: NSObject, NSApplicationDelegate {
                 let itemId = (data["item_id"] as? String) ?? ""
                 self.toast.dismissIfMatching(itemId: itemId)
             case "pocket_update":
-                let cnt = (data["on_next_chat_count"] as? Int) ?? 0
+                let cnt = (data["on_next_chat_count"] as? NSNumber)?.intValue ?? 0
                 self.statusItem.button?.title = cnt > 0 ? " \(cnt)" : ""
                 self.mainWindow.updatePocketCount(cnt)
             case "auth_error":
@@ -1639,6 +2095,10 @@ final class EdgeAppDelegate: NSObject, NSApplicationDelegate {
     @objc private func openOverview() {
         mainWindow.refreshStatus()
         mainWindow.showTab("overview")
+    }
+
+    @objc private func openBrainSummary() {
+        mainWindow.showTab("brain")
     }
 
     @objc private func openQuickChat() {

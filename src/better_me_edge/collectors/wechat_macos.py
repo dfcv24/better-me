@@ -235,9 +235,17 @@ class WeChatEdgeCollector:
         is_bootstrap: bool = False,
         sync_db: bool = True,
         max_sessions: int = 80,
+        progress_cb: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         if not self.config.enable_wechat or not self.is_supported_platform():
             return {"ok": True, "skipped": True, "batches_enqueued": 0, "messages_enqueued": 0}
+
+        def _emit(payload: dict[str, Any]) -> None:
+            if progress_cb is not None:
+                try:
+                    progress_cb(payload)
+                except Exception:  # noqa: BLE001
+                    pass
 
         try:
             base = self._base_cmd()
@@ -245,6 +253,7 @@ class WeChatEdgeCollector:
             return {"ok": False, "error": str(exc), "batches_enqueued": 0, "messages_enqueued": 0}
 
         if sync_db:
+            _emit({"phase": "wechat_sync", "detail": "正在同步本地微信加密数据库…"})
             self._run([*base, "sync", "--core-only"], 90)
 
         ident = self.detect_self_identity() or {}
@@ -395,7 +404,17 @@ class WeChatEdgeCollector:
                         if ts > bucket["max_ts"]:
                             bucket["max_ts"] = ts
 
-                    for chat_id, b in by_chat.items():
+                    for chat_idx, (chat_id, b) in enumerate(by_chat.items(), start=1):
+                        _emit(
+                            {
+                                "phase": "wechat_scan",
+                                "current": chat_idx,
+                                "total": len(by_chat),
+                                "chat_name": redact_secrets(str(b["chat_name"]))[0][:60],
+                                "messages": messages_enqueued,
+                                "batches": batches_enqueued,
+                            }
+                        )
                         sorted_days = [{"date_label": d, "messages": b["by_day"][d]} for d in sorted(b["by_day"].keys())]
                         total_msgs = sum(len(d["messages"]) for d in sorted_days)
                         first_mid = sorted_days[0]["messages"][0]["msg_id"]
@@ -456,14 +475,25 @@ class WeChatEdgeCollector:
                 return {"ok": False, "error": f"Invalid sessions JSON: {exc}", "batches_enqueued": 0, "messages_enqueued": 0}
 
             sessions_list = parsed_sessions if isinstance(parsed_sessions, list) else (parsed_sessions.get("sessions") or [])
+            total_sessions = len(sessions_list)
 
-            for sess in sessions_list:
+            for sess_idx, sess in enumerate(sessions_list, start=1):
                 if not isinstance(sess, dict):
                     continue
                 chat_id = str(sess.get("username") or sess.get("session") or sess.get("id") or "").strip()
                 if not chat_id:
                     continue
                 chat_name = str(sess.get("display_name") or sess.get("remark") or sess.get("nickname") or chat_id).strip()
+                _emit(
+                    {
+                        "phase": "wechat_scan",
+                        "current": sess_idx,
+                        "total": total_sessions,
+                        "chat_name": redact_secrets(chat_name)[0][:60],
+                        "messages": messages_enqueued,
+                        "batches": batches_enqueued,
+                    }
+                )
                 is_group = "@chatroom" in chat_id.lower() or bool(sess.get("is_group", False))
                 member_count = int(sess.get("member_count") or 0)
 

@@ -1088,6 +1088,14 @@ class BrainAPIService:
             did = str(device.get("device_id") or "")
             if did:
                 self.registry.touch_device(did)
+            digest = self.workspace.get_digest_status()
+            if digest.get("paused_error"):
+                digest["paused_error"] = redact_secrets(str(digest["paused_error"]))[0]
+            feishu_configured = bool(
+                (self.config.feishu_app_id and self.config.feishu_app_secret)
+                or self.config.feishu_relay_url
+            )
+            feishu_authorized = (self.workspace.root / ".state" / "feishu_tokens.json").is_file()
             base.update(
                 {
                     "device_id": did,
@@ -1096,6 +1104,13 @@ class BrainAPIService:
                     "on_next_chat_count": len(self._list_pocket_items()),
                     "active_edge_devices": self.broker.active_device_ids(),
                     "last_wake_at": self._last_wake_at,
+                    "digest_status": digest,
+                    "cloud_sources": {
+                        "feishu": {
+                            "configured": feishu_configured,
+                            "authorized": feishu_authorized,
+                        }
+                    },
                 }
             )
         return HTTPStatus.OK, base
@@ -1668,6 +1683,101 @@ class BrainAPIService:
 
         return HTTPStatus.OK, out
 
+    def handle_query_overview(
+        self,
+        *,
+        device: dict[str, Any],
+    ) -> tuple[int, dict[str, Any]]:
+        """Read-only Brain transparency snapshot for native Edge clients (threads, recent, runs, chat policies)."""
+        did = str(device.get("device_id") or "")
+        if did:
+            self.registry.touch_device(did)
+
+        digest = self.workspace.get_digest_status()
+        if digest.get("paused_error"):
+            digest["paused_error"] = redact_secrets(str(digest["paused_error"]))[0]
+
+        section_map = {
+            "threads": "threads.md",
+            "recent": "memory/recent.md",
+            "principles": "memory/principles.md",
+            "self": "memory/self.md",
+        }
+        sections: dict[str, str] = {}
+        for sec, rel in section_map.items():
+            fp = self.workspace.root / rel
+            if not fp.is_file():
+                sections[sec] = ""
+                continue
+            raw_txt = fp.read_text(encoding="utf-8", errors="replace")
+            meta, _ = parse_frontmatter(raw_txt)
+            if not check_privacy_for_model(meta, is_local_model=False, rel_path=rel).allowed:
+                sections[sec] = "[BLOCKED: local_only]"
+                continue
+            clean_txt, _ = redact_secrets(raw_txt)
+            sections[sec] = clean_txt[:16000]
+
+        topics_dir = self.workspace.memory_dir / "topics"
+        visible_topics: list[str] = []
+        if topics_dir.is_dir():
+            for p in sorted(topics_dir.glob("*.md")):
+                if not p.is_file():
+                    continue
+                try:
+                    t_meta, _ = parse_frontmatter(p.read_text(encoding="utf-8", errors="replace")[:4096])
+                    if not check_privacy_for_model(t_meta, is_local_model=False, rel_path=f"memory/topics/{p.name}").allowed:
+                        continue
+                except OSError:
+                    continue
+                visible_topics.append(p.name)
+
+        raw_runs = self.workspace.read_telemetry("runs", limit=15)
+        recent_runs: list[dict[str, Any]] = []
+        for rec in reversed(raw_runs):
+            if not isinstance(rec, dict):
+                continue
+            summary = redact_secrets(str(rec.get("summary") or ""))[0][:600]
+            usage = rec.get("usage") if isinstance(rec.get("usage"), dict) else {}
+            files_mod = [str(f) for f in (rec.get("files_modified") or []) if isinstance(f, str)][:12]
+            outbox_acts = [str(a) for a in (rec.get("outbox_actions") or []) if isinstance(a, str)][:8]
+            recent_runs.append(
+                {
+                    "timestamp": str(rec.get("timestamp") or ""),
+                    "trigger": str(rec.get("trigger") or ""),
+                    "duration_ms": int(rec.get("duration_ms") or 0),
+                    "files_modified": files_mod,
+                    "outbox_actions": outbox_acts,
+                    "summary": summary,
+                    "total_tokens": int(usage.get("total_tokens") or 0),
+                }
+            )
+
+        policy_rank = {"full": 0, "mentions_only": 1, "archive_only": 2}
+        policies_raw = ChatPolicyStore(self.workspace).load_all().values()
+        chat_policies: list[dict[str, Any]] = []
+        for pol in sorted(policies_raw, key=lambda x: (policy_rank.get(x.policy, 9), x.channel, x.chat_name or x.chat_id)):
+            chat_policies.append(
+                {
+                    "channel": pol.channel,
+                    "chat_id": pol.chat_id,
+                    "chat_name": redact_secrets(pol.chat_name or pol.chat_id)[0],
+                    "policy": pol.policy,
+                    "reason": redact_secrets(pol.reason)[0][:240],
+                    "updated_at": pol.updated_at,
+                    "updated_by": pol.updated_by,
+                }
+            )
+
+        return HTTPStatus.OK, {
+            "ok": True,
+            "digest_status": digest,
+            "sections": sections,
+            "topics": visible_topics,
+            "recent_runs": recent_runs,
+            "chat_policies": chat_policies,
+            "token_usage": self.workspace.summarize_token_usage(),
+        }
+
 
 def _read_bounded_json_body(handler: BaseHTTPRequestHandler) -> tuple[int | None, Any]:
     """Read request body enforcing MAX_REQUEST_BYTES & MAX_DECOMPRESSED_BYTES (gzip bomb safe)."""
@@ -1819,6 +1929,14 @@ class BrainAPIServer:
                 if path == "/v1/health":
                     dev = svc.registry.authenticate(self._extract_bearer())
                     status, body = svc.handle_health(dev)
+                    self._send_json(status, body)
+                    return
+
+                if path == "/v1/query/overview":
+                    dev = self._require_device()
+                    if dev is None:
+                        return
+                    status, body = svc.handle_query_overview(device=dev)
                     self._send_json(status, body)
                     return
 

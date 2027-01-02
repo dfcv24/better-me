@@ -235,6 +235,98 @@ class TestPhase4MCPAndEdgeUI(unittest.TestCase):
         self.assertTrue(unpair_res["ok"])
         self.assertFalse(runner.config.is_paired)
 
+    def test_transparency_import_ledger_progress_and_brain_overview(self) -> None:
+        from better_me.chat_policy import ChatPolicyStore
+
+        # Seed Brain summary artifacts (runs.jsonl, chat_policies.json, digest_status)
+        (self.ws.root / "memory" / "recent.md").write_text(
+            "# Recent\n\n完成 Mac 与 Windows 原生客户端拆分。\n",
+            encoding="utf-8",
+        )
+        self.ws.append_telemetry(
+            "runs",
+            {
+                "trigger": "inbox",
+                "duration_ms": 1240,
+                "files_modified": ["threads.md", "memory/recent.md"],
+                "outbox_actions": [],
+                "usage": {"total_tokens": 2345},
+                "summary": "消化了 Antigravity 架构讨论并更新活线程（不含 sk-secret12345678901234567890）",
+            },
+        )
+        ChatPolicyStore(self.ws).set_policy(
+            channel="wechat",
+            chat_id="12345@chatroom",
+            chat_name="核心研发群",
+            policy="full",
+            reason="本人核心项目沟通群",
+            updated_by="pa",
+        )
+        ChatPolicyStore(self.ws).set_policy(
+            channel="wechat",
+            chat_id="99999@chatroom",
+            chat_name="闲聊水群",
+            policy="archive_only",
+            reason="低相关性闲聊",
+            updated_by="pa",
+        )
+
+        cfg = EdgeConfig.load(self.root / "edge_trans_home")
+        cfg.enable_wechat = False
+        cfg.enable_agent_logs = False
+        cfg.enable_git_docs = False
+        runner = EdgeRunner(cfg)
+        out_buf = io.StringIO()
+        ipc = EdgeIPCServer(runner, in_stream=io.StringIO(""), out_stream=out_buf)
+
+        pair_info = self.brain_svc.registry.create_pair_code(ttl_seconds=300, brain_url=self.brain_url)
+        ipc.handle_request("pair", {"uri": pair_info["pairing_uri"], "device_name": "Alex MacBook"})
+
+        # Enqueue an agent event and sync via IPC -> verify progress events + persistent import ledger
+        runner.store.enqueue(
+            "/v1/ingest/events",
+            {
+                "events": [
+                    {
+                        "event_id": "evt_trans_01",
+                        "kind": "agent_session",
+                        "source": "agent:antigravity",
+                        "actor": "user",
+                        "timestamp": "2026-12-31T15:00:00+08:00",
+                        "title": "Mac 客户端透明化设计",
+                        "content": "讨论如何展示接入进度和 Brain 总结",
+                    }
+                ]
+            },
+            event_key="evt_trans_01",
+        )
+        sync_res = ipc.handle_request("sync_once", {"flush_agents": False})
+        self.assertEqual(sync_res["flushed"]["sent"], 1)
+
+        # Progress events emitted over stdout
+        frames = [json.loads(ln) for ln in out_buf.getvalue().splitlines() if ln.strip()]
+        prog_events = [f for f in frames if f.get("type") == "event" and f.get("event") == "progress"]
+        self.assertGreaterEqual(len(prog_events), 2)
+
+        # Status includes cumulative import ledger + recent feed + Brain digest_status
+        st = ipc.handle_request("status", {})
+        imports = st["doctor"]["imports"]
+        self.assertEqual(imports["total_items"], 1)
+        self.assertEqual(imports["by_source"]["agent:antigravity"]["items"], 1)
+        self.assertEqual(imports["recent"][0]["title"], "Mac 客户端透明化设计")
+        self.assertIn("digest_status", st["doctor"]["checks"]["brain"])
+        self.assertIn("cloud_sources", st["doctor"]["checks"]["brain"])
+
+        # Brain overview returns threads, recent, redacted runs, and sorted chat policies
+        ov = ipc.handle_request("brain_overview", {})
+        self.assertTrue(ov["ok"])
+        self.assertIn("开源 v0.4", ov["sections"]["threads"])
+        self.assertIn("原生客户端拆分", ov["sections"]["recent"])
+        self.assertEqual(len(ov["recent_runs"]), 1)
+        self.assertNotIn("sk-secret12345678901234567890", ov["recent_runs"][0]["summary"])
+        self.assertEqual([p["policy"] for p in ov["chat_policies"]], ["full", "archive_only"])
+        self.assertEqual(ov["chat_policies"][0]["chat_name"], "核心研发群")
+
 
 if __name__ == "__main__":
     unittest.main()

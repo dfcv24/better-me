@@ -149,8 +149,9 @@ public partial class App : Application
         _trayStatusItem = new WinForms.ToolStripMenuItem("状态：正在启动…") { Enabled = false };
         menu.Items.Add(_trayStatusItem);
         menu.Items.Add(new WinForms.ToolStripSeparator());
-        menu.Items.Add("打开 Better Me Edge 面板", null, (_, _) => Dispatcher.Invoke(() => _mainWindow?.ShowAndFocus(0)));
-        menu.Items.Add("快捷对话", null, (_, _) => Dispatcher.Invoke(() => _mainWindow?.ShowAndFocus(2)));
+        menu.Items.Add("打开接入与进度", null, (_, _) => Dispatcher.Invoke(() => _mainWindow?.ShowAndFocus(0)));
+        menu.Items.Add("查看大脑总结", null, (_, _) => Dispatcher.Invoke(() => _mainWindow?.ShowAndFocus(1)));
+        menu.Items.Add("快捷对话", null, (_, _) => Dispatcher.Invoke(() => _mainWindow?.ShowAndFocus(3)));
         menu.Items.Add("立即同步一次", null, (_, _) => Dispatcher.Invoke(() => _ = _mainWindow?.TriggerSyncAsync()));
         menu.Items.Add("检查更新", null, (_, _) => Dispatcher.Invoke(() =>
         {
@@ -185,7 +186,7 @@ public partial class App : Application
     {
         if (_bridge == null || _mainWindow == null || _toastWindow == null) return;
 
-        _toastWindow.BodyClicked += () => _mainWindow.ShowAndFocus(2);
+        _toastWindow.BodyClicked += () => _mainWindow.ShowAndFocus(3);
         _toastWindow.FeedbackActionSelected += (itemId, action) =>
         {
             _ = Task.Run(async () =>
@@ -227,7 +228,7 @@ public partial class App : Application
                 }
                 else if (!paired)
                 {
-                    _mainWindow.ShowAndFocus(0);
+                    _mainWindow.ShowAndFocus(2);
                 }
             });
         };
@@ -239,6 +240,9 @@ public partial class App : Application
             {
                 switch (ename)
                 {
+                    case "progress":
+                        _mainWindow.UpdateLiveProgress(data);
+                        break;
                     case "outbox_push":
                     {
                         var itemId = data.TryGetProperty("item_id", out var idEl) ? idEl.GetString() ?? "" : "";

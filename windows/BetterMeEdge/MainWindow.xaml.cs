@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
+using System.Text;
 using System.Text.Json;
 using System.Threading.Tasks;
 using System.Windows;
@@ -20,11 +21,23 @@ public sealed class ProjectRuleItem
     public string GitWatchDisplay => GitWatch ? "开启" : "关闭";
 }
 
+public sealed class RecentImportItem
+{
+    public string TimeDisplay { get; init; } = "";
+    public string SourceDisplay { get; init; } = "";
+    public string Title { get; init; } = "";
+    public int ItemCount { get; init; }
+    public string RouteDisplay { get; init; } = "";
+}
+
 public partial class MainWindow : Window
 {
     private readonly EdgeIpcBridge _bridge;
     private readonly ObservableCollection<ProjectRuleItem> _projectRules = new();
+    private readonly ObservableCollection<RecentImportItem> _recentImports = new();
     private readonly List<string> _logLines = new();
+    private JsonElement? _cachedOverview;
+    private int _selectedBrainSection;
     private bool _isBindingUi;
 
     public bool AllowClose { get; set; }
@@ -35,7 +48,9 @@ public partial class MainWindow : Window
         _bridge = bridge;
         InitializeComponent();
         ProjectGrid.ItemsSource = _projectRules;
+        RecentImportsGrid.ItemsSource = _recentImports;
         AutoStartCheck.IsChecked = WindowsIntegration.IsAutoStartEnabled();
+        HighlightBrainSectionButtons();
     }
 
     public void ShowAndFocus(int? tabIndex = null)
@@ -56,12 +71,16 @@ public partial class MainWindow : Window
         Topmost = true;
         Topmost = false;
         Focus();
+        if (MainTabs.SelectedIndex == 1)
+        {
+            _ = RefreshBrainOverviewAsync();
+        }
     }
 
     public void FillPairingUri(string uri)
     {
         PairUriBox.Text = uri;
-        ShowAndFocus(0);
+        ShowAndFocus(2);
         SetFooter("已从配对链接填入配对串，点击「一键配对」即可绑定 Brain。");
     }
 
@@ -89,9 +108,30 @@ public partial class MainWindow : Window
         }
     }
 
+    public void UpdateLiveProgress(JsonElement data)
+    {
+        var active = data.TryGetProperty("active", out var aEl) && aEl.ValueKind == JsonValueKind.True;
+        if (active)
+        {
+            double pct = 0;
+            if (data.TryGetProperty("percent", out var pEl)) pEl.TryGetDouble(out pct);
+            var detail = data.TryGetProperty("detail", out var dEl) ? dEl.GetString() ?? "" : "";
+            LiveProgressPanel.Visibility = Visibility.Visible;
+            LiveProgressBar.IsIndeterminate = pct <= 0;
+            LiveProgressBar.Value = Math.Clamp(pct, 0, 100);
+            LiveProgressText.Text = string.IsNullOrWhiteSpace(detail) ? "正在执行同步任务…" : detail;
+            SetFooter(LiveProgressText.Text);
+        }
+        else
+        {
+            LiveProgressPanel.Visibility = Visibility.Collapsed;
+            LiveProgressBar.IsIndeterminate = false;
+        }
+    }
+
     public async Task RefreshStatusAsync()
     {
-        SetFooter("正在刷新状态…");
+        SetFooter("正在刷新接入状态与导入进度…");
         try
         {
             var data = await _bridge.CallAsync("status");
@@ -101,6 +141,24 @@ public partial class MainWindow : Window
         catch (Exception ex)
         {
             SetFooter($"刷新状态失败：{ex.Message}", isError: true);
+        }
+    }
+
+    public async Task RefreshBrainOverviewAsync()
+    {
+        SetFooter("正在拉取 Brain 最新总结与记忆快照…");
+        try
+        {
+            var data = await _bridge.CallAsync("brain_overview");
+            _cachedOverview = data;
+            RenderBrainOverview();
+            SetFooter("已刷新 Brain 最新总结");
+        }
+        catch (Exception ex)
+        {
+            BrainMetaText.Text = $"拉取大脑总结失败：{ex.Message}";
+            BrainMetaText.Foreground = new SolidColorBrush(Color.FromRgb(248, 113, 113));
+            SetFooter("拉取大脑总结失败", isError: true);
         }
     }
 
@@ -119,7 +177,7 @@ public partial class MainWindow : Window
                     pEl.TryGetInt32(out pending);
                 }
             }
-            SetFooter($"同步完成：本次上传 {sent} 条，剩余待传 {pending} 条");
+            SetFooter($"同步完成：本次上传 {sent} 批，剩余待传 {pending} 批");
             await RefreshStatusAsync();
         }
         catch (Exception ex)
@@ -164,16 +222,58 @@ public partial class MainWindow : Window
         }
     }
 
+    private static string ShortIso(string raw)
+    {
+        var clean = (raw ?? "").Trim().Replace('T', ' ');
+        return clean.Length >= 16 ? clean.Substring(5, 11) : clean;
+    }
+
+    private static string FriendlySource(string raw) => raw switch
+    {
+        "wechat" => "微信",
+        "wechat:contacts" => "微信联系人",
+        "agent:antigravity" => "Antigravity",
+        "agent:codex" => "Codex",
+        "agent:claude_code" => "Claude Code",
+        _ when raw.StartsWith("git:", StringComparison.Ordinal) => $"Git · {raw[4..]}",
+        _ => raw,
+    };
+
+    private static string FriendlyRoute(string raw) => raw switch
+    {
+        "inbox" => "已进大脑收件箱",
+        "sample" => "已抽样探路",
+        "archive_direct" => "已无损归档",
+        "reopen" => "发言重激活",
+        "accepted" => "已接收",
+        "duplicate" => "已去重",
+        "merged" => "已入图谱",
+        _ => string.IsNullOrEmpty(raw) ? "已上传" : raw,
+    };
+
+    private static (int Batches, int Items) SumSourceStats(JsonElement bySource, string prefix, bool exact = false)
+    {
+        int b = 0, it = 0;
+        if (bySource.ValueKind != JsonValueKind.Object) return (0, 0);
+        foreach (var prop in bySource.EnumerateObject())
+        {
+            bool match = exact
+                ? prop.Name.Equals(prefix, StringComparison.Ordinal)
+                : prop.Name.StartsWith(prefix, StringComparison.Ordinal);
+            if (!match || prop.Value.ValueKind != JsonValueKind.Object) continue;
+            if (prop.Value.TryGetProperty("batches", out var bEl) && bEl.TryGetInt32(out var bv)) b += bv;
+            if (prop.Value.TryGetProperty("items", out var iEl) && iEl.TryGetInt32(out var iv)) it += iv;
+        }
+        return (b, it);
+    }
+
     private void ApplyStatusPayload(JsonElement data)
     {
         _isBindingUi = true;
         try
         {
             var edgeVer = data.TryGetProperty("edge_version", out var evEl) ? evEl.GetString() ?? "" : "";
-            if (!string.IsNullOrEmpty(edgeVer))
-            {
-                VersionBadge.Text = $"v{edgeVer}";
-            }
+            if (!string.IsNullOrEmpty(edgeVer)) VersionBadge.Text = $"v{edgeVer}";
 
             int pocketCount = 0;
             if (data.TryGetProperty("pocket_count", out var pcEl))
@@ -185,84 +285,209 @@ public partial class MainWindow : Window
             bool brainOnline = false;
             bool hasAlert = false;
 
-            if (data.TryGetProperty("doctor", out var docEl) &&
-                docEl.TryGetProperty("checks", out var checks) &&
-                checks.ValueKind == JsonValueKind.Object)
+            JsonElement importsEl = default;
+            JsonElement bySourceEl = default;
+            int totalItems = 0, totalBatches = 0;
+            if (data.TryGetProperty("doctor", out var docEl) && docEl.ValueKind == JsonValueKind.Object)
             {
-                if (checks.TryGetProperty("brain", out var brain))
+                if (docEl.TryGetProperty("imports", out importsEl) && importsEl.ValueKind == JsonValueKind.Object)
                 {
-                    var st = brain.TryGetProperty("status", out var stEl) ? stEl.GetString() ?? "red" : "red";
-                    var paired = brain.TryGetProperty("paired", out var pEl) && pEl.ValueKind == JsonValueKind.True;
-                    double latency = 0;
-                    if (brain.TryGetProperty("latency_ms", out var latEl)) latEl.TryGetDouble(out latency);
-                    var bVer = brain.TryGetProperty("brain_version", out var bvEl) ? bvEl.GetString() ?? "" : "";
-                    var err = brain.TryGetProperty("error", out var eEl) ? eEl.GetString() ?? "" : "";
+                    if (importsEl.TryGetProperty("total_items", out var ti)) ti.TryGetInt32(out totalItems);
+                    if (importsEl.TryGetProperty("total_batches", out var tb)) tb.TryGetInt32(out totalBatches);
+                    importsEl.TryGetProperty("by_source", out bySourceEl);
 
-                    UnpairButton.IsEnabled = paired;
-                    if (st == "green")
+                    if (importsEl.TryGetProperty("recent", out var recEl) && recEl.ValueKind == JsonValueKind.Array)
                     {
-                        brainOnline = true;
-                        BrainDot.Foreground = new SolidColorBrush(Color.FromRgb(74, 222, 128));
-                        var verPart = string.IsNullOrEmpty(bVer) ? "" : $" · Brain v{bVer}";
-                        BrainStatusText.Text = $"Brain 连接：在线（{Math.Round(latency)}ms{verPart}）";
-                    }
-                    else if (paired)
-                    {
-                        hasAlert = true;
-                        BrainDot.Foreground = new SolidColorBrush(Color.FromRgb(248, 113, 113));
-                        BrainStatusText.Text = $"Brain 连接：离线 — {err}";
-                    }
-                    else
-                    {
-                        BrainDot.Foreground = new SolidColorBrush(Color.FromRgb(251, 191, 36));
-                        BrainStatusText.Text = "Brain 连接：尚未配对（请在下方粘贴 bm://pair 配对串）";
+                        _recentImports.Clear();
+                        foreach (var r in recEl.EnumerateArray())
+                        {
+                            if (r.ValueKind != JsonValueKind.Object) continue;
+                            var sentAt = r.TryGetProperty("sent_at", out var sa) ? sa.GetString() ?? "" : "";
+                            var src = r.TryGetProperty("source", out var sr) ? sr.GetString() ?? "" : "";
+                            var title = r.TryGetProperty("title", out var tt) ? tt.GetString() ?? "" : "";
+                            int cnt = 0;
+                            if (r.TryGetProperty("item_count", out var ic)) ic.TryGetInt32(out cnt);
+                            var route = r.TryGetProperty("routing_mode", out var rm) ? rm.GetString() ?? "" : "";
+                            _recentImports.Add(new RecentImportItem
+                            {
+                                TimeDisplay = ShortIso(sentAt),
+                                SourceDisplay = FriendlySource(src),
+                                Title = title,
+                                ItemCount = cnt,
+                                RouteDisplay = FriendlyRoute(route),
+                            });
+                        }
                     }
                 }
 
-                if (checks.TryGetProperty("queue", out var queue))
+                if (docEl.TryGetProperty("checks", out var checks) && checks.ValueKind == JsonValueKind.Object)
                 {
-                    var qSt = queue.TryGetProperty("status", out var qsEl) ? qsEl.GetString() ?? "green" : "green";
-                    int pending = 0, dead = 0, drafts = 0;
-                    if (queue.TryGetProperty("pending", out var pe)) pe.TryGetInt32(out pending);
-                    if (queue.TryGetProperty("dead_letter", out var de)) de.TryGetInt32(out dead);
-                    if (queue.TryGetProperty("active_drafts", out var dr)) dr.TryGetInt32(out drafts);
-                    var lastSync = queue.TryGetProperty("last_successful_sync_at", out var ls) ? ls.GetString() ?? "" : "";
-                    if (dead > 0) hasAlert = true;
+                    if (checks.TryGetProperty("brain", out var brain))
+                    {
+                        var st = brain.TryGetProperty("status", out var stEl) ? stEl.GetString() ?? "red" : "red";
+                        var paired = brain.TryGetProperty("paired", out var pEl) && pEl.ValueKind == JsonValueKind.True;
+                        double latency = 0;
+                        if (brain.TryGetProperty("latency_ms", out var latEl)) latEl.TryGetDouble(out latency);
+                        var bVer = brain.TryGetProperty("brain_version", out var bvEl) ? bvEl.GetString() ?? "" : "";
+                        var err = brain.TryGetProperty("error", out var eEl) ? eEl.GetString() ?? "" : "";
+                        var lastWake = ShortIso(brain.TryGetProperty("last_wake_at", out var lw) ? lw.GetString() ?? "" : "");
 
-                    QueueDot.Foreground = qSt == "green"
+                        UnpairButton.IsEnabled = paired;
+                        if (st == "green")
+                        {
+                            brainOnline = true;
+                            BrainDot.Foreground = new SolidColorBrush(Color.FromRgb(74, 222, 128));
+                            var verPart = string.IsNullOrEmpty(bVer) ? "" : $" · Brain v{bVer}";
+                            BrainStatusText.Text = $"Brain 在线（{Math.Round(latency)}ms{verPart}）";
+                        }
+                        else if (paired)
+                        {
+                            hasAlert = true;
+                            BrainDot.Foreground = new SolidColorBrush(Color.FromRgb(248, 113, 113));
+                            BrainStatusText.Text = $"Brain 离线 — {err}";
+                        }
+                        else
+                        {
+                            BrainDot.Foreground = new SolidColorBrush(Color.FromRgb(251, 191, 36));
+                            BrainStatusText.Text = "尚未配对 Brain（请切到「配对与系统」粘贴 bm://pair 配对串）";
+                        }
+
+                        if (brain.TryGetProperty("cloud_sources", out var cs) && cs.TryGetProperty("feishu", out var fsh))
+                        {
+                            var fAuth = fsh.TryGetProperty("authorized", out var fa) && fa.ValueKind == JsonValueKind.True;
+                            var fCfg = fsh.TryGetProperty("configured", out var fc) && fc.ValueKind == JsonValueKind.True;
+                            FeishuBadgeText.Text = fAuth ? "云端飞书：已授权" : (fCfg ? "云端飞书：待授权" : "云端飞书：未配置");
+                            FeishuBadgeText.Foreground = fAuth
+                                ? new SolidColorBrush(Color.FromRgb(74, 222, 128))
+                                : new SolidColorBrush(Color.FromRgb(147, 161, 179));
+                        }
+                        else
+                        {
+                            FeishuBadgeText.Text = "";
+                        }
+
+                        int bsInit = 0, bsDig = 0, bsRem = 0, rtRem = 0, totRem = 0;
+                        bool paused = false;
+                        string pausedReason = "";
+                        if (brain.TryGetProperty("inbox_pending", out var ipEl)) ipEl.TryGetInt32(out totRem);
+                        if (brain.TryGetProperty("digest_status", out var dsEl) && dsEl.ValueKind == JsonValueKind.Object)
+                        {
+                            if (dsEl.TryGetProperty("bootstrap_remaining", out var br)) br.TryGetInt32(out bsRem);
+                            if (dsEl.TryGetProperty("realtime_remaining", out var rr)) rr.TryGetInt32(out rtRem);
+                            if (dsEl.TryGetProperty("total_remaining", out var tr)) tr.TryGetInt32(out totRem);
+                            paused = dsEl.TryGetProperty("paused", out var pa) && pa.ValueKind == JsonValueKind.True;
+                            pausedReason = dsEl.TryGetProperty("paused_reason", out var pr) ? pr.GetString() ?? "" : "";
+                            if (dsEl.TryGetProperty("bootstrap", out var bsEl) && bsEl.ValueKind == JsonValueKind.Object)
+                            {
+                                if (bsEl.TryGetProperty("initial_total", out var bi)) bi.TryGetInt32(out bsInit);
+                                if (bsEl.TryGetProperty("digested", out var bd)) bd.TryGetInt32(out bsDig);
+                            }
+                        }
+
+                        if (!paired || !brainOnline)
+                        {
+                            DigestStatusText.Text = "Brain 消化进度：等待连接 Brain…";
+                            DigestStatusText.Foreground = new SolidColorBrush(Color.FromRgb(147, 161, 179));
+                            DigestProgressBar.Value = 0;
+                        }
+                        else if (paused)
+                        {
+                            var reason = string.IsNullOrWhiteSpace(pausedReason) ? "遇到异常" : pausedReason;
+                            DigestStatusText.Text = $"⚠ Brain 消化已暂停（{reason}）· 待消化 {totRem} 批";
+                            DigestStatusText.Foreground = new SolidColorBrush(Color.FromRgb(248, 113, 113));
+                            DigestProgressBar.Value = bsInit > 0 ? (bsDig * 100.0 / bsInit) : 0;
+                        }
+                        else if (bsRem > 0)
+                        {
+                            var pct = bsInit > 0 ? Math.Min(99.0, bsDig * 100.0 / bsInit) : 20.0;
+                            var rtTag = rtRem > 0 ? $" · 实时插队 {rtRem} 批" : "";
+                            DigestStatusText.Text = bsInit > 0
+                                ? $"↻ Brain 消化中：历史 {bsDig}/{bsInit}（剩 {bsRem} 批）{rtTag}"
+                                : $"↻ Brain 消化中：历史剩 {bsRem} 批{rtTag}";
+                            DigestStatusText.Foreground = new SolidColorBrush(Color.FromRgb(96, 165, 250));
+                            DigestProgressBar.Value = pct;
+                        }
+                        else if (rtRem > 0 || totRem > 0)
+                        {
+                            DigestStatusText.Text = $"↻ Brain 正在消化 {Math.Max(rtRem, totRem)} 批实时新消息…";
+                            DigestStatusText.Foreground = new SolidColorBrush(Color.FromRgb(96, 165, 250));
+                            DigestProgressBar.Value = 65;
+                        }
+                        else
+                        {
+                            var wakeTag = string.IsNullOrEmpty(lastWake) ? "" : $" · 最近处理 {lastWake}";
+                            DigestStatusText.Text = $"✓ Brain 已全部消化完成（待消化 0 批{wakeTag}）";
+                            DigestStatusText.Foreground = new SolidColorBrush(Color.FromRgb(74, 222, 128));
+                            DigestProgressBar.Value = 100;
+                        }
+                    }
+
+                    if (checks.TryGetProperty("wechat", out var wx))
+                    {
+                        var enabled = wx.TryGetProperty("enabled", out var we) && we.ValueKind == JsonValueKind.True;
+                        var ready = wx.TryGetProperty("ready", out var wy) && wy.ValueKind == JsonValueKind.True;
+                        var reason = wx.TryGetProperty("reason", out var wrs) ? wrs.GetString() ?? "" : "";
+                        var wxStats = SumSourceStats(bySourceEl, "wechat", exact: true);
+                        WeChatDot.Foreground = !enabled
+                            ? new SolidColorBrush(Color.FromRgb(147, 161, 179))
+                            : (ready ? new SolidColorBrush(Color.FromRgb(74, 222, 128)) : new SolidColorBrush(Color.FromRgb(251, 191, 36)));
+                        WeChatStatusText.Text = !enabled
+                            ? $"微信 4.x 只读：未开启 · 累计导入 {wxStats.Items} 条消息（{wxStats.Batches} 批）"
+                            : (ready
+                                ? $"微信 4.x 只读：已就绪 · 累计导入 {wxStats.Items} 条消息（{wxStats.Batches} 批）"
+                                : $"微信 4.x 只读：未就绪（{reason}）· 已导入 {wxStats.Items} 条");
+                    }
+
+                    int totalSessions = 0, agyCnt = 0, cxCnt = 0, ccCnt = 0;
+                    bool alEnabled = true;
+                    if (checks.TryGetProperty("agent_logs", out var al))
+                    {
+                        alEnabled = !al.TryGetProperty("enabled", out var ae) || ae.ValueKind == JsonValueKind.True;
+                        if (al.TryGetProperty("total_sessions", out var tsEl)) tsEl.TryGetInt32(out totalSessions);
+                        if (al.TryGetProperty("detected_sessions", out var ds) && ds.ValueKind == JsonValueKind.Object)
+                        {
+                            if (ds.TryGetProperty("antigravity", out var ag)) ag.TryGetInt32(out agyCnt);
+                            if (ds.TryGetProperty("codex", out var cx)) cx.TryGetInt32(out cxCnt);
+                            if (ds.TryGetProperty("claude_code", out var cc)) cc.TryGetInt32(out ccCnt);
+                        }
+                    }
+                    var agStats = SumSourceStats(bySourceEl, "agent:");
+                    AgentsDot.Foreground = alEnabled
+                        ? (totalSessions > 0 ? new SolidColorBrush(Color.FromRgb(74, 222, 128)) : new SolidColorBrush(Color.FromRgb(251, 191, 36)))
+                        : new SolidColorBrush(Color.FromRgb(147, 161, 179));
+                    AgentsStatusText.Text = $"桌面 Agent：发现 {totalSessions} 个会话（AGY {agyCnt} / Codex {cxCnt} / Claude {ccCnt}）· 累计导入 {agStats.Items} 段";
+
+                    int repos = 0;
+                    bool gdEnabled = true;
+                    if (checks.TryGetProperty("git_docs", out var gd))
+                    {
+                        gdEnabled = !gd.TryGetProperty("enabled", out var ge) || ge.ValueKind == JsonValueKind.True;
+                        if (gd.TryGetProperty("watched_repos", out var wr)) wr.TryGetInt32(out repos);
+                    }
+                    var gitStats = SumSourceStats(bySourceEl, "git:");
+                    GitDot.Foreground = (gdEnabled && repos > 0)
                         ? new SolidColorBrush(Color.FromRgb(74, 222, 128))
-                        : (qSt == "yellow"
-                            ? new SolidColorBrush(Color.FromRgb(251, 191, 36))
-                            : new SolidColorBrush(Color.FromRgb(248, 113, 113)));
-                    var syncPart = string.IsNullOrEmpty(lastSync) ? "" : $" · 最近同步 {lastSync}";
-                    QueueStatusText.Text = $"本地队列：待传 {pending} · 死信 {dead} · 活跃草稿 {drafts}{syncPart}";
-                }
+                        : new SolidColorBrush(Color.FromRgb(147, 161, 179));
+                    GitStatusText.Text = $"Git 白名单：监控 {repos} 个仓库 · 累计导入 {gitStats.Items} 条摘要";
 
-                int totalSessions = 0, agyCnt = 0, cxCnt = 0, ccCnt = 0, repos = 0;
-                if (checks.TryGetProperty("agent_logs", out var al))
-                {
-                    if (al.TryGetProperty("total_sessions", out var tsEl)) tsEl.TryGetInt32(out totalSessions);
-                    if (al.TryGetProperty("detected_sessions", out var ds) && ds.ValueKind == JsonValueKind.Object)
+                    if (checks.TryGetProperty("queue", out var queue))
                     {
-                        if (ds.TryGetProperty("antigravity", out var ag)) ag.TryGetInt32(out agyCnt);
-                        if (ds.TryGetProperty("codex", out var cx)) cx.TryGetInt32(out cxCnt);
-                        if (ds.TryGetProperty("claude_code", out var cc)) cc.TryGetInt32(out ccCnt);
-                    }
-                }
-                if (checks.TryGetProperty("git_docs", out var gd) && gd.TryGetProperty("watched_repos", out var wr))
-                {
-                    wr.TryGetInt32(out repos);
-                }
-                AgentsStatusText.Text = $"桌面 Agent：共 {totalSessions} 个会话（AGY {agyCnt} / Codex {cxCnt} / Claude {ccCnt}）· Git 白名单：{repos} 个";
+                        var qSt = queue.TryGetProperty("status", out var qsEl) ? qsEl.GetString() ?? "green" : "green";
+                        int pending = 0, dead = 0, drafts = 0;
+                        if (queue.TryGetProperty("pending", out var pe)) pe.TryGetInt32(out pending);
+                        if (queue.TryGetProperty("dead_letter", out var de)) de.TryGetInt32(out dead);
+                        if (queue.TryGetProperty("active_drafts", out var dr)) dr.TryGetInt32(out drafts);
+                        var lastSync = ShortIso(queue.TryGetProperty("last_successful_sync_at", out var ls) ? ls.GetString() ?? "" : "");
+                        if (dead > 0) hasAlert = true;
 
-                if (checks.TryGetProperty("wechat", out var wx))
-                {
-                    var enabled = wx.TryGetProperty("enabled", out var we) && we.ValueKind == JsonValueKind.True;
-                    var ready = wx.TryGetProperty("ready", out var wy) && wy.ValueKind == JsonValueKind.True;
-                    var reason = wx.TryGetProperty("reason", out var wrs) ? wrs.GetString() ?? "" : "";
-                    WeChatStatusText.Text = !enabled
-                        ? "微信 4.x 只读：未开启"
-                        : (ready ? "微信 4.x 只读：已就绪" : $"微信 4.x 只读：未就绪（{reason}）");
+                        QueueDot.Foreground = qSt == "green"
+                            ? new SolidColorBrush(Color.FromRgb(74, 222, 128))
+                            : (qSt == "yellow"
+                                ? new SolidColorBrush(Color.FromRgb(251, 191, 36))
+                                : new SolidColorBrush(Color.FromRgb(248, 113, 113)));
+                        var syncPart = string.IsNullOrEmpty(lastSync) ? "" : $" · 最近同步 {lastSync}";
+                        QueueStatusText.Text = $"队列与账本：待传 {pending} · 死信 {dead} · 活跃草稿 {drafts} · 累计上传 {totalItems} 条（{totalBatches} 批）{syncPart}";
+                    }
                 }
             }
 
@@ -290,6 +515,142 @@ public partial class MainWindow : Window
         {
             _isBindingUi = false;
         }
+    }
+
+    private void HighlightBrainSectionButtons()
+    {
+        var buttons = new[] { BtnBrainThreads, BtnBrainRecent, BtnBrainRuns, BtnBrainPolicies };
+        for (int i = 0; i < buttons.Length; i++)
+        {
+            bool active = i == _selectedBrainSection;
+            buttons[i].Background = active
+                ? new SolidColorBrush(Color.FromRgb(59, 130, 246))
+                : new SolidColorBrush(Color.FromRgb(36, 48, 64));
+            buttons[i].BorderBrush = active
+                ? new SolidColorBrush(Color.FromRgb(37, 99, 235))
+                : new SolidColorBrush(Color.FromRgb(54, 68, 87));
+        }
+    }
+
+    private void RenderBrainOverview()
+    {
+        if (!_cachedOverview.HasValue) return;
+        var data = _cachedOverview.Value;
+
+        int topicCount = data.TryGetProperty("topics", out var tEl) && tEl.ValueKind == JsonValueKind.Array ? tEl.GetArrayLength() : 0;
+        int polCount = data.TryGetProperty("chat_policies", out var pEl) && pEl.ValueKind == JsonValueKind.Array ? pEl.GetArrayLength() : 0;
+        int runCount = data.TryGetProperty("recent_runs", out var rEl) && rEl.ValueKind == JsonValueKind.Array ? rEl.GetArrayLength() : 0;
+        int todayTok = 0, totalTok = 0;
+        if (data.TryGetProperty("token_usage", out var tokEl) && tokEl.ValueKind == JsonValueKind.Object)
+        {
+            if (tokEl.TryGetProperty("today", out var td) && td.TryGetProperty("total_tokens", out var tt)) tt.TryGetInt32(out todayTok);
+            if (tokEl.TryGetProperty("total", out var tot) && tot.TryGetProperty("total_tokens", out var ttt)) ttt.TryGetInt32(out totalTok);
+        }
+
+        BrainMetaText.Foreground = new SolidColorBrush(Color.FromRgb(147, 161, 179));
+        BrainMetaText.Text = $"冷专题：{topicCount} 个 · 群聊策略：{polCount} 个 · 最近消化记录：{runCount} 轮 · Token 今日 {todayTok} / 累计 {totalTok}";
+
+        data.TryGetProperty("sections", out var secEl);
+        if (_selectedBrainSection == 0)
+        {
+            var txt = secEl.ValueKind == JsonValueKind.Object && secEl.TryGetProperty("threads", out var th)
+                ? (th.GetString() ?? "").Trim()
+                : "";
+            BrainContentBox.Text = string.IsNullOrEmpty(txt)
+                ? "Brain 还没有提炼出当前活线程（threads.md 为空）。\n等待本机导入内容并完成一轮后台消化后，这里会直接显示它认为你正在推进的核心事项。"
+                : txt;
+        }
+        else if (_selectedBrainSection == 1)
+        {
+            var sb = new StringBuilder();
+            var rec = secEl.ValueKind == JsonValueKind.Object && secEl.TryGetProperty("recent", out var rc)
+                ? (rc.GetString() ?? "").Trim()
+                : "";
+            sb.Append(string.IsNullOrEmpty(rec) ? "Brain 还没有写入最近动态（memory/recent.md 为空）。" : rec);
+            if (tEl.ValueKind == JsonValueKind.Array && topicCount > 0)
+            {
+                sb.AppendLine();
+                sb.AppendLine();
+                sb.AppendLine("────────────────────────");
+                sb.AppendLine("已沉淀冷专题（memory/topics/）：");
+                foreach (var item in tEl.EnumerateArray())
+                {
+                    sb.AppendLine($"• {item.GetString()}");
+                }
+            }
+            BrainContentBox.Text = sb.ToString();
+        }
+        else if (_selectedBrainSection == 2)
+        {
+            if (rEl.ValueKind != JsonValueKind.Array || runCount == 0)
+            {
+                BrainContentBox.Text = "暂无大脑后台消化记录（telemetry/runs.jsonl 为空）。";
+            }
+            else
+            {
+                var blocks = new List<string>();
+                foreach (var run in rEl.EnumerateArray())
+                {
+                    if (run.ValueKind != JsonValueKind.Object) continue;
+                    var ts = ShortIso(run.TryGetProperty("timestamp", out var tsE) ? tsE.GetString() ?? "" : "");
+                    var trig = run.TryGetProperty("trigger", out var trE) ? trE.GetString() ?? "wake" : "wake";
+                    int durMs = 0, tokens = 0;
+                    if (run.TryGetProperty("duration_ms", out var dE)) dE.TryGetInt32(out durMs);
+                    if (run.TryGetProperty("total_tokens", out var tkE)) tkE.TryGetInt32(out tokens);
+                    var files = new List<string>();
+                    if (run.TryGetProperty("files_modified", out var fmE) && fmE.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var f in fmE.EnumerateArray())
+                        {
+                            var s = f.GetString();
+                            if (!string.IsNullOrWhiteSpace(s)) files.Add(s);
+                        }
+                    }
+                    var summary = run.TryGetProperty("summary", out var smE) ? (smE.GetString() ?? "").Trim() : "";
+                    var filesStr = files.Count == 0 ? "无文件修改" : $"修改：{string.Join(", ", files)}";
+                    var head = $"【{ts}】{trig} · {durMs / 1000.0:F1}s · {tokens} tok · {filesStr}";
+                    blocks.Add(string.IsNullOrEmpty(summary) ? head : $"{head}\n{summary}");
+                }
+                BrainContentBox.Text = string.Join("\n\n────────────────────────\n\n", blocks);
+            }
+        }
+        else if (_selectedBrainSection == 3)
+        {
+            if (pEl.ValueKind != JsonValueKind.Array || polCount == 0)
+            {
+                BrainContentBox.Text = "Brain 尚未为任何群聊定档（未定档群默认先抽样探路，再由模型自动定档）。";
+            }
+            else
+            {
+                var groups = new (string Code, string Title)[]
+                {
+                    ("full", "【全量关注 · full】（全部消息进入大脑消化）"),
+                    ("mentions_only", "【仅看提及/发言 · mentions_only】（被 @、被回复或你发言时进入消化，其余无损归档）"),
+                    ("archive_only", "【仅归档 · archive_only】（0 Token 仅归档，但一旦你在该群发言会自动重激活）"),
+                };
+                var parts = new List<string>();
+                foreach (var g in groups)
+                {
+                    var lines = new List<string>();
+                    foreach (var p in pEl.EnumerateArray())
+                    {
+                        if (p.ValueKind != JsonValueKind.Object) continue;
+                        var pol = p.TryGetProperty("policy", out var po) ? po.GetString() ?? "" : "";
+                        if (!pol.Equals(g.Code, StringComparison.Ordinal)) continue;
+                        var ch = (p.TryGetProperty("channel", out var chE) ? chE.GetString() ?? "" : "") == "feishu" ? "飞书" : "微信";
+                        var name = p.TryGetProperty("chat_name", out var cn) ? cn.GetString() ?? "" : "";
+                        var reason = p.TryGetProperty("reason", out var rs) ? rs.GetString() ?? "" : "";
+                        lines.Add(string.IsNullOrEmpty(reason) ? $"  • [{ch}] {name}" : $"  • [{ch}] {name} — {reason}");
+                    }
+                    if (lines.Count > 0)
+                    {
+                        parts.Add($"{g.Title}（{lines.Count} 个）\n{string.Join("\n", lines)}");
+                    }
+                }
+                BrainContentBox.Text = parts.Count > 0 ? string.Join("\n\n", parts) : "暂无群聊策略记录。";
+            }
+        }
+        BrainContentBox.ScrollToHome();
     }
 
     private void BindProjectRules(JsonElement rulesArray)
@@ -325,10 +686,46 @@ public partial class MainWindow : Window
         }
     }
 
+    private void MainTabs_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (ReferenceEquals(e.Source, MainTabs) && MainTabs.SelectedIndex == 1)
+        {
+            _ = RefreshBrainOverviewAsync();
+        }
+    }
+
     private void HideToTray_Click(object sender, RoutedEventArgs e) => Hide();
+    private void JumpBrainTab_Click(object sender, RoutedEventArgs e) => ShowAndFocus(1);
     private async void Refresh_Click(object sender, RoutedEventArgs e) => await RefreshStatusAsync();
+    private async void RefreshBrain_Click(object sender, RoutedEventArgs e) => await RefreshBrainOverviewAsync();
     private async void SyncNow_Click(object sender, RoutedEventArgs e) => await TriggerSyncAsync();
     private async void CheckUpdate_Click(object sender, RoutedEventArgs e) => await TriggerCheckUpdateAsync();
+
+    private void BrainSection_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button btn && btn.Tag is string tag && int.TryParse(tag, out var idx))
+        {
+            _selectedBrainSection = idx;
+            HighlightBrainSectionButtons();
+            RenderBrainOverview();
+        }
+    }
+
+    private void CorrectBrain_Click(object sender, RoutedEventArgs e)
+    {
+        var starters = new[]
+        {
+            "我刚看了你总结的当前活线程，想纠正一下：",
+            "我刚看了你总结的最近动态，有几点需要纠正：",
+            "我刚看了你的消化记录，想补充/纠正一下重点：",
+            "我刚看了你的群聊关注策略，想调整一下某个群的档位：",
+        };
+        var idx = Math.Clamp(_selectedBrainSection, 0, starters.Length - 1);
+        ChatInputBox.Text = starters[idx];
+        ChatInputBox.CaretIndex = ChatInputBox.Text.Length;
+        ShowAndFocus(3);
+        ChatInputBox.Focus();
+    }
 
     private async void ApplyUpdate_Click(object sender, RoutedEventArgs e)
     {
@@ -419,6 +816,7 @@ public partial class MainWindow : Window
             PairResultText.Foreground = new SolidColorBrush(Color.FromRgb(74, 222, 128));
             SetFooter("配对成功，已建立实时推送连接");
             await RefreshStatusAsync();
+            ShowAndFocus(0);
         }
         catch (Exception ex)
         {
@@ -476,12 +874,16 @@ public partial class MainWindow : Window
         try
         {
             var data = await _bridge.CallAsync("wechat_bootstrap", new { days = 30 });
-            int sent = 0;
+            int msgs = 0, sent = 0;
+            if (data.TryGetProperty("collected", out var col) && col.TryGetProperty("messages_enqueued", out var mEl))
+            {
+                mEl.TryGetInt32(out msgs);
+            }
             if (data.TryGetProperty("flushed", out var fl) && fl.TryGetProperty("sent", out var sEl))
             {
                 sEl.TryGetInt32(out sent);
             }
-            SetFooter($"微信冷启动完成：已上传 {sent} 批历史会话");
+            SetFooter($"微信冷启动完成：提取 {msgs} 条消息，已上传 {sent} 批到 Brain");
             await RefreshStatusAsync();
         }
         catch (Exception ex)

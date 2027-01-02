@@ -97,6 +97,23 @@ class EdgeStore:
                     value TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS import_stats (
+                    source TEXT PRIMARY KEY,
+                    batches_sent INTEGER NOT NULL DEFAULT 0,
+                    items_sent INTEGER NOT NULL DEFAULT 0,
+                    last_sent_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS recent_imports (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    sent_at TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    item_count INTEGER NOT NULL DEFAULT 1,
+                    routing_mode TEXT NOT NULL DEFAULT '',
+                    endpoint TEXT NOT NULL DEFAULT ''
+                );
                 """
             )
 
@@ -179,6 +196,95 @@ class EdgeStore:
             dead = conn.execute("SELECT COUNT(*) FROM outbox_queue WHERE status = 'dead_letter'").fetchone()[0]
             drafts = conn.execute("SELECT COUNT(*) FROM session_drafts").fetchone()[0]
         return {"pending": int(pending), "dead_letter": int(dead), "active_drafts": int(drafts)}
+
+    # ── Persistent Import Ledger & Recent Feed ───────────────────────────
+
+    def record_import(
+        self,
+        *,
+        source: str,
+        title: str,
+        item_count: int = 1,
+        routing_mode: str = "",
+        endpoint: str = "",
+    ) -> None:
+        clean_src = (source or "unknown").strip()[:80] or "unknown"
+        clean_title = (title or clean_src).strip()[:200]
+        cnt = max(0, int(item_count))
+        now_iso = _now_iso()
+        with self._lock, closing(self._connect()) as conn, conn:
+            conn.execute(
+                """
+                INSERT INTO import_stats(source, batches_sent, items_sent, last_sent_at)
+                VALUES (?, 1, ?, ?)
+                ON CONFLICT(source) DO UPDATE SET
+                    batches_sent = batches_sent + 1,
+                    items_sent = items_sent + excluded.items_sent,
+                    last_sent_at = excluded.last_sent_at
+                """,
+                (clean_src, cnt, now_iso),
+            )
+            conn.execute(
+                """
+                INSERT INTO recent_imports(sent_at, source, title, item_count, routing_mode, endpoint)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (now_iso, clean_src, clean_title, cnt, (routing_mode or "")[:40], (endpoint or "")[:80]),
+            )
+            conn.execute(
+                """
+                DELETE FROM recent_imports
+                WHERE id NOT IN (SELECT id FROM recent_imports ORDER BY id DESC LIMIT 100)
+                """
+            )
+
+    def import_summary(self, *, recent_limit: int = 30) -> dict[str, Any]:
+        with self._lock, closing(self._connect()) as conn:
+            stat_rows = conn.execute(
+                "SELECT source, batches_sent, items_sent, last_sent_at FROM import_stats ORDER BY items_sent DESC, source ASC"
+            ).fetchall()
+            rec_rows = conn.execute(
+                """
+                SELECT sent_at, source, title, item_count, routing_mode, endpoint
+                FROM recent_imports
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (max(1, min(100, int(recent_limit))),),
+            ).fetchall()
+
+        by_source: dict[str, dict[str, Any]] = {}
+        total_batches = 0
+        total_items = 0
+        for r in stat_rows:
+            src = str(r["source"])
+            b = int(r["batches_sent"])
+            it = int(r["items_sent"])
+            total_batches += b
+            total_items += it
+            by_source[src] = {
+                "batches": b,
+                "items": it,
+                "last_sent_at": str(r["last_sent_at"]),
+            }
+
+        recent = [
+            {
+                "sent_at": str(r["sent_at"]),
+                "source": str(r["source"]),
+                "title": str(r["title"]),
+                "item_count": int(r["item_count"]),
+                "routing_mode": str(r["routing_mode"]),
+                "endpoint": str(r["endpoint"]),
+            }
+            for r in rec_rows
+        ]
+        return {
+            "total_batches": total_batches,
+            "total_items": total_items,
+            "by_source": by_source,
+            "recent": recent,
+        }
 
     # ── File Cursors & Lid-Close-Safe Session Drafts ─────────────────────
 

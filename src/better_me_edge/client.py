@@ -372,6 +372,26 @@ class BrainClient:
             raise BrainClientError(f"Query context failed (HTTP {status}): {body.get('error') or body}")
         return body
 
+    def query_overview(self) -> dict[str, Any]:
+        """Fetch Brain transparency snapshot (threads, recent, runs, chat policies, digest status)."""
+        url = f"{self._base_url()}/v1/query/overview"
+        status, body = self._request_json("GET", url, authenticated=True, timeout_sec=20.0)
+        if status == 200 and body.get("ok"):
+            return body
+        if status == 404:
+            # Graceful fallback for older Brain versions without /v1/query/overview
+            ctx = self.query_context(sections=["threads", "recent", "principles", "self", "topics"])
+            ok_h, _, h_info = self.health()
+            return {
+                "ok": True,
+                "digest_status": (h_info.get("digest_status") if ok_h else {}) or {},
+                "sections": ctx.get("sections") or {},
+                "topics": ctx.get("topics") or [],
+                "recent_runs": [],
+                "chat_policies": [],
+            }
+        raise BrainClientError(f"Query overview failed (HTTP {status}): {body.get('error') or body}")
+
     def fetch_latest_release_via_brain(self, *, force_refresh: bool = False) -> dict[str, Any]:
         """Fetch latest GitHub release metadata proxied through the paired Brain."""
         suffix = "?refresh=1" if force_refresh else ""

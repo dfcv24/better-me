@@ -92,6 +92,11 @@ class EdgeIPCServer:
         if m == "status":
             return self._build_status()
 
+        if m == "brain_overview":
+            if not self.runner.config.is_paired:
+                raise ValueError("尚未配对 Brain，请先完成配对后再查看大脑总结。")
+            return self.runner.client.query_overview()
+
         if m == "diagnostics":
             report = self.runner.doctor()
             text = json.dumps(
@@ -146,10 +151,31 @@ class EdgeIPCServer:
             return {"ok": True, "config": _safe_config_dict(self.runner)}
 
         if m == "sync_once":
-            return self.runner.sync_once(
-                flush_agents=bool(params.get("flush_agents", False)),
-                git_backfill_commits=max(0, int(params.get("git_backfill") or 0)),
-            )
+            def _on_sync_progress(p: dict[str, Any]) -> None:
+                cur = int(p.get("current") or 0)
+                tot = int(p.get("total") or 0)
+                pct = int((cur * 100) / tot) if tot > 0 else 0
+                self._emit_event(
+                    "progress",
+                    {
+                        "active": True,
+                        "phase": str(p.get("phase") or "upload"),
+                        "current": cur,
+                        "total": tot,
+                        "percent": pct,
+                        "detail": f"正在上传队列 {cur}/{tot} 批…",
+                    },
+                )
+
+            self._emit_event("progress", {"active": True, "phase": "collect", "current": 0, "total": 0, "percent": 0, "detail": "正在扫描本机采集源…"})
+            try:
+                return self.runner.sync_once(
+                    flush_agents=bool(params.get("flush_agents", False)),
+                    git_backfill_commits=max(0, int(params.get("git_backfill") or 0)),
+                    progress_cb=_on_sync_progress,
+                )
+            finally:
+                self._emit_event("progress", {"active": False, "phase": "idle", "current": 0, "total": 0, "percent": 100, "detail": ""})
 
         if m == "chat":
             txt = str(params.get("text") or "").strip()
@@ -232,33 +258,74 @@ class EdgeIPCServer:
             days = max(1, min(365, int(params.get("days") or 30)))
             self.runner.config.enable_wechat = True
             self.runner.config.save()
-            col = self.runner.wechat_collector.collect(lookback_hours=days * 24, is_bootstrap=True)
-            total_sent = 0
-            total_retried = 0
-            total_dead = 0
-            auth_err = ""
-            last_queue = self.runner.store.queue_stats()
-            while not self._stop_event.is_set():
-                fl = self.runner.flush_queue(limit=200)
-                total_sent += int(fl.get("sent") or 0)
-                total_retried += int(fl.get("retried") or 0)
-                total_dead += int(fl.get("dead_letter") or 0)
-                last_queue = fl.get("queue") or last_queue
-                if fl.get("auth_error"):
-                    auth_err = str(fl["auth_error"])
-                    break
-                if int(fl.get("sent") or 0) == 0:
-                    break
-            return {
-                "collected": col,
-                "flushed": {
-                    "sent": total_sent,
-                    "retried": total_retried,
-                    "dead_letter": total_dead,
-                    "auth_error": auth_err,
-                    "queue": last_queue,
-                },
-            }
+
+            def _on_wx_progress(p: dict[str, Any]) -> None:
+                phase = str(p.get("phase") or "wechat_scan")
+                cur = int(p.get("current") or 0)
+                tot = int(p.get("total") or 0)
+                pct = int((cur * 60) / tot) if tot > 0 else 5
+                chat_name = str(p.get("chat_name") or "")
+                msgs = int(p.get("messages") or 0)
+                detail = str(p.get("detail") or f"正在扫描微信会话 {cur}/{tot}（{chat_name} · 已提取 {msgs} 条消息）")
+                self._emit_event(
+                    "progress",
+                    {"active": True, "phase": phase, "current": cur, "total": tot, "percent": pct, "detail": detail},
+                )
+
+            self._emit_event(
+                "progress",
+                {"active": True, "phase": "wechat_sync", "current": 0, "total": 0, "percent": 2, "detail": f"正在启动近 {days} 天微信历史冷启动…"},
+            )
+            try:
+                col = self.runner.wechat_collector.collect(
+                    lookback_hours=days * 24,
+                    is_bootstrap=True,
+                    progress_cb=_on_wx_progress,
+                )
+                total_sent = 0
+                total_retried = 0
+                total_dead = 0
+                auth_err = ""
+                last_queue = self.runner.store.queue_stats()
+                initial_pending = max(1, int(last_queue.get("pending") or 0))
+                while not self._stop_event.is_set():
+                    def _on_upload_prog(p: dict[str, Any]) -> None:
+                        uploaded_so_far = total_sent + int(p.get("sent") or 0)
+                        pct = min(99, 60 + int((uploaded_so_far * 40) / initial_pending))
+                        self._emit_event(
+                            "progress",
+                            {
+                                "active": True,
+                                "phase": "upload",
+                                "current": uploaded_so_far,
+                                "total": initial_pending,
+                                "percent": pct,
+                                "detail": f"正在上传微信历史批次 {uploaded_so_far}/{initial_pending}…",
+                            },
+                        )
+
+                    fl = self.runner.flush_queue(limit=200, progress_cb=_on_upload_prog)
+                    total_sent += int(fl.get("sent") or 0)
+                    total_retried += int(fl.get("retried") or 0)
+                    total_dead += int(fl.get("dead_letter") or 0)
+                    last_queue = fl.get("queue") or last_queue
+                    if fl.get("auth_error"):
+                        auth_err = str(fl["auth_error"])
+                        break
+                    if int(fl.get("sent") or 0) == 0:
+                        break
+                return {
+                    "collected": col,
+                    "flushed": {
+                        "sent": total_sent,
+                        "retried": total_retried,
+                        "dead_letter": total_dead,
+                        "auth_error": auth_err,
+                        "queue": last_queue,
+                    },
+                }
+            finally:
+                self._emit_event("progress", {"active": False, "phase": "idle", "current": 0, "total": 0, "percent": 100, "detail": ""})
 
         if m == "check_update":
             return self.runner.client.check_for_updates(force_refresh=bool(params.get("force_refresh", False)))
