@@ -29,6 +29,7 @@ public partial class App : Application
 
     private string? _pendingPairingUri;
     private bool _startMinimized;
+    private CancellationTokenSource? _restartWatchdogCts;
 
     protected override void OnStartup(StartupEventArgs e)
     {
@@ -215,9 +216,11 @@ public partial class App : Application
             if (Dispatcher.HasShutdownStarted) return;
             Dispatcher.BeginInvoke(() =>
             {
+                try { _restartWatchdogCts?.Cancel(); } catch { }
                 var paired = info.TryGetProperty("paired", out var pEl) && pEl.ValueKind == JsonValueKind.True;
                 var ver = info.TryGetProperty("edge_version", out var vEl) ? vEl.GetString() ?? "" : "";
                 UpdateTrayAppearance(online: paired, hasAlert: false, statusText: paired ? $"已连接 v{ver}" : $"未配对 v{ver}");
+                _mainWindow.NotifyEngineReady(ver);
                 _ = _mainWindow.RefreshStatusAsync();
 
                 if (!string.IsNullOrEmpty(_pendingPairingUri))
@@ -240,6 +243,22 @@ public partial class App : Application
             {
                 switch (ename)
                 {
+                    case "restart_requested":
+                        try { _restartWatchdogCts?.Cancel(); } catch { }
+                        _restartWatchdogCts = new CancellationTokenSource();
+                        var wdToken = _restartWatchdogCts.Token;
+                        _ = Task.Delay(4000, wdToken).ContinueWith(t =>
+                        {
+                            if (!t.IsCanceled)
+                            {
+                                Dispatcher.BeginInvoke(() =>
+                                {
+                                    _mainWindow.AppendLog($"[{DateTime.Now:HH:mm:ss}] 原地重启超时，强制重启后台引擎以加载新版本…");
+                                    _bridge?.Start();
+                                });
+                            }
+                        }, TaskScheduler.Default);
+                        break;
                     case "progress":
                         _mainWindow.UpdateLiveProgress(data);
                         break;

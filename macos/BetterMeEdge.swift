@@ -701,6 +701,7 @@ final class EdgeMainWindowController: NSWindowController, NSTableViewDataSource,
     private let settingsHistoryPopup = NSPopUpButton()
     private let syncIntervalPopup = NSPopUpButton()
     private var initialSyncCompleted = false
+    private var pendingHotUpdateVersion: String? = nil
 
     private let recentTable = NSTableView()
     private var recentImports: [[String: Any]] = []
@@ -818,6 +819,20 @@ final class EdgeMainWindowController: NSWindowController, NSTableViewDataSource,
             liveProgressBar.stopAnimation(nil)
             liveProgressBar.isHidden = true
             liveProgressLbl.isHidden = true
+        }
+    }
+
+    func notifyEngineReady(version: String) {
+        if !version.isEmpty {
+            headerVersionLabel.stringValue = "v\(version)"
+        }
+        if let target = pendingHotUpdateVersion {
+            pendingHotUpdateVersion = nil
+            let shown = version.isEmpty ? target : version
+            updateStatusLbl.stringValue = "✓ 热更新完成！当前已运行在 v\(shown)（权限与配置全部保留）"
+            updateStatusLbl.textColor = .systemGreen
+            hotUpdateBtn.isHidden = true
+            setFooter("热更新成功，后台引擎已重启至 v\(shown)")
         }
     }
 
@@ -1901,10 +1916,11 @@ final class EdgeMainWindowController: NSWindowController, NSTableViewDataSource,
                 let updated = (data["updated"] as? Bool) ?? false
                 let ver = (data["version"] as? String) ?? ""
                 if updated {
+                    self.pendingHotUpdateVersion = ver
                     self.hotUpdateBtn.isHidden = true
-                    self.updateStatusLbl.stringValue = "已热更新至 v\(ver)！正在原地重启后台引擎（macOS 权限与配置全部保留）…"
-                    self.updateStatusLbl.textColor = .systemGreen
-                    self.setFooter("已热更新至 v\(ver)，后台引擎正在重启…")
+                    self.updateStatusLbl.stringValue = "已下载 v\(ver)，正在原地重启后台引擎（macOS 权限与配置全部保留）…"
+                    self.updateStatusLbl.textColor = .systemBlue
+                    self.setFooter("已安装 v\(ver)，正在原地重启后台引擎…")
                 } else {
                     self.setFooter("已是最新版本")
                 }
@@ -2104,6 +2120,7 @@ final class EdgeAppDelegate: NSObject, NSApplicationDelegate {
     private let toast = EdgeToastPresenter()
     private lazy var mainWindow = EdgeMainWindowController(bridge: bridge)
     private var pendingPairingURI: String?
+    private var restartWatchdog: DispatchWorkItem?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if let bundleId = Bundle.main.bundleIdentifier {
@@ -2234,9 +2251,12 @@ final class EdgeAppDelegate: NSObject, NSApplicationDelegate {
 
         bridge.onReady = { [weak self] info in
             guard let self else { return }
+            self.restartWatchdog?.cancel()
+            self.restartWatchdog = nil
             let paired = (info["paired"] as? Bool) ?? false
             let ver = (info["edge_version"] as? String) ?? ""
             self.statusMenuItem.title = paired ? "● 已连接 Brain (v\(ver))" : "○ 尚未配对 Brain (v\(ver))"
+            self.mainWindow.notifyEngineReady(version: ver)
             self.mainWindow.refreshStatus()
             if let uri = self.pendingPairingURI {
                 self.pendingPairingURI = nil
@@ -2249,6 +2269,14 @@ final class EdgeAppDelegate: NSObject, NSApplicationDelegate {
         bridge.onEvent = { [weak self] ename, data in
             guard let self else { return }
             switch ename {
+            case "restart_requested":
+                self.restartWatchdog?.cancel()
+                let wd = DispatchWorkItem { [weak self] in
+                    self?.mainWindow.appendLog("[\(nowTimeLabel())] 原地重启超时，强制重启后台采集引擎以加载新版本…")
+                    self?.bridge.start()
+                }
+                self.restartWatchdog = wd
+                DispatchQueue.main.asyncAfter(deadline: .now() + 4.0, execute: wd)
             case "progress":
                 self.mainWindow.updateLiveProgress(data)
             case "outbox_push":

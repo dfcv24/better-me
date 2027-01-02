@@ -40,6 +40,7 @@ public partial class MainWindow : Window
     private int _selectedBrainSection;
     private bool _isBindingUi;
     private bool _initialSyncCompleted;
+    private string? _pendingHotUpdateVersion;
 
     public bool AllowClose { get; set; }
     public event Action<bool, bool, string, int>? StatusUpdated;
@@ -127,6 +128,23 @@ public partial class MainWindow : Window
         {
             LiveProgressPanel.Visibility = Visibility.Collapsed;
             LiveProgressBar.IsIndeterminate = false;
+        }
+    }
+
+    public void NotifyEngineReady(string version)
+    {
+        if (!string.IsNullOrEmpty(version))
+        {
+            VersionBadge.Text = $"v{version}";
+        }
+        if (!string.IsNullOrEmpty(_pendingHotUpdateVersion))
+        {
+            var shown = string.IsNullOrEmpty(version) ? _pendingHotUpdateVersion : version;
+            _pendingHotUpdateVersion = null;
+            HotUpdateButton.Visibility = Visibility.Collapsed;
+            UpdateStatusText.Text = $"✓ 热更新完成！当前已运行在 v{shown}（配置全部保留）";
+            UpdateStatusText.Foreground = new SolidColorBrush(Color.FromRgb(74, 222, 128));
+            SetFooter($"热更新成功，后台引擎已重启至 v{shown}");
         }
     }
 
@@ -867,10 +885,11 @@ public partial class MainWindow : Window
             var ver = data.TryGetProperty("version", out var vEl) ? vEl.GetString() ?? "" : "";
             if (updated)
             {
+                _pendingHotUpdateVersion = ver;
                 HotUpdateButton.Visibility = Visibility.Collapsed;
-                UpdateStatusText.Text = $"已热更新至 v{ver}！正在原地重启后台引擎（配置全部保留）…";
-                UpdateStatusText.Foreground = new SolidColorBrush(Color.FromRgb(74, 222, 128));
-                SetFooter($"已热更新至 v{ver}，后台引擎正在重启…");
+                UpdateStatusText.Text = $"已下载 v{ver}，正在原地重启后台引擎（配置全部保留）…";
+                UpdateStatusText.Foreground = new SolidColorBrush(Color.FromRgb(96, 165, 250));
+                SetFooter($"已安装 v{ver}，正在原地重启后台引擎…");
             }
             else
             {

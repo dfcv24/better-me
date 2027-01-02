@@ -93,7 +93,7 @@ def _read_edge_version(root: Path) -> str:
 
         return str(__version__)
     except Exception:  # noqa: BLE001
-        return "0.4.8"
+        return "0.4.9"
 
 
 def _build_icns(dest_icns: Path) -> bool:
