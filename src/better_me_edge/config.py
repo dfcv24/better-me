@@ -86,7 +86,7 @@ class EdgeConfig:
     wechat_chatvault_config: str = ""
     wechat_sensitivity: str = "normal"
     agent_idle_flush_seconds: int = 480  # 8 minutes
-    sync_interval_seconds: int = 60
+    sync_interval_seconds: int = 600  # 10 minutes
     project_rules: list[ProjectRule] = field(default_factory=list)
 
     @property
@@ -255,6 +255,6 @@ class EdgeConfig:
             wechat_chatvault_config=str(raw.get("wechat_chatvault_config") or "").strip(),
             wechat_sensitivity=wx_sens,
             agent_idle_flush_seconds=max(5, int(raw.get("agent_idle_flush_seconds") or 480)),
-            sync_interval_seconds=max(5, int(raw.get("sync_interval_seconds") or 60)),
+            sync_interval_seconds=max(5, int(raw.get("sync_interval_seconds") or 600)),
             project_rules=rules,
         )

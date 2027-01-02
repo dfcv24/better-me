@@ -137,8 +137,8 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_wx = sub.add_parser("wechat", help="WeChat 4.x read-only Edge commands (macOS & Windows).")
     wx_sub = p_wx.add_subparsers(dest="wechat_cmd", required=True)
-    p_wx_boot = wx_sub.add_parser("bootstrap", help="Historical backfill of past N days of WeChat chats to Brain.")
-    p_wx_boot.add_argument("--days", type=int, default=30)
+    p_wx_boot = wx_sub.add_parser("bootstrap", help="Historical backfill of WeChat chats to Brain (0 = all history).")
+    p_wx_boot.add_argument("--days", type=int, default=30, help="Lookback days (0 for all history without limit).")
     wx_sub.add_parser("enable", help="Enable WeChat 4.x Edge collector.")
     wx_sub.add_parser("disable", help="Disable WeChat 4.x Edge collector.")
 
@@ -225,7 +225,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.wechat_cmd == "bootstrap":
             config.enable_wechat = True
             runner = EdgeRunner(config)
-            col = runner.wechat_collector.collect(lookback_hours=max(1, args.days) * 24, is_bootstrap=True)
+            lookback_h = 0 if int(args.days) <= 0 else int(args.days) * 24
+            col = runner.wechat_collector.collect(lookback_hours=lookback_h, is_bootstrap=True)
             total_sent = 0
             total_retried = 0
             total_dead = 0

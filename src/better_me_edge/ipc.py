@@ -255,9 +255,13 @@ class EdgeIPCServer:
             return {"ok": True, "config": _safe_config_dict(self.runner)}
 
         if m == "initial_sync":
-            days = max(1, min(365, int(params.get("days") or 30)))
-            git_commits = max(0, min(50, int(params.get("git_commits") or 20)))
+            raw_days = params.get("days", 30)
+            days = 0 if raw_days is None else max(0, int(raw_days))
+            unlimited = days == 0
+            raw_git_commits = params.get("git_commits", -1 if unlimited else 20)
+            git_commits = -1 if unlimited else max(0, int(raw_git_commits))
             only_new = bool(params.get("only_new_sources", False))
+            range_label = "全部历史（不设上限）" if unlimited else f"近 {days} 天历史"
             state_before = self.runner.sync_state()
             target_sources = (
                 list(state_before["new_sources_pending_init"])
@@ -273,7 +277,7 @@ class EdgeIPCServer:
                     "current": 0,
                     "total": 100,
                     "percent": 5,
-                    "detail": f"正在准备初始化同步（近 {days} 天历史）…",
+                    "detail": f"正在准备初始化同步（{range_label}）…",
                 },
             )
             try:
@@ -307,14 +311,14 @@ class EdgeIPCServer:
                         pct = 30 + (int((cur * 35) / tot) if tot > 0 else 5)
                         chat_name = str(p.get("chat_name") or "")
                         msgs = int(p.get("messages") or 0)
-                        detail = str(p.get("detail") or f"正在扫描微信近 {days} 天历史 {cur}/{tot}（{chat_name} · 已提取 {msgs} 条）")
+                        detail = str(p.get("detail") or f"正在扫描微信{range_label} {cur}/{tot}（{chat_name} · 已提取 {msgs} 条）")
                         self._emit_event(
                             "progress",
                             {"active": True, "phase": "wechat_scan", "current": cur, "total": tot, "percent": pct, "detail": detail},
                         )
 
                     wechat_res = self.runner.wechat_collector.collect(
-                        lookback_hours=days * 24,
+                        lookback_hours=0 if unlimited else days * 24,
                         is_bootstrap=True,
                         progress_cb=_on_init_wx_progress,
                     )
@@ -376,7 +380,10 @@ class EdgeIPCServer:
                 self._emit_event("progress", {"active": False, "phase": "idle", "current": 0, "total": 0, "percent": 100, "detail": ""})
 
         if m == "wechat_bootstrap":
-            days = max(1, min(365, int(params.get("days") or 30)))
+            raw_days = params.get("days", 30)
+            days = 0 if raw_days is None else max(0, int(raw_days))
+            unlimited = days == 0
+            range_label = "全部历史" if unlimited else f"近 {days} 天"
             self.runner.config.enable_wechat = True
             self.runner.config.save()
 
@@ -395,11 +402,11 @@ class EdgeIPCServer:
 
             self._emit_event(
                 "progress",
-                {"active": True, "phase": "wechat_sync", "current": 0, "total": 0, "percent": 2, "detail": f"正在启动近 {days} 天微信历史冷启动…"},
+                {"active": True, "phase": "wechat_sync", "current": 0, "total": 0, "percent": 2, "detail": f"正在启动微信{range_label}历史冷启动…"},
             )
             try:
                 col = self.runner.wechat_collector.collect(
-                    lookback_hours=days * 24,
+                    lookback_hours=0 if unlimited else days * 24,
                     is_bootstrap=True,
                     progress_cb=_on_wx_progress,
                 )

@@ -681,9 +681,25 @@ final class EdgeMainWindowController: NSWindowController, NSTableViewDataSource,
     private let queueSourceLbl = makeLabel("本地队列与累计上传：--", size: 12)
 
     private let updateStatusLbl = makeLabel("", size: 11, color: .secondaryLabelColor)
-    private let primarySyncBtn = NSButton(title: "开始首次同步（近 30 天）", target: nil, action: nil)
+    private let historyRangeOptions: [(title: String, days: Int)] = [
+        ("近 7 天", 7),
+        ("近 30 天", 30),
+        ("近 90 天", 90),
+        ("近 1 年", 365),
+        ("全部历史（不设上限）", 0),
+    ]
+    private let syncIntervalOptions: [(title: String, seconds: Int)] = [
+        ("每 5 分钟", 300),
+        ("每 10 分钟（默认）", 600),
+        ("每 30 分钟", 1800),
+        ("每 60 分钟", 3600),
+    ]
+    private let primarySyncBtn = NSButton(title: "开始首次同步", target: nil, action: nil)
+    private let historyRangePopup = NSPopUpButton()
     private let backfillNewBtn = NSButton(title: "补齐新源历史", target: nil, action: nil)
     private let hotUpdateBtn = NSButton(title: "一键热更新", target: nil, action: nil)
+    private let settingsHistoryPopup = NSPopUpButton()
+    private let syncIntervalPopup = NSPopUpButton()
     private var initialSyncCompleted = false
 
     private let recentTable = NSTableView()
@@ -958,27 +974,36 @@ final class EdgeMainWindowController: NSWindowController, NSTableViewDataSource,
         primarySyncBtn.action = #selector(onPrimarySyncClicked)
         primarySyncBtn.bezelStyle = .rounded
         primarySyncBtn.controlSize = .small
-        primarySyncBtn.frame = NSRect(x: 14, y: 24, width: 158, height: 24)
+        primarySyncBtn.frame = NSRect(x: 14, y: 24, width: 108, height: 24)
         topCard.addSubview(primarySyncBtn)
+
+        historyRangePopup.controlSize = .small
+        historyRangePopup.font = NSFont.systemFont(ofSize: 11.5)
+        historyRangePopup.addItems(withTitles: historyRangeOptions.map { $0.title })
+        historyRangePopup.selectItem(at: 1) // default 30 days
+        historyRangePopup.target = self
+        historyRangePopup.action = #selector(onOverviewRangeChanged)
+        historyRangePopup.frame = NSRect(x: 126, y: 24, width: 142, height: 24)
+        topCard.addSubview(historyRangePopup)
 
         backfillNewBtn.target = self
         backfillNewBtn.action = #selector(onBackfillNewSourcesClicked)
         backfillNewBtn.bezelStyle = .rounded
         backfillNewBtn.controlSize = .small
         backfillNewBtn.isHidden = true
-        backfillNewBtn.frame = NSRect(x: 178, y: 24, width: 108, height: 24)
+        backfillNewBtn.frame = NSRect(x: 274, y: 24, width: 102, height: 24)
         topCard.addSubview(backfillNewBtn)
 
-        let seeBrainBtn = NSButton(title: "查看大脑总结 →", target: self, action: #selector(onJumpBrainTabClicked))
+        let seeBrainBtn = NSButton(title: "大脑总结 →", target: self, action: #selector(onJumpBrainTabClicked))
         seeBrainBtn.bezelStyle = .rounded
         seeBrainBtn.controlSize = .small
-        seeBrainBtn.frame = NSRect(x: 292, y: 24, width: 112, height: 24)
+        seeBrainBtn.frame = NSRect(x: 382, y: 24, width: 92, height: 24)
         topCard.addSubview(seeBrainBtn)
 
         let updBtn = NSButton(title: "检查更新", target: self, action: #selector(onCheckUpdateClicked))
         updBtn.bezelStyle = .rounded
         updBtn.controlSize = .small
-        updBtn.frame = NSRect(x: 410, y: 24, width: 76, height: 24)
+        updBtn.frame = NSRect(x: 480, y: 24, width: 72, height: 24)
         topCard.addSubview(updBtn)
 
         hotUpdateBtn.target = self
@@ -986,7 +1011,7 @@ final class EdgeMainWindowController: NSWindowController, NSTableViewDataSource,
         hotUpdateBtn.bezelStyle = .rounded
         hotUpdateBtn.controlSize = .small
         hotUpdateBtn.isHidden = true
-        hotUpdateBtn.frame = NSRect(x: 492, y: 24, width: 96, height: 24)
+        hotUpdateBtn.frame = NSRect(x: 558, y: 24, width: 96, height: 24)
         topCard.addSubview(hotUpdateBtn)
 
         updateStatusLbl.frame = NSRect(x: 14, y: 6, width: 640, height: 15)
@@ -1164,9 +1189,22 @@ final class EdgeMainWindowController: NSWindowController, NSTableViewDataSource,
         let colCard = makeCard(frame: NSRect(x: 8, y: 190, width: 668, height: 120))
         v.addSubview(colCard)
 
-        let cTitle = makeLabel("本机采集源与通知开关（更改自动保存）", size: 13, weight: .semibold)
-        cTitle.frame = NSRect(x: 14, y: 92, width: 340, height: 18)
+        let cTitle = makeLabel("本机采集源、通知与增量周期（更改自动保存）", size: 13, weight: .semibold)
+        cTitle.frame = NSRect(x: 14, y: 92, width: 320, height: 18)
         colCard.addSubview(cTitle)
+
+        let intLbl = makeLabel("后台增量同步：", size: 11.5, color: .secondaryLabelColor)
+        intLbl.frame = NSRect(x: 432, y: 93, width: 88, height: 16)
+        colCard.addSubview(intLbl)
+
+        syncIntervalPopup.controlSize = .small
+        syncIntervalPopup.font = NSFont.systemFont(ofSize: 11.5)
+        syncIntervalPopup.addItems(withTitles: syncIntervalOptions.map { $0.title })
+        syncIntervalPopup.selectItem(at: 1) // default 10 minutes
+        syncIntervalPopup.target = self
+        syncIntervalPopup.action = #selector(onSettingsToggled)
+        syncIntervalPopup.frame = NSRect(x: 520, y: 90, width: 134, height: 22)
+        colCard.addSubview(syncIntervalPopup)
 
         agentLogsCheck.target = self
         agentLogsCheck.action = #selector(onSettingsToggled)
@@ -1185,13 +1223,22 @@ final class EdgeMainWindowController: NSWindowController, NSTableViewDataSource,
 
         notifyCheck.target = self
         notifyCheck.action = #selector(onSettingsToggled)
-        notifyCheck.frame = NSRect(x: 14, y: 4, width: 360, height: 18)
+        notifyCheck.frame = NSRect(x: 14, y: 4, width: 330, height: 18)
         colCard.addSubview(notifyCheck)
 
-        let reInitBtn = NSButton(title: "重新全量导入近 30 天历史…", target: self, action: #selector(onFullInitialSyncClicked))
+        settingsHistoryPopup.controlSize = .small
+        settingsHistoryPopup.font = NSFont.systemFont(ofSize: 11.5)
+        settingsHistoryPopup.addItems(withTitles: historyRangeOptions.map { $0.title })
+        settingsHistoryPopup.selectItem(at: 1)
+        settingsHistoryPopup.target = self
+        settingsHistoryPopup.action = #selector(onSettingsRangeChanged)
+        settingsHistoryPopup.frame = NSRect(x: 382, y: 3, width: 142, height: 22)
+        colCard.addSubview(settingsHistoryPopup)
+
+        let reInitBtn = NSButton(title: "重新导入历史…", target: self, action: #selector(onFullInitialSyncClicked))
         reInitBtn.bezelStyle = .rounded
         reInitBtn.controlSize = .small
-        reInitBtn.frame = NSRect(x: 482, y: 4, width: 172, height: 22)
+        reInitBtn.frame = NSRect(x: 530, y: 4, width: 124, height: 22)
         colCard.addSubview(reInitBtn)
 
         // Project Privacy Card
@@ -1480,11 +1527,13 @@ final class EdgeMainWindowController: NSWindowController, NSTableViewDataSource,
         if initDone {
             primarySyncBtn.title = "立即增量同步"
             backfillNewBtn.isHidden = newSources.isEmpty
+            historyRangePopup.isHidden = newSources.isEmpty
             if !newSources.isEmpty {
-                backfillNewBtn.title = "补齐新源历史 (\(newSources.count))"
+                backfillNewBtn.title = "补齐新源 (\(newSources.count))"
             }
         } else {
-            primarySyncBtn.title = "开始首次同步（近 30 天）"
+            primarySyncBtn.title = "开始首次同步"
+            historyRangePopup.isHidden = false
             backfillNewBtn.isHidden = true
         }
 
@@ -1503,6 +1552,12 @@ final class EdgeMainWindowController: NSWindowController, NSTableViewDataSource,
             gitDocsCheck.state = ((cfg["enable_git_docs"] as? Bool) ?? true) ? .on : .off
             wechatCheck.state = ((cfg["enable_wechat"] as? Bool) ?? true) ? .on : .off
             notifyCheck.state = ((cfg["enable_notifications"] as? Bool) ?? true) ? .on : .off
+            let curInt = (cfg["sync_interval_seconds"] as? NSNumber)?.intValue ?? 600
+            if let matchIdx = syncIntervalOptions.firstIndex(where: { $0.seconds == curInt }) {
+                syncIntervalPopup.selectItem(at: matchIdx)
+            } else {
+                syncIntervalPopup.selectItem(at: 1)
+            }
             if let rules = cfg["project_rules"] as? [[String: Any]] {
                 projectRules = rules
                 projectTable.reloadData()
@@ -1717,12 +1772,36 @@ final class EdgeMainWindowController: NSWindowController, NSTableViewDataSource,
         }
     }
 
+    @objc private func onOverviewRangeChanged() {
+        let idx = historyRangePopup.indexOfSelectedItem
+        if idx >= 0 && idx < historyRangeOptions.count {
+            settingsHistoryPopup.selectItem(at: idx)
+        }
+    }
+
+    @objc private func onSettingsRangeChanged() {
+        let idx = settingsHistoryPopup.indexOfSelectedItem
+        if idx >= 0 && idx < historyRangeOptions.count {
+            historyRangePopup.selectItem(at: idx)
+        }
+    }
+
+    private func selectedHistoryRange() -> (title: String, days: Int) {
+        let idx = historyRangePopup.indexOfSelectedItem
+        if idx >= 0 && idx < historyRangeOptions.count {
+            return historyRangeOptions[idx]
+        }
+        return ("近 30 天", 30)
+    }
+
     private func runInitialSync(onlyNew: Bool) {
-        let label = onlyNew ? "补齐新接入信息源近 30 天历史" : "首次全量初始化同步（近 30 天）"
+        let range = selectedHistoryRange()
+        let label = onlyNew ? "补齐新接入信息源（\(range.title)）" : "首次初始化同步（\(range.title)）"
         setBusy(true, message: "正在执行\(label)…")
         primarySyncBtn.isEnabled = false
         backfillNewBtn.isEnabled = false
-        bridge.call("initial_sync", params: ["days": 30, "git_commits": 20, "only_new_sources": onlyNew]) { [weak self] res in
+        let gitCommits = range.days == 0 ? -1 : 20
+        bridge.call("initial_sync", params: ["days": range.days, "git_commits": gitCommits, "only_new_sources": onlyNew]) { [weak self] res in
             guard let self else { return }
             self.setBusy(false)
             self.primarySyncBtn.isEnabled = true
@@ -1891,11 +1970,14 @@ final class EdgeMainWindowController: NSWindowController, NSTableViewDataSource,
 
     @objc private func onSettingsToggled() {
         if isUpdatingUI { return }
+        let idx = syncIntervalPopup.indexOfSelectedItem
+        let syncSec = (idx >= 0 && idx < syncIntervalOptions.count) ? syncIntervalOptions[idx].seconds : 600
         let params: [String: Any] = [
             "enable_agent_logs": agentLogsCheck.state == .on,
             "enable_git_docs": gitDocsCheck.state == .on,
             "enable_wechat": wechatCheck.state == .on,
             "enable_notifications": notifyCheck.state == .on,
+            "sync_interval_seconds": syncSec,
         ]
         bridge.call("update_settings", params: params) { [weak self] res in
             guard let self else { return }

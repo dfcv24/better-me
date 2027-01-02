@@ -302,11 +302,13 @@ public partial class MainWindow : Window
                     {
                         PrimarySyncButton.Content = "立即增量同步";
                         BackfillNewButton.Visibility = newCount > 0 ? Visibility.Visible : Visibility.Collapsed;
-                        if (newCount > 0) BackfillNewButton.Content = $"补齐新源历史 ({newCount})";
+                        HistoryRangeBox.Visibility = newCount > 0 ? Visibility.Visible : Visibility.Collapsed;
+                        if (newCount > 0) BackfillNewButton.Content = $"补齐新源 ({newCount})";
                     }
                     else
                     {
-                        PrimarySyncButton.Content = "开始首次同步（近 30 天）";
+                        PrimarySyncButton.Content = "开始首次同步";
+                        HistoryRangeBox.Visibility = Visibility.Visible;
                         BackfillNewButton.Visibility = Visibility.Collapsed;
                     }
                 }
@@ -523,6 +525,9 @@ public partial class MainWindow : Window
                 GitDocsCheck.IsChecked = !cfg.TryGetProperty("enable_git_docs", out var eg) || eg.ValueKind == JsonValueKind.True;
                 WeChatCheck.IsChecked = cfg.TryGetProperty("enable_wechat", out var ew) && ew.ValueKind == JsonValueKind.True;
                 NotificationsCheck.IsChecked = !cfg.TryGetProperty("enable_notifications", out var en) || en.ValueKind == JsonValueKind.True;
+                int syncSec = 600;
+                if (cfg.TryGetProperty("sync_interval_seconds", out var siEl)) siEl.TryGetInt32(out syncSec);
+                SelectComboByTag(SyncIntervalBox, syncSec.ToString(), fallbackIndex: 1);
 
                 if (cfg.TryGetProperty("project_rules", out var rulesEl) && rulesEl.ValueKind == JsonValueKind.Array)
                 {
@@ -735,15 +740,68 @@ public partial class MainWindow : Window
     private async void FullInitialSync_Click(object sender, RoutedEventArgs e) => await TriggerInitialSyncAsync(onlyNew: false);
     private async void CheckUpdate_Click(object sender, RoutedEventArgs e) => await TriggerCheckUpdateAsync();
 
+    private static void SelectComboByTag(ComboBox box, string tag, int fallbackIndex = 0)
+    {
+        for (int i = 0; i < box.Items.Count; i++)
+        {
+            if (box.Items[i] is ComboBoxItem item && string.Equals(item.Tag as string, tag, StringComparison.Ordinal))
+            {
+                box.SelectedIndex = i;
+                return;
+            }
+        }
+        box.SelectedIndex = fallbackIndex;
+    }
+
+    private void HistoryRange_Changed(object sender, SelectionChangedEventArgs e)
+    {
+        if (SettingsHistoryRangeBox != null && HistoryRangeBox.SelectedIndex >= 0)
+        {
+            SettingsHistoryRangeBox.SelectedIndex = HistoryRangeBox.SelectedIndex;
+        }
+    }
+
+    private void SettingsHistoryRange_Changed(object sender, SelectionChangedEventArgs e)
+    {
+        if (HistoryRangeBox != null && SettingsHistoryRangeBox.SelectedIndex >= 0)
+        {
+            HistoryRangeBox.SelectedIndex = SettingsHistoryRangeBox.SelectedIndex;
+        }
+    }
+
+    private (string Label, int Days) GetSelectedHistoryRange()
+    {
+        if (HistoryRangeBox.SelectedItem is ComboBoxItem item &&
+            item.Tag is string tag &&
+            int.TryParse(tag, out var days))
+        {
+            return (item.Content?.ToString() ?? $"近 {days} 天", days);
+        }
+        return ("近 30 天", 30);
+    }
+
+    private int GetSelectedSyncIntervalSeconds()
+    {
+        if (SyncIntervalBox?.SelectedItem is ComboBoxItem item &&
+            item.Tag is string tag &&
+            int.TryParse(tag, out var sec))
+        {
+            return sec;
+        }
+        return 600;
+    }
+
     public async Task TriggerInitialSyncAsync(bool onlyNew)
     {
-        var label = onlyNew ? "补齐新接入信息源近 30 天历史" : "首次全量初始化同步（近 30 天）";
+        var range = GetSelectedHistoryRange();
+        var label = onlyNew ? $"补齐新接入信息源（{range.Label}）" : $"首次初始化同步（{range.Label}）";
         SetFooter($"正在执行{label}…");
         PrimarySyncButton.IsEnabled = false;
         BackfillNewButton.IsEnabled = false;
         try
         {
-            var data = await _bridge.CallAsync("initial_sync", new { days = 30, git_commits = 20, only_new_sources = onlyNew });
+            var gitCommits = range.Days == 0 ? -1 : 20;
+            var data = await _bridge.CallAsync("initial_sync", new { days = range.Days, git_commits = gitCommits, only_new_sources = onlyNew });
             int sent = 0;
             string authErr = "";
             if (data.TryGetProperty("flushed", out var fl) && fl.ValueKind == JsonValueKind.Object)
@@ -921,6 +979,17 @@ public partial class MainWindow : Window
     private async void CollectorSetting_Changed(object sender, RoutedEventArgs e)
     {
         if (_isBindingUi) return;
+        await SaveCollectorSettingsAsync();
+    }
+
+    private async void SyncInterval_Changed(object sender, SelectionChangedEventArgs e)
+    {
+        if (_isBindingUi || !IsLoaded) return;
+        await SaveCollectorSettingsAsync();
+    }
+
+    private async Task SaveCollectorSettingsAsync()
+    {
         try
         {
             await _bridge.CallAsync("update_settings", new
@@ -929,8 +998,9 @@ public partial class MainWindow : Window
                 enable_git_docs = GitDocsCheck.IsChecked == true,
                 enable_wechat = WeChatCheck.IsChecked == true,
                 enable_notifications = NotificationsCheck.IsChecked == true,
+                sync_interval_seconds = GetSelectedSyncIntervalSeconds(),
             });
-            SetFooter("采集与通知设置已自动保存");
+            SetFooter("采集、通知与增量周期设置已自动保存");
             await RefreshStatusAsync();
         }
         catch (Exception ex)

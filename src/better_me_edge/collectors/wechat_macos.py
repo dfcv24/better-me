@@ -261,7 +261,8 @@ class WeChatEdgeCollector:
         raw_self_wxid = ident.get("raw_external_id", "")
 
         now_dt = datetime.now(timezone.utc)
-        cutoff_epoch = int((now_dt - timedelta(hours=max(1, lookback_hours))).timestamp())
+        unlimited = int(lookback_hours) <= 0
+        cutoff_epoch = 0 if unlimited else int((now_dt - timedelta(hours=int(lookback_hours))).timestamp())
         batches_enqueued = 0
         messages_enqueued = 0
         contacts_seen: dict[str, dict[str, Any]] = {}
@@ -345,8 +346,19 @@ class WeChatEdgeCollector:
                     next_cursor = parsed_tl.get("next_cursor")
                     has_more = bool(parsed_tl.get("has_more")) and bool(next_cursor)
                     seen_cursors: set[str] = set()
+                    page_num = 1
+                    _emit(
+                        {
+                            "phase": "wechat_timeline",
+                            "current": page_num,
+                            "total": 0,
+                            "messages": len(all_tl_msgs),
+                            "detail": f"正在拉取微信历史时间线（第 {page_num} 页 · 已读取 {len(all_tl_msgs)} 条）…",
+                        }
+                    )
                     while has_more and str(next_cursor) not in seen_cursors:
                         seen_cursors.add(str(next_cursor))
+                        page_num += 1
                         rc_p, out_p, _ = self._run(
                             [
                                 *base,
@@ -369,6 +381,15 @@ class WeChatEdgeCollector:
                         if not isinstance(page_obj, dict):
                             break
                         all_tl_msgs.extend(page_obj.get("messages") or [])
+                        _emit(
+                            {
+                                "phase": "wechat_timeline",
+                                "current": page_num,
+                                "total": 0,
+                                "messages": len(all_tl_msgs),
+                                "detail": f"正在拉取微信历史时间线（第 {page_num} 页 · 已读取 {len(all_tl_msgs)} 条）…",
+                            }
+                        )
                         next_cursor = page_obj.get("next_cursor")
                         has_more = bool(page_obj.get("has_more")) and bool(next_cursor)
 
@@ -466,7 +487,8 @@ class WeChatEdgeCollector:
                 used_timeline = False
 
         if not used_timeline:
-            rc_s, out_s, err_s = self._run([*base, "sessions", "--json", "--limit", str(max_sessions)], 45)
+            eff_max_sessions = 500 if (is_bootstrap and unlimited) else max_sessions
+            rc_s, out_s, err_s = self._run([*base, "sessions", "--json", "--limit", str(eff_max_sessions)], 45)
             if rc_s != 0:
                 return {"ok": False, "error": (err_s or out_s)[:200], "batches_enqueued": 0, "messages_enqueued": 0}
             try:
@@ -512,7 +534,7 @@ class WeChatEdgeCollector:
                         "small_chats": [],
                     }
 
-                msg_limit = 500 if is_bootstrap else 150
+                msg_limit = 5000 if (is_bootstrap and unlimited) else (500 if is_bootstrap else 150)
                 rc_m, out_m, _ = self._run(
                     [*base, "messages", chat_id, "--json", "--limit", str(msg_limit)],
                     45,

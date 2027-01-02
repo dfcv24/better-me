@@ -327,11 +327,14 @@ class TestPhase4MCPAndEdgeUI(unittest.TestCase):
         self.assertEqual([p["policy"] for p in ov["chat_policies"]], ["full", "archive_only"])
         self.assertEqual(ov["chat_policies"][0]["chat_name"], "核心研发群")
 
-        # Initial sync lifecycle: not completed -> initial_sync -> completed -> adding a new source flags backfill
+        # Default background sync interval matches 10m design (600s)
+        self.assertEqual(cfg.sync_interval_seconds, 600)
+
+        # Initial sync lifecycle: not completed -> initial_sync (supports days=0 unlimited) -> completed
         st_before = ipc.handle_request("status", {})
         self.assertFalse(st_before["doctor"]["sync_state"]["initial_sync_completed"])
 
-        init_res = ipc.handle_request("initial_sync", {"days": 30, "git_commits": 5, "only_new_sources": False})
+        init_res = ipc.handle_request("initial_sync", {"days": 0, "git_commits": -1, "only_new_sources": False})
         self.assertTrue(init_res["sync_state"]["initial_sync_completed"])
         self.assertEqual(init_res["sync_state"]["new_sources_pending_init"], [])
 

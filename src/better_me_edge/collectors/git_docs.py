@@ -95,12 +95,20 @@ class GitDocsCollector:
                 continue
 
             if not last_head:
-                if backfill_commits <= 0:
+                if backfill_commits == 0:
                     # Establish clean baseline on first scan so historical repos don't flood Brain
                     self.store.set_kv(kv_key, head)
                     continue
-                rev_range = f"-n {min(_MAX_COMMITS_PER_TICK, int(backfill_commits))}"
-                log_args = ["log", *rev_range.split(), "--pretty=format:%H%x1f%h%x1f%an%x1f%aI%x1f%s"]
+                if backfill_commits < 0:
+                    # Unlimited historical backfill requested by user
+                    log_args = ["log", "--pretty=format:%H%x1f%h%x1f%an%x1f%aI%x1f%s"]
+                else:
+                    log_args = [
+                        "log",
+                        "-n",
+                        str(int(backfill_commits)),
+                        "--pretty=format:%H%x1f%h%x1f%an%x1f%aI%x1f%s",
+                    ]
                 diff_base = ""
             else:
                 # Verify last_head is still reachable; fallback to last 5 commits if rebased/force-pushed
