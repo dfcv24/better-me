@@ -158,14 +158,164 @@ class WeChatEdgeCollector:
             candidates.extend(
                 [
                     Path.home() / ".local" / "bin" / "chatvault-mcp",
+                    Path.home() / ".local" / "share" / "uv" / "tools" / "popcornnn-chatvault-mcp" / "bin" / "chatvault-mcp",
                     Path("/opt/homebrew/bin/chatvault-mcp"),
                     Path("/usr/local/bin/chatvault-mcp"),
                 ]
             )
+            lib_py = Path.home() / "Library" / "Python"
+            if lib_py.is_dir():
+                for py_ver_dir in sorted(lib_py.iterdir(), reverse=True):
+                    candidates.append(py_ver_dir / "bin" / "chatvault-mcp")
         for cand in candidates:
             if cand.is_file():
                 return str(cand)
         return ""
+
+    @staticmethod
+    def _resolve_uv_binary() -> str:
+        is_win = platform.system() == "Windows"
+        for name in (("uv.exe", "uv") if is_win else ("uv",)):
+            found = shutil.which(name)
+            if found:
+                return found
+        cands = (
+            [
+                Path.home() / ".local" / "bin" / "uv.exe",
+                Path.home() / ".cargo" / "bin" / "uv.exe",
+            ]
+            if is_win
+            else [
+                Path.home() / ".local" / "bin" / "uv",
+                Path.home() / ".cargo" / "bin" / "uv",
+                Path("/opt/homebrew/bin/uv"),
+                Path("/usr/local/bin/uv"),
+            ]
+        )
+        for cand in cands:
+            if cand.is_file():
+                return str(cand)
+        return ""
+
+    def setup(
+        self,
+        *,
+        auto_install: bool = True,
+        timeout_seconds: int = 180,
+        progress_cb: Callable[[dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]:
+        """One-click guided WeChat 4.x read-only setup: install chatvault-mcp -> extract keys -> sync DB."""
+        if not self.is_supported_platform():
+            return {"ok": False, "ready": False, "stage": "unsupported", "error": f"Unsupported OS: {platform.system()}"}
+
+        def _emit(pct: int, detail: str) -> None:
+            if progress_cb is not None:
+                try:
+                    progress_cb({"phase": "wechat_setup", "current": pct, "total": 100, "percent": pct, "detail": detail})
+                except Exception:  # noqa: BLE001
+                    pass
+
+        steps: list[dict[str, Any]] = []
+        binary = self.resolve_binary()
+        if not binary:
+            if not auto_install:
+                return {"ok": False, "ready": False, "stage": "binary_missing", "error": _CHATVAULT_INSTALL_HINT, "steps": steps}
+            uv_bin = self._resolve_uv_binary()
+            if uv_bin:
+                _emit(15, "正在通过 uv 自动安装本地微信组件 chatvault-mcp…")
+                rc, out, err = self._run([uv_bin, "tool", "install", "popcornnn-chatvault-mcp"], 240)
+            else:
+                _emit(15, "正在通过 pip 自动安装本地微信组件 chatvault-mcp…")
+                rc, out, err = self._run([sys.executable, "-m", "pip", "install", "--user", "popcornnn-chatvault-mcp"], 240)
+            if rc != 0:
+                detail = (err or out).strip()[:300]
+                return {
+                    "ok": False,
+                    "ready": False,
+                    "stage": "install_failed",
+                    "error": f"自动安装 chatvault-mcp 失败：{detail or f'exit {rc}'}",
+                    "steps": steps,
+                }
+            binary = self.resolve_binary()
+            steps.append({"step": "install", "ok": bool(binary), "binary": binary})
+            if not binary:
+                return {
+                    "ok": False,
+                    "ready": False,
+                    "stage": "install_failed",
+                    "error": "组件已安装但未在常见路径找到 chatvault-mcp，请重启应用后重试。",
+                    "steps": steps,
+                }
+
+        _emit(40, "正在检测本机微信 4.x 状态与密钥…")
+        st = self.status()
+        if not st.get("active_wxid") and not st.get("keys_exist"):
+            raw_err = str(st.get("reason") or "").strip()
+            return {
+                "ok": False,
+                "ready": False,
+                "stage": "wechat_or_fda_missing",
+                "error": (
+                    "未读取到本机微信数据，请确认：\n"
+                    "1. macOS 已在「完全磁盘访问权限」勾选 Better Me Edge 并重启应用；\n"
+                    "2. 本机已安装并登录过微信 4.x。"
+                    + (f"\n（底层信息：{raw_err}）" if raw_err else "")
+                ),
+                "steps": steps,
+            }
+
+        if not st.get("keys_exist"):
+            timeout_sec = max(30, min(600, int(timeout_seconds or 180)))
+            _emit(60, "正在获取微信本地只读密钥（如弹出临时微信窗口请确认登录一次）…")
+            rc_k, out_k, err_k = self._run(
+                [*self._base_cmd(), "keys", "--shadow-bootstrap", "--save-passphrase", "--timeout", str(timeout_sec), "--json"],
+                timeout_sec + 60,
+            )
+            payload: dict[str, Any] = {}
+            try:
+                parsed = _parse_json_stdout(out_k)
+                if isinstance(parsed, dict):
+                    payload = parsed
+            except (ValueError, TypeError):
+                payload = {}
+            verified_dbs = payload.get("verified_dbs") or []
+            diag = str(payload.get("diagnostic_code") or "").strip()
+            if rc_k != 0 or not verified_dbs:
+                raw_detail = diag or (err_k or out_k).strip()[:220]
+                return {
+                    "ok": False,
+                    "ready": False,
+                    "stage": "keys_failed",
+                    "error": f"未能获取微信本地密钥，请确认已授完全磁盘访问权限并在弹出窗口确认登录。（{raw_detail}）",
+                    "steps": steps,
+                }
+            steps.append({"step": "keys", "ok": True, "verified_dbs_count": len(verified_dbs)})
+
+        _emit(85, "正在执行首次微信本地数据库同步…")
+        rc_s, out_s, err_s = self._run([*self._base_cmd(), "sync", "--core-only"], 120)
+        if rc_s != 0:
+            return {
+                "ok": False,
+                "ready": False,
+                "stage": "sync_failed",
+                "error": f"本地微信数据库同步失败：{(err_s or out_s).strip()[:240]}",
+                "steps": steps,
+            }
+        steps.append({"step": "sync", "ok": True})
+
+        self.config.enable_wechat = True
+        self.config.save()
+        final_st = self.status()
+        ready = bool(final_st.get("ready"))
+        _emit(100, "微信 4.x 只读采集已就绪！")
+        return {
+            "ok": ready,
+            "ready": ready,
+            "stage": "ready" if ready else "incomplete",
+            "active_wxid": final_st.get("active_wxid", ""),
+            "steps": steps,
+            "error": "" if ready else str(final_st.get("reason") or "初始化未完成，请稍后刷新重试。"),
+        }
 
     def _base_cmd(self) -> list[str]:
         bin_path = self.resolve_binary()

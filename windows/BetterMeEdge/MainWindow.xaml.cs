@@ -740,6 +740,31 @@ public partial class MainWindow : Window
 
     private void HideToTray_Click(object sender, RoutedEventArgs e) => Hide();
     private void JumpBrainTab_Click(object sender, RoutedEventArgs e) => ShowAndFocus(1);
+
+    private async void SetupWeChat_Click(object sender, RoutedEventArgs e)
+    {
+        SetFooter("正在一键安装并配置本机微信组件（可能需要 1-2 分钟）…");
+        try
+        {
+            var data = await _bridge.CallAsync("wechat_setup", new { timeout_seconds = 180 });
+            var ok = data.TryGetProperty("ok", out var okEl) && okEl.ValueKind == JsonValueKind.True;
+            if (ok)
+            {
+                SetFooter("✓ 微信 4.x 只读采集配置完成并已就绪！");
+            }
+            else
+            {
+                var err = data.TryGetProperty("error", out var eEl) ? eEl.GetString() ?? "配置未完成" : "配置未完成";
+                SetFooter($"微信配置未完成：{err}", isError: true);
+                MessageBox.Show(err, "微信配置提示", MessageBoxButton.OK, MessageBoxImage.Information);
+            }
+            await RefreshStatusAsync();
+        }
+        catch (Exception ex)
+        {
+            SetFooter($"微信配置失败：{ex.Message}", isError: true);
+        }
+    }
     private async void Refresh_Click(object sender, RoutedEventArgs e) => await RefreshStatusAsync();
     private async void RefreshBrain_Click(object sender, RoutedEventArgs e) => await RefreshBrainOverviewAsync();
     private async void PrimarySync_Click(object sender, RoutedEventArgs e)

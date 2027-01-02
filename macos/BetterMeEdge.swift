@@ -1041,6 +1041,12 @@ final class EdgeMainWindowController: NSWindowController, NSTableViewDataSource,
         sTitle.frame = NSRect(x: 14, y: 108, width: 280, height: 18)
         srcCard.addSubview(sTitle)
 
+        let setupWxBtn = NSButton(title: "一键配置微信", target: self, action: #selector(onSetupWechatClicked))
+        setupWxBtn.bezelStyle = .rounded
+        setupWxBtn.controlSize = .small
+        setupWxBtn.frame = NSRect(x: 426, y: 106, width: 98, height: 22)
+        srcCard.addSubview(setupWxBtn)
+
         let fdaShortcutBtn = NSButton(title: "完全磁盘访问权限…", target: self, action: #selector(onOpenFDAClicked))
         fdaShortcutBtn.bezelStyle = .rounded
         fdaShortcutBtn.controlSize = .small
@@ -2003,6 +2009,31 @@ final class EdgeMainWindowController: NSWindowController, NSTableViewDataSource,
                 self.refreshStatus()
             case .failure(let err):
                 self.setFooter("保存设置失败：\(err.localizedDescription)", isError: true)
+            }
+        }
+    }
+
+    @objc private func onSetupWechatClicked() {
+        setBusy(true, message: "正在一键安装并配置本机微信组件（可能需要 1-2 分钟）…")
+        bridge.call("wechat_setup", params: ["timeout_seconds": 180]) { [weak self] res in
+            guard let self else { return }
+            self.setBusy(false)
+            switch res {
+            case .success(let data):
+                let ok = (data["ok"] as? Bool) ?? false
+                if ok {
+                    self.setFooter("✓ 微信 4.x 只读采集配置完成并已就绪！")
+                } else {
+                    let err = (data["error"] as? String) ?? "配置未完成"
+                    self.setFooter("微信配置未完成：\(err)", isError: true)
+                    let alert = NSAlert()
+                    alert.messageText = "微信配置提示"
+                    alert.informativeText = err
+                    alert.runModal()
+                }
+                self.refreshStatus()
+            case .failure(let err):
+                self.setFooter("微信配置失败：\(err.localizedDescription)", isError: true)
             }
         }
     }

@@ -379,6 +379,25 @@ class EdgeIPCServer:
             finally:
                 self._emit_event("progress", {"active": False, "phase": "idle", "current": 0, "total": 0, "percent": 100, "detail": ""})
 
+        if m == "wechat_setup":
+            timeout_sec = max(30, min(600, int(params.get("timeout_seconds") or 180)))
+
+            def _on_setup_prog(p: dict[str, Any]) -> None:
+                self._emit_event("progress", {"active": True, **p})
+
+            self._emit_event(
+                "progress",
+                {"active": True, "phase": "wechat_setup", "current": 5, "total": 100, "percent": 5, "detail": "正在启动一键配置微信…"},
+            )
+            try:
+                return self.runner.wechat_collector.setup(
+                    auto_install=True,
+                    timeout_seconds=timeout_sec,
+                    progress_cb=_on_setup_prog,
+                )
+            finally:
+                self._emit_event("progress", {"active": False, "phase": "idle", "current": 0, "total": 0, "percent": 100, "detail": ""})
+
         if m == "wechat_bootstrap":
             raw_days = params.get("days", 30)
             days = 0 if raw_days is None else max(0, int(raw_days))
