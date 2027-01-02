@@ -490,6 +490,18 @@ class TestEdgeAndCLIRegressions(unittest.TestCase):
         self.assertNotIn("sk-secret12345678901234567890", by_id["r2"]["error"])
         self.assertTrue(by_id["r3"]["ok"])
 
+    def test_parse_pairing_uri_tolerates_cli_block_quotes_and_double_paste(self) -> None:
+        from better_me_protocol.schema import parse_pairing_uri
+
+        base = "bm://pair?url=https%3A%2F%2Fbrain.example.com&code=8492-K7X9"
+        # 1. Full Setup dashboard block with CLI line
+        block = f'{base}\n\nCLI: better-me-edge pair "{base}"'
+        self.assertEqual(parse_pairing_uri(block), ("https://brain.example.com", "8492-K7X9"))
+        # 2. Accidental back-to-back double paste
+        self.assertEqual(parse_pairing_uri(base + base), ("https://brain.example.com", "8492-K7X9"))
+        # 3. Wrapped in CLI command with quotes
+        self.assertEqual(parse_pairing_uri(f'better-me-edge pair "{base}"'), ("https://brain.example.com", "8492-K7X9"))
+
     def test_agent_logs_preserves_codex_ignore_across_slices_and_redacts_actions_summary(self) -> None:
         cfg = EdgeConfig.load(self.root / "edge_ag")
         store = EdgeStore(cfg.db_path)

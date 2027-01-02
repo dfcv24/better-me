@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import hashlib
 import ipaddress
+import re
 from typing import Any
 from urllib.parse import parse_qs, quote, urlparse
 
@@ -114,8 +115,21 @@ def build_pairing_uri(brain_url: str, pair_code: str) -> str:
 
 
 def parse_pairing_uri(uri: str) -> tuple[str, str]:
-    """Parse `bm://pair?url=...&code=...` into (brain_url, pair_code)."""
-    parsed = urlparse((uri or "").strip())
+    """Parse `bm://pair?url=...&code=...` into (brain_url, pair_code).
+
+    Tolerates users copying extra surrounding text (e.g. Setup dashboard `CLI: better-me-edge pair "..."`
+    lines, quotes, whitespace, or accidentally pasting the URI twice back-to-back).
+    """
+    raw = (uri or "").strip()
+    m = re.search(r"bm://pair\?[^\s\"'<>]+", raw)
+    candidate = m.group(0) if m else raw
+    # Handle accidental back-to-back double paste without whitespace
+    second_idx = candidate.find("bm://pair?", 10)
+    if second_idx > 0:
+        candidate = candidate[:second_idx]
+    candidate = candidate.rstrip(".,;)")
+
+    parsed = urlparse(candidate)
     if parsed.scheme != "bm" or parsed.netloc != "pair":
         raise ProtocolValidationError("Invalid pairing URI (expected bm://pair?url=...&code=...)")
     qs = parse_qs(parsed.query)
