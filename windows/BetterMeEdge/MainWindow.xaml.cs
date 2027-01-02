@@ -469,6 +469,7 @@ public partial class MainWindow : Window
                         var ready = wx.TryGetProperty("ready", out var wy) && wy.ValueKind == JsonValueKind.True;
                         var reason = wx.TryGetProperty("reason", out var wrs) ? wrs.GetString() ?? "" : "";
                         var wxStats = SumSourceStats(bySourceEl, "wechat", exact: true);
+                        SetupWeChatButton.Visibility = ready ? Visibility.Collapsed : Visibility.Visible;
                         WeChatDot.Foreground = !enabled
                             ? new SolidColorBrush(Color.FromRgb(147, 161, 179))
                             : (ready ? new SolidColorBrush(Color.FromRgb(74, 222, 128)) : new SolidColorBrush(Color.FromRgb(251, 191, 36)));
@@ -738,9 +739,6 @@ public partial class MainWindow : Window
             _ = RefreshBrainOverviewAsync();
         }
     }
-
-    private void HideToTray_Click(object sender, RoutedEventArgs e) => Hide();
-    private void JumpBrainTab_Click(object sender, RoutedEventArgs e) => ShowAndFocus(1);
 
     private async void SetupWeChat_Click(object sender, RoutedEventArgs e)
     {

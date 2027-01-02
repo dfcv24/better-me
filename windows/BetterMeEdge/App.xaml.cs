@@ -153,7 +153,7 @@ public partial class App : Application
         menu.Items.Add("打开接入与进度", null, (_, _) => Dispatcher.Invoke(() => _mainWindow?.ShowAndFocus(0)));
         menu.Items.Add("查看大脑总结", null, (_, _) => Dispatcher.Invoke(() => _mainWindow?.ShowAndFocus(1)));
         menu.Items.Add("快捷对话", null, (_, _) => Dispatcher.Invoke(() => _mainWindow?.ShowAndFocus(3)));
-        menu.Items.Add("立即同步一次", null, (_, _) => Dispatcher.Invoke(() => _ = _mainWindow?.TriggerSyncAsync()));
+        menu.Items.Add("立即增量同步", null, (_, _) => Dispatcher.Invoke(() => _ = _mainWindow?.TriggerSyncAsync()));
         menu.Items.Add("检查更新", null, (_, _) => Dispatcher.Invoke(() =>
         {
             _mainWindow?.ShowAndFocus(0);

@@ -22,7 +22,6 @@
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="Auto"/>
                 <ColumnDefinition Width="*"/>
-                <ColumnDefinition Width="Auto"/>
             </Grid.ColumnDefinitions>
             <Border Width="40" Height="40" CornerRadius="10" Background="#2563EB" Margin="0,0,12,0">
                 <TextBlock Text="B" Foreground="White" FontSize="20" FontWeight="Bold"
@@ -39,7 +38,6 @@
                 <TextBlock Text="Windows 原生伴侣 · 全透明采集与消化进度、实时核验大脑总结、原生交互推送"
                            FontSize="12" Foreground="{StaticResource TextMutedBrush}" Margin="0,2,0,0"/>
             </StackPanel>
-            <Button Grid.Column="2" Content="隐藏到托盘" VerticalAlignment="Center" Click="HideToTray_Click"/>
         </Grid>
 
         <!-- Main Tabs -->
@@ -88,8 +86,6 @@
                                     </ComboBox>
                                     <Button x:Name="BackfillNewButton" Content="补齐新源历史"
                                             Visibility="Collapsed" Margin="0,0,8,4" Click="BackfillNewSources_Click"/>
-                                    <Button Content="大脑总结 →" Margin="0,0,8,4" Click="JumpBrainTab_Click"/>
-                                    <Button Content="检查更新" Margin="0,0,8,4" Click="CheckUpdate_Click"/>
                                     <Button x:Name="HotUpdateButton" Content="一键热更新"
                                             Style="{StaticResource PrimaryButtonStyle}"
                                             Visibility="Collapsed" Margin="0,0,8,4" Click="ApplyUpdate_Click"/>
@@ -105,7 +101,7 @@
                             <StackPanel>
                                 <Grid Margin="0,0,0,8">
                                     <TextBlock Text="本机接入信息源与累计导入量" FontSize="13.5" FontWeight="SemiBold" VerticalAlignment="Center"/>
-                                    <Button Content="一键配置微信" HorizontalAlignment="Right" Padding="10,3" Click="SetupWeChat_Click"/>
+                                    <Button x:Name="SetupWeChatButton" Content="一键配置微信" HorizontalAlignment="Right" Padding="10,3" Click="SetupWeChat_Click"/>
                                 </Grid>
                                 <StackPanel Orientation="Horizontal" Margin="0,2">
                                     <TextBlock x:Name="WeChatDot" Text="●" FontSize="12" Foreground="#93A1B3" Margin="0,0,8,0"/>
@@ -422,7 +418,7 @@
             <TextBlock x:Name="FooterStatusText" Text="就绪" FontSize="12"
                        Foreground="{StaticResource TextMutedBrush}" VerticalAlignment="Center"
                        TextTrimming="CharacterEllipsis"/>
-            <Button Grid.Column="1" Content="复制 MCP 配置" Padding="10,4" Click="CopyMcp_Click"/>
+            <Button Grid.Column="1" Content="检查更新" Padding="10,4" Click="CheckUpdate_Click"/>
         </Grid>
     </Grid>
 </Window>

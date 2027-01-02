@@ -698,6 +698,7 @@ final class EdgeMainWindowController: NSWindowController, NSTableViewDataSource,
     private let historyRangePopup = NSPopUpButton()
     private let backfillNewBtn = NSButton(title: "补齐新源历史", target: nil, action: nil)
     private let hotUpdateBtn = NSButton(title: "一键热更新", target: nil, action: nil)
+    private let setupWxBtn = NSButton(title: "一键配置微信", target: nil, action: nil)
     private let settingsHistoryPopup = NSPopUpButton()
     private let syncIntervalPopup = NSPopUpButton()
     private var initialSyncCompleted = false
@@ -928,15 +929,15 @@ final class EdgeMainWindowController: NSWindowController, NSTableViewDataSource,
         footerSpinner.frame = NSRect(x: 18, y: 15, width: 16, height: 16)
         root.addSubview(footerSpinner)
 
-        footerStatusLabel.frame = NSRect(x: 40, y: 14, width: 550, height: 18)
+        footerStatusLabel.frame = NSRect(x: 40, y: 14, width: 580, height: 18)
         footerStatusLabel.lineBreakMode = .byTruncatingTail
         root.addSubview(footerStatusLabel)
 
-        let copyMcpBtn = NSButton(title: "复制 MCP 配置", target: self, action: #selector(onCopyMCPClicked))
-        copyMcpBtn.bezelStyle = .rounded
-        copyMcpBtn.controlSize = .small
-        copyMcpBtn.frame = NSRect(x: 606, y: 11, width: 116, height: 24)
-        root.addSubview(copyMcpBtn)
+        let updFooterBtn = NSButton(title: "检查更新", target: self, action: #selector(onCheckUpdateClicked))
+        updFooterBtn.bezelStyle = .rounded
+        updFooterBtn.controlSize = .small
+        updFooterBtn.frame = NSRect(x: 634, y: 11, width: 88, height: 24)
+        root.addSubview(updFooterBtn)
     }
 
     func tabView(_ tabView: NSTabView, didSelect tabViewItem: NSTabViewItem?) {
@@ -989,7 +990,7 @@ final class EdgeMainWindowController: NSWindowController, NSTableViewDataSource,
         primarySyncBtn.action = #selector(onPrimarySyncClicked)
         primarySyncBtn.bezelStyle = .rounded
         primarySyncBtn.controlSize = .small
-        primarySyncBtn.frame = NSRect(x: 14, y: 24, width: 108, height: 24)
+        primarySyncBtn.frame = NSRect(x: 14, y: 24, width: 120, height: 24)
         topCard.addSubview(primarySyncBtn)
 
         historyRangePopup.controlSize = .small
@@ -998,7 +999,7 @@ final class EdgeMainWindowController: NSWindowController, NSTableViewDataSource,
         historyRangePopup.selectItem(at: 1) // default 30 days
         historyRangePopup.target = self
         historyRangePopup.action = #selector(onOverviewRangeChanged)
-        historyRangePopup.frame = NSRect(x: 126, y: 24, width: 142, height: 24)
+        historyRangePopup.frame = NSRect(x: 140, y: 24, width: 146, height: 24)
         topCard.addSubview(historyRangePopup)
 
         backfillNewBtn.target = self
@@ -1006,27 +1007,15 @@ final class EdgeMainWindowController: NSWindowController, NSTableViewDataSource,
         backfillNewBtn.bezelStyle = .rounded
         backfillNewBtn.controlSize = .small
         backfillNewBtn.isHidden = true
-        backfillNewBtn.frame = NSRect(x: 274, y: 24, width: 102, height: 24)
+        backfillNewBtn.frame = NSRect(x: 292, y: 24, width: 108, height: 24)
         topCard.addSubview(backfillNewBtn)
-
-        let seeBrainBtn = NSButton(title: "大脑总结 →", target: self, action: #selector(onJumpBrainTabClicked))
-        seeBrainBtn.bezelStyle = .rounded
-        seeBrainBtn.controlSize = .small
-        seeBrainBtn.frame = NSRect(x: 382, y: 24, width: 92, height: 24)
-        topCard.addSubview(seeBrainBtn)
-
-        let updBtn = NSButton(title: "检查更新", target: self, action: #selector(onCheckUpdateClicked))
-        updBtn.bezelStyle = .rounded
-        updBtn.controlSize = .small
-        updBtn.frame = NSRect(x: 480, y: 24, width: 72, height: 24)
-        topCard.addSubview(updBtn)
 
         hotUpdateBtn.target = self
         hotUpdateBtn.action = #selector(onApplyUpdateClicked)
         hotUpdateBtn.bezelStyle = .rounded
         hotUpdateBtn.controlSize = .small
         hotUpdateBtn.isHidden = true
-        hotUpdateBtn.frame = NSRect(x: 558, y: 24, width: 96, height: 24)
+        hotUpdateBtn.frame = NSRect(x: 406, y: 24, width: 104, height: 24)
         topCard.addSubview(hotUpdateBtn)
 
         updateStatusLbl.frame = NSRect(x: 14, y: 6, width: 640, height: 15)
@@ -1041,17 +1030,12 @@ final class EdgeMainWindowController: NSWindowController, NSTableViewDataSource,
         sTitle.frame = NSRect(x: 14, y: 108, width: 280, height: 18)
         srcCard.addSubview(sTitle)
 
-        let setupWxBtn = NSButton(title: "一键配置微信", target: self, action: #selector(onSetupWechatClicked))
+        setupWxBtn.target = self
+        setupWxBtn.action = #selector(onSetupWechatClicked)
         setupWxBtn.bezelStyle = .rounded
         setupWxBtn.controlSize = .small
-        setupWxBtn.frame = NSRect(x: 426, y: 106, width: 98, height: 22)
+        setupWxBtn.frame = NSRect(x: 556, y: 106, width: 98, height: 22)
         srcCard.addSubview(setupWxBtn)
-
-        let fdaShortcutBtn = NSButton(title: "完全磁盘访问权限…", target: self, action: #selector(onOpenFDAClicked))
-        fdaShortcutBtn.bezelStyle = .rounded
-        fdaShortcutBtn.controlSize = .small
-        fdaShortcutBtn.frame = NSRect(x: 530, y: 106, width: 124, height: 22)
-        srcCard.addSubview(fdaShortcutBtn)
 
         let rows: [(NSTextField, NSTextField, CGFloat)] = [
             (wechatSourceDot, wechatSourceLbl, 82),
@@ -1178,14 +1162,8 @@ final class EdgeMainWindowController: NSWindowController, NSTableViewDataSource,
         pairUriField.cell?.isScrollable = true
         pairUriField.target = self
         pairUriField.action = #selector(onPairClicked)
-        pairUriField.frame = NSRect(x: 14, y: 80, width: 552, height: 24)
+        pairUriField.frame = NSRect(x: 14, y: 80, width: 640, height: 24)
         pairCard.addSubview(pairUriField)
-
-        let pasteUriBtn = NSButton(title: "从剪贴板粘贴", target: self, action: #selector(onPastePairUriClicked))
-        pasteUriBtn.bezelStyle = .rounded
-        pasteUriBtn.controlSize = .small
-        pasteUriBtn.frame = NSRect(x: 572, y: 81, width: 82, height: 22)
-        pairCard.addSubview(pasteUriBtn)
 
         deviceNameField.placeholderString = Host.current().localizedName ?? "My MacBook"
         deviceNameField.frame = NSRect(x: 14, y: 44, width: 380, height: 24)
@@ -1244,7 +1222,7 @@ final class EdgeMainWindowController: NSWindowController, NSTableViewDataSource,
 
         notifyCheck.target = self
         notifyCheck.action = #selector(onSettingsToggled)
-        notifyCheck.frame = NSRect(x: 14, y: 4, width: 330, height: 18)
+        notifyCheck.frame = NSRect(x: 14, y: 4, width: 256, height: 18)
         colCard.addSubview(notifyCheck)
 
         settingsHistoryPopup.controlSize = .small
@@ -1253,14 +1231,20 @@ final class EdgeMainWindowController: NSWindowController, NSTableViewDataSource,
         settingsHistoryPopup.selectItem(at: 1)
         settingsHistoryPopup.target = self
         settingsHistoryPopup.action = #selector(onSettingsRangeChanged)
-        settingsHistoryPopup.frame = NSRect(x: 382, y: 3, width: 142, height: 22)
+        settingsHistoryPopup.frame = NSRect(x: 276, y: 3, width: 136, height: 22)
         colCard.addSubview(settingsHistoryPopup)
 
         let reInitBtn = NSButton(title: "重新导入历史…", target: self, action: #selector(onFullInitialSyncClicked))
         reInitBtn.bezelStyle = .rounded
         reInitBtn.controlSize = .small
-        reInitBtn.frame = NSRect(x: 530, y: 4, width: 124, height: 22)
+        reInitBtn.frame = NSRect(x: 418, y: 4, width: 116, height: 22)
         colCard.addSubview(reInitBtn)
+
+        let copyMcpBtn = NSButton(title: "复制 MCP 配置", target: self, action: #selector(onCopyMCPClicked))
+        copyMcpBtn.bezelStyle = .rounded
+        copyMcpBtn.controlSize = .small
+        copyMcpBtn.frame = NSRect(x: 540, y: 4, width: 114, height: 22)
+        colCard.addSubview(copyMcpBtn)
 
         // Project Privacy Card
         let projCard = makeCard(frame: NSRect(x: 8, y: 8, width: 668, height: 174))
@@ -1499,6 +1483,7 @@ final class EdgeMainWindowController: NSWindowController, NSTableViewDataSource,
         let wxReady = (wx["ready"] as? Bool) ?? false
         let wxReason = (wx["reason"] as? String) ?? ""
         let wxStats = sourceStats("wechat", exact: true)
+        setupWxBtn.isHidden = wxReady
         if !wxEnabled {
             wechatSourceDot.textColor = .systemGray
             wechatSourceLbl.stringValue = "微信 4.x 只读：未开启 · 累计导入 \(wxStats.items) 条消息（\(wxStats.batches) 批）"
@@ -1734,10 +1719,6 @@ final class EdgeMainWindowController: NSWindowController, NSTableViewDataSource,
         refreshStatus()
     }
 
-    @objc private func onJumpBrainTabClicked() {
-        showTab("brain")
-    }
-
     @objc private func onRefreshBrainClicked() {
         refreshBrainOverview()
     }
@@ -1880,6 +1861,10 @@ final class EdgeMainWindowController: NSWindowController, NSTableViewDataSource,
         setFooter("已复制 macOS 只读 MCP 配置片段到剪贴板")
     }
 
+    func triggerCheckUpdate() {
+        onCheckUpdateClicked()
+    }
+
     @objc private func onCheckUpdateClicked() {
         setBusy(true, message: "正在检查新版本…")
         hotUpdateBtn.isHidden = true
@@ -1934,18 +1919,6 @@ final class EdgeMainWindowController: NSWindowController, NSTableViewDataSource,
             case .failure(let err):
                 self.setFooter("热更新失败：\(err.localizedDescription)", isError: true)
             }
-        }
-    }
-
-    @objc private func onPastePairUriClicked() {
-        if let str = NSPasteboard.general.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !str.isEmpty {
-            pairUriField.stringValue = str
-            pairResultLbl.stringValue = "已填入剪贴板内容，点击「一键配对」即可。"
-            pairResultLbl.textColor = .secondaryLabelColor
-        } else {
-            pairResultLbl.stringValue = "剪贴板中没有文本内容"
-            pairResultLbl.textColor = .systemOrange
         }
     }
 
@@ -2383,6 +2356,7 @@ final class EdgeAppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func openUpdateCheck() {
         mainWindow.showTab("overview")
+        mainWindow.triggerCheckUpdate()
     }
 
     @objc private func restartEngine() {
