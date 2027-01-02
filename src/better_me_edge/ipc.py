@@ -254,6 +254,127 @@ class EdgeIPCServer:
                 self.runner.stop_notification_thread()
             return {"ok": True, "config": _safe_config_dict(self.runner)}
 
+        if m == "initial_sync":
+            days = max(1, min(365, int(params.get("days") or 30)))
+            git_commits = max(0, min(50, int(params.get("git_commits") or 20)))
+            only_new = bool(params.get("only_new_sources", False))
+            state_before = self.runner.sync_state()
+            target_sources = (
+                list(state_before["new_sources_pending_init"])
+                if (only_new and state_before["new_sources_pending_init"])
+                else list(state_before["active_sources"])
+            )
+
+            self._emit_event(
+                "progress",
+                {
+                    "active": True,
+                    "phase": "initial_sync",
+                    "current": 0,
+                    "total": 100,
+                    "percent": 5,
+                    "detail": f"正在准备初始化同步（近 {days} 天历史）…",
+                },
+            )
+            try:
+                agent_res: dict[str, Any] = {"skipped": True}
+                git_res: dict[str, Any] = {"skipped": True}
+                wechat_res: dict[str, Any] = {"ok": True, "skipped": True, "batches_enqueued": 0, "messages_enqueued": 0}
+                covered: list[str] = []
+
+                if not only_new or "agent_logs" in target_sources:
+                    self._emit_event(
+                        "progress",
+                        {"active": True, "phase": "agent_scan", "current": 1, "total": 4, "percent": 15, "detail": "正在扫描本机桌面 Agent 会话…"},
+                    )
+                    agent_res = self.runner.agent_collector.collect(flush_all=True)
+                    if self.runner.config.enable_agent_logs:
+                        covered.append("agent_logs")
+
+                if not only_new or "git_docs" in target_sources:
+                    self._emit_event(
+                        "progress",
+                        {"active": True, "phase": "git_scan", "current": 2, "total": 4, "percent": 25, "detail": "正在扫描白名单 Git 仓库近期提交…"},
+                    )
+                    git_res = self.runner.git_collector.collect(backfill_commits=git_commits)
+                    if self.runner.config.enable_git_docs and self.runner.git_collector.status().get("valid_git_repos", 0) > 0:
+                        covered.append("git_docs")
+
+                if (not only_new or "wechat" in target_sources) and self.runner.config.enable_wechat and self.runner.wechat_collector.status().get("ready"):
+                    def _on_init_wx_progress(p: dict[str, Any]) -> None:
+                        cur = int(p.get("current") or 0)
+                        tot = int(p.get("total") or 0)
+                        pct = 30 + (int((cur * 35) / tot) if tot > 0 else 5)
+                        chat_name = str(p.get("chat_name") or "")
+                        msgs = int(p.get("messages") or 0)
+                        detail = str(p.get("detail") or f"正在扫描微信近 {days} 天历史 {cur}/{tot}（{chat_name} · 已提取 {msgs} 条）")
+                        self._emit_event(
+                            "progress",
+                            {"active": True, "phase": "wechat_scan", "current": cur, "total": tot, "percent": pct, "detail": detail},
+                        )
+
+                    wechat_res = self.runner.wechat_collector.collect(
+                        lookback_hours=days * 24,
+                        is_bootstrap=True,
+                        progress_cb=_on_init_wx_progress,
+                    )
+                    if wechat_res.get("ok") and not wechat_res.get("skipped"):
+                        covered.append("wechat")
+
+                total_sent = 0
+                total_retried = 0
+                total_dead = 0
+                auth_err = ""
+                last_queue = self.runner.store.queue_stats()
+                initial_pending = max(1, int(last_queue.get("pending") or 0))
+                while not self._stop_event.is_set():
+                    def _on_init_upload(p: dict[str, Any]) -> None:
+                        done_so_far = total_sent + int(p.get("sent") or 0)
+                        pct = min(99, 65 + int((done_so_far * 35) / initial_pending))
+                        self._emit_event(
+                            "progress",
+                            {
+                                "active": True,
+                                "phase": "upload",
+                                "current": done_so_far,
+                                "total": initial_pending,
+                                "percent": pct,
+                                "detail": f"正在上传初始化批次 {done_so_far}/{initial_pending} 到 Brain…",
+                            },
+                        )
+
+                    fl = self.runner.flush_queue(limit=200, progress_cb=_on_init_upload)
+                    total_sent += int(fl.get("sent") or 0)
+                    total_retried += int(fl.get("retried") or 0)
+                    total_dead += int(fl.get("dead_letter") or 0)
+                    last_queue = fl.get("queue") or last_queue
+                    if fl.get("auth_error"):
+                        auth_err = str(fl["auth_error"])
+                        break
+                    if int(fl.get("sent") or 0) == 0:
+                        break
+
+                new_state = self.runner.sync_state()
+                if not auth_err:
+                    new_state = self.runner.record_initial_sync_completed(covered)
+                return {
+                    "collected": {
+                        "agent_logs": agent_res,
+                        "git_docs": git_res,
+                        "wechat": wechat_res,
+                    },
+                    "flushed": {
+                        "sent": total_sent,
+                        "retried": total_retried,
+                        "dead_letter": total_dead,
+                        "auth_error": auth_err,
+                        "queue": last_queue,
+                    },
+                    "sync_state": new_state,
+                }
+            finally:
+                self._emit_event("progress", {"active": False, "phase": "idle", "current": 0, "total": 0, "percent": 100, "detail": ""})
+
         if m == "wechat_bootstrap":
             days = max(1, min(365, int(params.get("days") or 30)))
             self.runner.config.enable_wechat = True

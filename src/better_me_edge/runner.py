@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import json
 import signal
 import threading
 import time
@@ -237,6 +238,51 @@ class EdgeRunner:
             "queue": self.store.queue_stats(),
         }
 
+    def _current_active_sources(self) -> list[str]:
+        """Return list of currently active/configured local sources that can supply historical data."""
+        sources: list[str] = []
+        if self.config.enable_agent_logs:
+            sources.append("agent_logs")
+        if self.config.enable_git_docs and self.git_collector.status().get("valid_git_repos", 0) > 0:
+            sources.append("git_docs")
+        if self.config.enable_wechat and self.wechat_collector.status().get("ready"):
+            sources.append("wechat")
+        return sources
+
+    def sync_state(self) -> dict[str, Any]:
+        """Return whether initial historical sync has completed and whether newly enabled sources need backfill."""
+        completed_at = self.store.get_kv("initial_sync_completed_at", "")
+        raw_sources = self.store.get_kv("initial_sync_sources", "[]")
+        try:
+            synced_sources = json.loads(raw_sources)
+            if not isinstance(synced_sources, list):
+                synced_sources = []
+        except json.JSONDecodeError:
+            synced_sources = []
+        synced_set = {str(s) for s in synced_sources if s}
+        active_now = self._current_active_sources()
+        completed = bool(completed_at)
+        pending_new = [s for s in active_now if s not in synced_set] if completed else []
+        return {
+            "initial_sync_completed": completed,
+            "initial_sync_completed_at": completed_at,
+            "initial_sync_sources": sorted(synced_set),
+            "active_sources": active_now,
+            "new_sources_pending_init": pending_new,
+        }
+
+    def record_initial_sync_completed(self, sources: list[str] | None = None) -> dict[str, Any]:
+        """Persist completion timestamp and union of sources covered by historical initial sync."""
+        prev = self.sync_state()
+        merged = set(prev["initial_sync_sources"])
+        for s in (sources if sources is not None else self._current_active_sources()):
+            if s:
+                merged.add(str(s))
+        now_iso = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+        self.store.set_kv("initial_sync_completed_at", now_iso)
+        self.store.set_kv("initial_sync_sources", json.dumps(sorted(merged), ensure_ascii=False))
+        return self.sync_state()
+
     def sync_once(
         self,
         *,
@@ -465,4 +511,5 @@ class EdgeRunner:
             "overall": overall,
             "checks": checks,
             "imports": self.store.import_summary(recent_limit=30),
+            "sync_state": self.sync_state(),
         }

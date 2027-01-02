@@ -39,6 +39,7 @@ public partial class MainWindow : Window
     private JsonElement? _cachedOverview;
     private int _selectedBrainSection;
     private bool _isBindingUi;
+    private bool _initialSyncCompleted;
 
     public bool AllowClose { get; set; }
     public event Action<bool, bool, string, int>? StatusUpdated;
@@ -290,6 +291,26 @@ public partial class MainWindow : Window
             int totalItems = 0, totalBatches = 0;
             if (data.TryGetProperty("doctor", out var docEl) && docEl.ValueKind == JsonValueKind.Object)
             {
+                if (docEl.TryGetProperty("sync_state", out var ssEl) && ssEl.ValueKind == JsonValueKind.Object)
+                {
+                    var initDone = ssEl.TryGetProperty("initial_sync_completed", out var icEl) && icEl.ValueKind == JsonValueKind.True;
+                    int newCount = ssEl.TryGetProperty("new_sources_pending_init", out var nsEl) && nsEl.ValueKind == JsonValueKind.Array
+                        ? nsEl.GetArrayLength()
+                        : 0;
+                    _initialSyncCompleted = initDone;
+                    if (initDone)
+                    {
+                        PrimarySyncButton.Content = "立即增量同步";
+                        BackfillNewButton.Visibility = newCount > 0 ? Visibility.Visible : Visibility.Collapsed;
+                        if (newCount > 0) BackfillNewButton.Content = $"补齐新源历史 ({newCount})";
+                    }
+                    else
+                    {
+                        PrimarySyncButton.Content = "开始首次同步（近 30 天）";
+                        BackfillNewButton.Visibility = Visibility.Collapsed;
+                    }
+                }
+
                 if (docEl.TryGetProperty("imports", out importsEl) && importsEl.ValueKind == JsonValueKind.Object)
                 {
                     if (importsEl.TryGetProperty("total_items", out var ti)) ti.TryGetInt32(out totalItems);
@@ -698,8 +719,58 @@ public partial class MainWindow : Window
     private void JumpBrainTab_Click(object sender, RoutedEventArgs e) => ShowAndFocus(1);
     private async void Refresh_Click(object sender, RoutedEventArgs e) => await RefreshStatusAsync();
     private async void RefreshBrain_Click(object sender, RoutedEventArgs e) => await RefreshBrainOverviewAsync();
-    private async void SyncNow_Click(object sender, RoutedEventArgs e) => await TriggerSyncAsync();
+    private async void PrimarySync_Click(object sender, RoutedEventArgs e)
+    {
+        if (_initialSyncCompleted)
+        {
+            await TriggerSyncAsync();
+        }
+        else
+        {
+            await TriggerInitialSyncAsync(onlyNew: false);
+        }
+    }
+
+    private async void BackfillNewSources_Click(object sender, RoutedEventArgs e) => await TriggerInitialSyncAsync(onlyNew: true);
+    private async void FullInitialSync_Click(object sender, RoutedEventArgs e) => await TriggerInitialSyncAsync(onlyNew: false);
     private async void CheckUpdate_Click(object sender, RoutedEventArgs e) => await TriggerCheckUpdateAsync();
+
+    public async Task TriggerInitialSyncAsync(bool onlyNew)
+    {
+        var label = onlyNew ? "补齐新接入信息源近 30 天历史" : "首次全量初始化同步（近 30 天）";
+        SetFooter($"正在执行{label}…");
+        PrimarySyncButton.IsEnabled = false;
+        BackfillNewButton.IsEnabled = false;
+        try
+        {
+            var data = await _bridge.CallAsync("initial_sync", new { days = 30, git_commits = 20, only_new_sources = onlyNew });
+            int sent = 0;
+            string authErr = "";
+            if (data.TryGetProperty("flushed", out var fl) && fl.ValueKind == JsonValueKind.Object)
+            {
+                if (fl.TryGetProperty("sent", out var sEl)) sEl.TryGetInt32(out sent);
+                if (fl.TryGetProperty("auth_error", out var ae)) authErr = ae.GetString() ?? "";
+            }
+            if (!string.IsNullOrEmpty(authErr))
+            {
+                SetFooter($"{label}中断：{authErr}", isError: true);
+            }
+            else
+            {
+                SetFooter($"{label}完成：共上传 {sent} 批到 Brain，后续将自动增量同步");
+            }
+            await RefreshStatusAsync();
+        }
+        catch (Exception ex)
+        {
+            SetFooter($"{label}失败：{ex.Message}", isError: true);
+        }
+        finally
+        {
+            PrimarySyncButton.IsEnabled = true;
+            BackfillNewButton.IsEnabled = true;
+        }
+    }
 
     private void BrainSection_Click(object sender, RoutedEventArgs e)
     {
@@ -865,30 +936,6 @@ public partial class MainWindow : Window
         catch (Exception ex)
         {
             SetFooter($"保存设置失败：{ex.Message}", isError: true);
-        }
-    }
-
-    private async void WeChatBootstrap_Click(object sender, RoutedEventArgs e)
-    {
-        SetFooter("正在拉取近 30 天微信历史记录并推送至 Brain…");
-        try
-        {
-            var data = await _bridge.CallAsync("wechat_bootstrap", new { days = 30 });
-            int msgs = 0, sent = 0;
-            if (data.TryGetProperty("collected", out var col) && col.TryGetProperty("messages_enqueued", out var mEl))
-            {
-                mEl.TryGetInt32(out msgs);
-            }
-            if (data.TryGetProperty("flushed", out var fl) && fl.TryGetProperty("sent", out var sEl))
-            {
-                sEl.TryGetInt32(out sent);
-            }
-            SetFooter($"微信冷启动完成：提取 {msgs} 条消息，已上传 {sent} 批到 Brain");
-            await RefreshStatusAsync();
-        }
-        catch (Exception ex)
-        {
-            SetFooter($"微信冷启动失败：{ex.Message}", isError: true);
         }
     }
 

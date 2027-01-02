@@ -681,7 +681,10 @@ final class EdgeMainWindowController: NSWindowController, NSTableViewDataSource,
     private let queueSourceLbl = makeLabel("本地队列与累计上传：--", size: 12)
 
     private let updateStatusLbl = makeLabel("", size: 11, color: .secondaryLabelColor)
+    private let primarySyncBtn = NSButton(title: "开始首次同步（近 30 天）", target: nil, action: nil)
+    private let backfillNewBtn = NSButton(title: "补齐新源历史", target: nil, action: nil)
     private let hotUpdateBtn = NSButton(title: "一键热更新", target: nil, action: nil)
+    private var initialSyncCompleted = false
 
     private let recentTable = NSTableView()
     private var recentImports: [[String: Any]] = []
@@ -951,28 +954,31 @@ final class EdgeMainWindowController: NSWindowController, NSTableViewDataSource,
         digestProgressBar.frame = NSRect(x: 32, y: 54, width: 620, height: 12)
         topCard.addSubview(digestProgressBar)
 
-        let syncBtn = NSButton(title: "立即同步", target: self, action: #selector(onSyncNowClicked))
-        syncBtn.bezelStyle = .rounded
-        syncBtn.controlSize = .small
-        syncBtn.frame = NSRect(x: 14, y: 24, width: 84, height: 24)
-        topCard.addSubview(syncBtn)
+        primarySyncBtn.target = self
+        primarySyncBtn.action = #selector(onPrimarySyncClicked)
+        primarySyncBtn.bezelStyle = .rounded
+        primarySyncBtn.controlSize = .small
+        primarySyncBtn.frame = NSRect(x: 14, y: 24, width: 158, height: 24)
+        topCard.addSubview(primarySyncBtn)
 
-        let wxBootBtn = NSButton(title: "微信冷启动 (30天)", target: self, action: #selector(onWechatBootstrapClicked))
-        wxBootBtn.bezelStyle = .rounded
-        wxBootBtn.controlSize = .small
-        wxBootBtn.frame = NSRect(x: 104, y: 24, width: 126, height: 24)
-        topCard.addSubview(wxBootBtn)
+        backfillNewBtn.target = self
+        backfillNewBtn.action = #selector(onBackfillNewSourcesClicked)
+        backfillNewBtn.bezelStyle = .rounded
+        backfillNewBtn.controlSize = .small
+        backfillNewBtn.isHidden = true
+        backfillNewBtn.frame = NSRect(x: 178, y: 24, width: 108, height: 24)
+        topCard.addSubview(backfillNewBtn)
 
         let seeBrainBtn = NSButton(title: "查看大脑总结 →", target: self, action: #selector(onJumpBrainTabClicked))
         seeBrainBtn.bezelStyle = .rounded
         seeBrainBtn.controlSize = .small
-        seeBrainBtn.frame = NSRect(x: 236, y: 24, width: 112, height: 24)
+        seeBrainBtn.frame = NSRect(x: 292, y: 24, width: 112, height: 24)
         topCard.addSubview(seeBrainBtn)
 
         let updBtn = NSButton(title: "检查更新", target: self, action: #selector(onCheckUpdateClicked))
         updBtn.bezelStyle = .rounded
         updBtn.controlSize = .small
-        updBtn.frame = NSRect(x: 354, y: 24, width: 76, height: 24)
+        updBtn.frame = NSRect(x: 410, y: 24, width: 76, height: 24)
         topCard.addSubview(updBtn)
 
         hotUpdateBtn.target = self
@@ -980,7 +986,7 @@ final class EdgeMainWindowController: NSWindowController, NSTableViewDataSource,
         hotUpdateBtn.bezelStyle = .rounded
         hotUpdateBtn.controlSize = .small
         hotUpdateBtn.isHidden = true
-        hotUpdateBtn.frame = NSRect(x: 436, y: 24, width: 96, height: 24)
+        hotUpdateBtn.frame = NSRect(x: 492, y: 24, width: 96, height: 24)
         topCard.addSubview(hotUpdateBtn)
 
         updateStatusLbl.frame = NSRect(x: 14, y: 6, width: 640, height: 15)
@@ -1181,6 +1187,12 @@ final class EdgeMainWindowController: NSWindowController, NSTableViewDataSource,
         notifyCheck.action = #selector(onSettingsToggled)
         notifyCheck.frame = NSRect(x: 14, y: 4, width: 360, height: 18)
         colCard.addSubview(notifyCheck)
+
+        let reInitBtn = NSButton(title: "重新全量导入近 30 天历史…", target: self, action: #selector(onFullInitialSyncClicked))
+        reInitBtn.bezelStyle = .rounded
+        reInitBtn.controlSize = .small
+        reInitBtn.frame = NSRect(x: 482, y: 4, width: 172, height: 22)
+        colCard.addSubview(reInitBtn)
 
         // Project Privacy Card
         let projCard = makeCard(frame: NSRect(x: 8, y: 8, width: 668, height: 174))
@@ -1460,7 +1472,23 @@ final class EdgeMainWindowController: NSWindowController, NSTableViewDataSource,
         let syncNote = lastSync.isEmpty ? "" : " · 最近同步 \(lastSync)"
         queueSourceLbl.stringValue = "队列与账本：待传 \(pending) · 死信 \(dead) · 活跃草稿 \(drafts) · 累计上传 \(totalItems) 条（\(totalBatches) 批）\(syncNote)"
 
-        // 3. Recent Imported Items Table
+        // 3. Sync State -> Primary button semantics (Initial Sync vs Incremental Sync + New Source Backfill)
+        let syncState = (doctor["sync_state"] as? [String: Any]) ?? [:]
+        let initDone = (syncState["initial_sync_completed"] as? Bool) ?? false
+        let newSources = (syncState["new_sources_pending_init"] as? [String]) ?? []
+        initialSyncCompleted = initDone
+        if initDone {
+            primarySyncBtn.title = "立即增量同步"
+            backfillNewBtn.isHidden = newSources.isEmpty
+            if !newSources.isEmpty {
+                backfillNewBtn.title = "补齐新源历史 (\(newSources.count))"
+            }
+        } else {
+            primarySyncBtn.title = "开始首次同步（近 30 天）"
+            backfillNewBtn.isHidden = true
+        }
+
+        // 4. Recent Imported Items Table
         if let rec = imports["recent"] as? [[String: Any]] {
             recentImports = rec
             recentTable.reloadData()
@@ -1654,8 +1682,24 @@ final class EdgeMainWindowController: NSWindowController, NSTableViewDataSource,
         window?.makeFirstResponder(chatInputField)
     }
 
-    @objc private func onSyncNowClicked() {
-        setBusy(true, message: "正在执行立即同步…")
+    @objc private func onPrimarySyncClicked() {
+        if initialSyncCompleted {
+            runIncrementalSync()
+        } else {
+            runInitialSync(onlyNew: false)
+        }
+    }
+
+    @objc private func onBackfillNewSourcesClicked() {
+        runInitialSync(onlyNew: true)
+    }
+
+    @objc private func onFullInitialSyncClicked() {
+        runInitialSync(onlyNew: false)
+    }
+
+    private func runIncrementalSync() {
+        setBusy(true, message: "正在执行全源增量同步…")
         bridge.call("sync_once", params: ["flush_agents": true]) { [weak self] res in
             guard let self else { return }
             self.setBusy(false)
@@ -1665,10 +1709,37 @@ final class EdgeMainWindowController: NSWindowController, NSTableViewDataSource,
                 let sent = (fl["sent"] as? NSNumber)?.intValue ?? 0
                 let q = (fl["queue"] as? [String: Any]) ?? [:]
                 let pending = (q["pending"] as? NSNumber)?.intValue ?? 0
-                self.setFooter("同步完成：本次上传 \(sent) 批，剩余待传 \(pending) 批")
+                self.setFooter("增量同步完成：本次上传 \(sent) 批，剩余待传 \(pending) 批")
                 self.refreshStatus()
             case .failure(let err):
-                self.setFooter("同步失败：\(err.localizedDescription)", isError: true)
+                self.setFooter("增量同步失败：\(err.localizedDescription)", isError: true)
+            }
+        }
+    }
+
+    private func runInitialSync(onlyNew: Bool) {
+        let label = onlyNew ? "补齐新接入信息源近 30 天历史" : "首次全量初始化同步（近 30 天）"
+        setBusy(true, message: "正在执行\(label)…")
+        primarySyncBtn.isEnabled = false
+        backfillNewBtn.isEnabled = false
+        bridge.call("initial_sync", params: ["days": 30, "git_commits": 20, "only_new_sources": onlyNew]) { [weak self] res in
+            guard let self else { return }
+            self.setBusy(false)
+            self.primarySyncBtn.isEnabled = true
+            self.backfillNewBtn.isEnabled = true
+            switch res {
+            case .success(let data):
+                let fl = (data["flushed"] as? [String: Any]) ?? [:]
+                let sent = (fl["sent"] as? NSNumber)?.intValue ?? 0
+                let authErr = (fl["auth_error"] as? String) ?? ""
+                if !authErr.isEmpty {
+                    self.setFooter("\(label)中断：\(authErr)", isError: true)
+                } else {
+                    self.setFooter("\(label)完成：共上传 \(sent) 批到 Brain，后续将自动增量同步")
+                }
+                self.refreshStatus()
+            case .failure(let err):
+                self.setFooter("\(label)失败：\(err.localizedDescription)", isError: true)
             }
         }
     }
@@ -1841,25 +1912,6 @@ final class EdgeMainWindowController: NSWindowController, NSTableViewDataSource,
     @objc private func onOpenFDAClicked() {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
             NSWorkspace.shared.open(url)
-        }
-    }
-
-    @objc private func onWechatBootstrapClicked() {
-        setBusy(true, message: "正在拉取近 30 天微信历史记录并推送至 Brain…")
-        bridge.call("wechat_bootstrap", params: ["days": 30]) { [weak self] res in
-            guard let self else { return }
-            self.setBusy(false)
-            switch res {
-            case .success(let data):
-                let col = (data["collected"] as? [String: Any]) ?? [:]
-                let msgs = (col["messages_enqueued"] as? NSNumber)?.intValue ?? 0
-                let fl = (data["flushed"] as? [String: Any]) ?? [:]
-                let sent = (fl["sent"] as? NSNumber)?.intValue ?? 0
-                self.setFooter("微信冷启动完成：提取 \(msgs) 条消息，已上传 \(sent) 批到 Brain")
-                self.refreshStatus()
-            case .failure(let err):
-                self.setFooter("微信冷启动失败：\(err.localizedDescription)", isError: true)
-            }
         }
     }
 
@@ -2062,7 +2114,7 @@ final class EdgeAppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(NSMenuItem(title: "打开接入与进度…", action: #selector(openOverview), keyEquivalent: "o"))
         menu.addItem(NSMenuItem(title: "查看大脑总结…", action: #selector(openBrainSummary), keyEquivalent: "b"))
         menu.addItem(NSMenuItem(title: "快捷对话…", action: #selector(openQuickChat), keyEquivalent: "k"))
-        menu.addItem(NSMenuItem(title: "立即同步一次", action: #selector(triggerSync), keyEquivalent: "s"))
+        menu.addItem(NSMenuItem(title: "立即增量同步", action: #selector(triggerSync), keyEquivalent: "s"))
         menu.addItem(NSMenuItem.separator())
         menu.addItem(NSMenuItem(title: "授予完全磁盘访问权限（微信）…", action: #selector(openFullDiskAccess), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "检查更新…", action: #selector(openUpdateCheck), keyEquivalent: ""))

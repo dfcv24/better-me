@@ -327,6 +327,19 @@ class TestPhase4MCPAndEdgeUI(unittest.TestCase):
         self.assertEqual([p["policy"] for p in ov["chat_policies"]], ["full", "archive_only"])
         self.assertEqual(ov["chat_policies"][0]["chat_name"], "核心研发群")
 
+        # Initial sync lifecycle: not completed -> initial_sync -> completed -> adding a new source flags backfill
+        st_before = ipc.handle_request("status", {})
+        self.assertFalse(st_before["doctor"]["sync_state"]["initial_sync_completed"])
+
+        init_res = ipc.handle_request("initial_sync", {"days": 30, "git_commits": 5, "only_new_sources": False})
+        self.assertTrue(init_res["sync_state"]["initial_sync_completed"])
+        self.assertEqual(init_res["sync_state"]["new_sources_pending_init"], [])
+
+        # Simulate user enabling agent_logs after initial sync -> flagged as new source needing backfill
+        ipc.handle_request("update_settings", {"enable_agent_logs": True})
+        st_after = ipc.handle_request("status", {})
+        self.assertIn("agent_logs", st_after["doctor"]["sync_state"]["new_sources_pending_init"])
+
 
 if __name__ == "__main__":
     unittest.main()

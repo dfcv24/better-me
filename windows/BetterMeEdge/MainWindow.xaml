@@ -74,8 +74,11 @@
                                              Margin="20,0,0,10" Background="#0D1218" Foreground="#3B82F6" BorderThickness="0"/>
 
                                 <WrapPanel>
-                                    <Button Content="立即同步" Margin="0,0,8,4" Click="SyncNow_Click"/>
-                                    <Button Content="微信冷启动 (30天)" Margin="0,0,8,4" Click="WeChatBootstrap_Click"/>
+                                    <Button x:Name="PrimarySyncButton" Content="开始首次同步（近 30 天）"
+                                            Style="{StaticResource PrimaryButtonStyle}"
+                                            Margin="0,0,8,4" Click="PrimarySync_Click"/>
+                                    <Button x:Name="BackfillNewButton" Content="补齐新源历史"
+                                            Visibility="Collapsed" Margin="0,0,8,4" Click="BackfillNewSources_Click"/>
                                     <Button Content="查看大脑总结 →" Margin="0,0,8,4" Click="JumpBrainTab_Click"/>
                                     <Button Content="检查更新" Margin="0,0,8,4" Click="CheckUpdate_Click"/>
                                     <Button x:Name="HotUpdateButton" Content="一键热更新"
@@ -239,6 +242,9 @@
                                           Click="CollectorSetting_Changed"/>
                                 <CheckBox x:Name="NotificationsCheck" Content="接收 Brain 实时桌面推送（原生交互弹窗）"
                                           Click="CollectorSetting_Changed"/>
+                                <WrapPanel Margin="0,8,0,0">
+                                    <Button Content="重新全量导入近 30 天历史…" Click="FullInitialSync_Click" Margin="0,0,8,4"/>
+                                </WrapPanel>
                             </StackPanel>
                         </Border>
 
