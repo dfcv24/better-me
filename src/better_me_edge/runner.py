@@ -399,6 +399,7 @@ class EdgeRunner:
         on_event: Callable[[str, str, dict[str, Any]], None] | None = None,
         on_auth_error: Callable[[str], None] | None = None,
         on_sync: Callable[[dict[str, Any]], None] | None = None,
+        require_initial_sync: bool = False,
     ) -> None:
         stop = stop_event or threading.Event()
         with self._sse_lock:
@@ -426,6 +427,8 @@ class EdgeRunner:
             f"[better-me-edge] running (device={self.config.device_name}, "
             f"brain={self.config.brain_url or 'UNPAIRED'}, interval={interval}s)"
         )
+        waiting_logged = False
+        was_waiting_for_init = require_initial_sync and not self.sync_state()["initial_sync_completed"]
         try:
             while not stop.is_set():
                 if (
@@ -434,6 +437,26 @@ class EdgeRunner:
                     and (self._sse_thread is None or not self._sse_thread.is_alive())
                 ):
                     sse_thread = self.start_notification_thread(stop)
+
+                if require_initial_sync and not self.sync_state()["initial_sync_completed"]:
+                    if not waiting_logged:
+                        waiting_logged = True
+                        self._log(
+                            "[better-me-edge] waiting for initial sync before starting periodic incremental sync."
+                        )
+                    stop.wait(5)
+                    continue
+
+                if was_waiting_for_init:
+                    # Initial sync just completed -> wait one full interval before the first periodic incremental tick
+                    was_waiting_for_init = False
+                    interval = max(5, int(self.config.sync_interval_seconds))
+                    self._log(
+                        f"[better-me-edge] initial sync completed; periodic incremental sync enabled (every {interval}s)."
+                    )
+                    stop.wait(interval)
+                    continue
+
                 try:
                     res = self.sync_once()
                     if on_sync is not None:

@@ -527,7 +527,8 @@ public partial class MainWindow : Window
                                 ? new SolidColorBrush(Color.FromRgb(251, 191, 36))
                                 : new SolidColorBrush(Color.FromRgb(248, 113, 113)));
                         var syncPart = string.IsNullOrEmpty(lastSync) ? "" : $" · 最近同步 {lastSync}";
-                        QueueStatusText.Text = $"队列与账本：待传 {pending} · 死信 {dead} · 活跃草稿 {drafts} · 累计上传 {totalItems} 条（{totalBatches} 批）{syncPart}";
+                        var schedPart = _initialSyncCompleted ? "" : " · 待首次同步（完成后再开启定时增量）";
+                        QueueStatusText.Text = $"队列与账本：待传 {pending} · 死信 {dead} · 活跃草稿 {drafts} · 累计上传 {totalItems} 条（{totalBatches} 批）{syncPart}{schedPart}";
                     }
                 }
             }

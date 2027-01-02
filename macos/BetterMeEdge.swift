@@ -1538,12 +1538,13 @@ final class EdgeMainWindowController: NSWindowController, NSTableViewDataSource,
         let totalBatches = (imports["total_batches"] as? NSNumber)?.intValue ?? 0
         queueSourceDot.textColor = qStatus == "green" ? .systemGreen : (qStatus == "yellow" ? .systemOrange : .systemRed)
         let syncNote = lastSync.isEmpty ? "" : " · 最近同步 \(lastSync)"
-        queueSourceLbl.stringValue = "队列与账本：待传 \(pending) · 死信 \(dead) · 活跃草稿 \(drafts) · 累计上传 \(totalItems) 条（\(totalBatches) 批）\(syncNote)"
-
-        // 3. Sync State -> Primary button semantics (Initial Sync vs Incremental Sync + New Source Backfill)
         let syncState = (doctor["sync_state"] as? [String: Any]) ?? [:]
         let initDone = (syncState["initial_sync_completed"] as? Bool) ?? false
         let newSources = (syncState["new_sources_pending_init"] as? [String]) ?? []
+        let scheduleTag = initDone ? "" : " · 待首次同步（完成后再开启定时增量）"
+        queueSourceLbl.stringValue = "队列与账本：待传 \(pending) · 死信 \(dead) · 活跃草稿 \(drafts) · 累计上传 \(totalItems) 条（\(totalBatches) 批）\(syncNote)\(scheduleTag)"
+
+        // 3. Sync State -> Primary button semantics (Initial Sync vs Incremental Sync + New Source Backfill)
         initialSyncCompleted = initDone
         if initDone {
             primarySyncBtn.title = "立即增量同步"

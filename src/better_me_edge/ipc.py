@@ -586,6 +586,7 @@ class EdgeIPCServer:
                 on_event=_on_sse_event,
                 on_auth_error=_on_auth_err,
                 on_sync=_on_sync,
+                require_initial_sync=True,
             )
         else:
             self._stop_event.wait()

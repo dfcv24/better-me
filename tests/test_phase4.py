@@ -343,6 +343,27 @@ class TestPhase4MCPAndEdgeUI(unittest.TestCase):
         st_after = ipc.handle_request("status", {})
         self.assertIn("agent_logs", st_after["doctor"]["sync_state"]["new_sources_pending_init"])
 
+        # Verify require_initial_sync=True blocks periodic sync_once until initial_sync completes
+        import threading
+
+        fresh_cfg = EdgeConfig.load(self.root / "edge_gate_home")
+        fresh_cfg.enable_wechat = False
+        fresh_cfg.enable_agent_logs = False
+        fresh_cfg.enable_git_docs = False
+        gate_runner = EdgeRunner(fresh_cfg)
+        sync_calls = 0
+
+        def _counting_sync_once(*_a, **_kw):  # type: ignore[no-untyped-def]
+            nonlocal sync_calls
+            sync_calls += 1
+            return {"collected": {}, "flushed": {"sent": 0, "retried": 0, "dead_letter": 0, "queue": {"pending": 0}}}
+
+        gate_runner.sync_once = _counting_sync_once  # type: ignore[method-assign]
+        stop_ev = threading.Event()
+        threading.Timer(0.15, stop_ev.set).start()
+        gate_runner.run_forever(stop_event=stop_ev, require_initial_sync=True)
+        self.assertEqual(sync_calls, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
